@@ -66,11 +66,22 @@ impl Store {
     /// Open or create the store in `dir`, migrate older documents, and
     /// mark every run that was live before this process as lost. The
     /// result of that startup pass is written before `open` returns.
+    #[cfg(test)]
     pub fn open(dir: &Path, now: i64) -> Result<(Store, Opened), AgentError> {
+        Self::open_keeping(dir, now, &|_| false)
+    }
+
+    /// Like `open`, but runs whose terminal `still_running` confirms (it
+    /// survived the restart in the session server) stay live.
+    pub fn open_keeping(
+        dir: &Path,
+        now: i64,
+        still_running: &dyn Fn(&str) -> bool,
+    ) -> Result<(Store, Opened), AgentError> {
         fs::create_dir_all(dir).map_err(|e| storage(format!("create {}: {e}", dir.display())))?;
         let path = dir.join(STORE_FILE);
         let (mut model, opened) = load(&path)?;
-        let interrupted = model.interrupt_live_runs(now);
+        let interrupted = model.interrupt_live_runs_except(now, still_running);
         if !interrupted.is_empty() {
             log::info!(
                 "orchestration: {} run(s) were live before restart and are now lost",

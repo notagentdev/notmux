@@ -132,6 +132,10 @@ pub trait PtyOutputSink: Send + Sync {
 pub enum PtyEvent {
     /// Data received from PTY
     Data { terminal_id: String, data: Vec<u8> },
+    /// Output history the session server replays on re-attach. Feed it to
+    /// the emulator with `Terminal::process_replayed_output`, which keeps
+    /// it from answering terminal queries contained in it.
+    Replay { terminal_id: String, data: Vec<u8> },
     /// PTY process exited
     Exit {
         terminal_id: String,
@@ -278,6 +282,24 @@ pub struct PtyManager {
     /// Optional sink for streaming PTY output to external consumers (e.g. remote clients).
     /// Publishing happens directly from reader threads to avoid UI event loop latency.
     output_sink: Arc<Mutex<Option<Arc<dyn PtyOutputSink>>>>,
+    /// Session server mode: the PTYs live in `notmux server`; this manager
+    /// only forwards to it. `None` when running PTYs in-process.
+    server: Option<Arc<crate::pty_server::ServerClient>>,
+    /// Terminals this manager runs on the session server.
+    server_terminals: Mutex<HashMap<String, ServerTerminal>>,
+    /// The connected server runs another NotMux version (it still had
+    /// terminals, so it was kept).
+    server_version_mismatch: bool,
+}
+
+/// A terminal hosted by the session server, as seen by this manager.
+#[derive(Debug, Clone, Copy)]
+struct ServerTerminal {
+    pid: Option<u32>,
+    managed: bool,
+    /// Re-attached to an already running process; the server replays its
+    /// recent output.
+    reattached: bool,
 }
 
 impl PtyManager {
@@ -309,9 +331,181 @@ impl PtyManager {
                 #[cfg(windows)]
                 session_backend_preference: backend,
                 output_sink: Arc::new(Mutex::new(None)),
+                server: None,
+                server_terminals: Mutex::new(HashMap::new()),
+                server_version_mismatch: false,
             },
             rx,
         )
+    }
+
+    /// Create a manager whose PTYs live in the session server, starting the
+    /// server when none runs. When the server cannot be reached the manager
+    /// runs PTYs in-process instead (logged), so the app always starts.
+    pub fn new_with_server(server: &crate::pty_server::LocalServer) -> (Self, Receiver<PtyEvent>) {
+        use crate::pty_server::ClientEvent;
+
+        let (mut manager, rx) = Self::new(SessionBackend::None);
+        let tx = manager.event_tx.clone();
+        let sink = manager.output_sink.clone();
+        let on_event = move |event: ClientEvent| match event {
+            ClientEvent::Data {
+                terminal_id,
+                bytes,
+                replay: true,
+            } => {
+                let _ = tx.send_blocking(PtyEvent::Replay {
+                    terminal_id,
+                    data: bytes,
+                });
+            }
+            ClientEvent::Data {
+                terminal_id,
+                bytes,
+                replay: false,
+            } => {
+                if let Some(sink) = sink.lock().clone() {
+                    sink.publish(&terminal_id, &bytes);
+                }
+                let _ = tx.send_blocking(PtyEvent::Data {
+                    terminal_id,
+                    data: bytes,
+                });
+            }
+            ClientEvent::Exited {
+                terminal_id,
+                exit_code,
+            } => {
+                let _ = tx.send_blocking(PtyEvent::Exit {
+                    terminal_id,
+                    exit_code,
+                });
+            }
+            ClientEvent::Resized { terminal_id, size } => {
+                if let Some(sink) = sink.lock().clone() {
+                    sink.publish_resize(terminal_id, size.cols, size.rows);
+                }
+            }
+            // The client re-attached every terminal and continues their
+            // output where it stopped (e.g. after a server upgrade).
+            ClientEvent::Reconnected => {
+                log::info!("reconnected to the notmux session server");
+            }
+            ClientEvent::Disconnected => {
+                log::warn!("disconnected from the notmux session server");
+            }
+        };
+        match server.connect_or_start("notmux-app", on_event) {
+            Ok((client, mismatch)) => {
+                log::info!(
+                    "terminals run in notmux server {} (pid {})",
+                    client.identity().version,
+                    client.identity().pid
+                );
+                manager.session_backend = ResolvedBackend::Server;
+                manager.server = Some(client);
+                manager.server_version_mismatch = mismatch;
+            }
+            Err(e) => {
+                log::error!("notmux session server unavailable, terminals run in-process: {e:#}");
+            }
+        }
+        (manager, rx)
+    }
+
+    /// The connected session server, if this manager forwards to one.
+    pub fn server(&self) -> Option<&Arc<crate::pty_server::ServerClient>> {
+        self.server.as_ref()
+    }
+
+    /// See `TerminalBackend::reattach_existing`.
+    pub fn reattach_existing(&self, terminal_id: &str) -> bool {
+        let Some(server) = self.live_server() else {
+            return false;
+        };
+        if self.server_terminals.lock().contains_key(terminal_id) {
+            return true;
+        }
+        self.reattach_on_server(&server, terminal_id).unwrap_or(false)
+    }
+
+    /// See `TerminalBackend::replays_history_on_reattach`.
+    pub fn replays_history_on_reattach(&self, terminal_id: &str) -> bool {
+        self.server_terminals
+            .lock()
+            .get(terminal_id)
+            .is_some_and(|t| t.reattached)
+    }
+
+    /// The session server runs another NotMux version than this app.
+    pub fn server_version_mismatch(&self) -> bool {
+        self.server_version_mismatch
+    }
+
+    /// The server to forward to, when connected. A lost server makes new
+    /// terminals fall back to in-process PTYs instead of failing.
+    fn live_server(&self) -> Option<Arc<crate::pty_server::ServerClient>> {
+        let server = self.server.as_ref()?;
+        if server.is_connected() {
+            Some(server.clone())
+        } else {
+            log::warn!("notmux session server is gone; starting the terminal in-process");
+            None
+        }
+    }
+
+    fn spawn_on_server(
+        &self,
+        server: &crate::pty_server::ServerClient,
+        terminal_id: &str,
+        command: CommandBuilder,
+        managed: bool,
+    ) -> Result<()> {
+        use crate::pty_server::{SpawnSpec, TermSize};
+        let info = server.spawn(
+            terminal_id,
+            SpawnSpec::Exact {
+                command: crate::pty_server::protocol::ExactCommand::from_builder(&command),
+            },
+            managed,
+            TermSize::default(),
+        )?;
+        self.server_terminals.lock().insert(
+            terminal_id.to_string(),
+            ServerTerminal {
+                pid: info.pid,
+                managed,
+                reattached: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Re-attach to a terminal the server still runs. `Ok(false)`: it is
+    /// unknown or has exited, and the caller starts a new one.
+    fn reattach_on_server(
+        &self,
+        server: &crate::pty_server::ServerClient,
+        terminal_id: &str,
+    ) -> Result<bool> {
+        match server.attach(terminal_id)? {
+            Some(info) if !info.exited => {
+                self.server_terminals.lock().insert(
+                    terminal_id.to_string(),
+                    ServerTerminal {
+                        pid: info.pid,
+                        managed: info.managed,
+                        reattached: true,
+                    },
+                );
+                Ok(true)
+            }
+            Some(_) => {
+                server.forget(terminal_id);
+                Ok(false)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Set the output sink for streaming PTY output to external consumers.
@@ -383,6 +577,14 @@ impl PtyManager {
                 if self.terminals.lock().contains_key(id) {
                     return Ok(id.to_string());
                 }
+                if let Some(server) = self.live_server() {
+                    if self.server_terminals.lock().contains_key(id) {
+                        return Ok(id.to_string());
+                    }
+                    if self.reattach_on_server(&server, id)? {
+                        return Ok(id.to_string());
+                    }
+                }
                 // Try to reconnect or create with this ID
                 self.create_terminal_with_id(id, cwd, shell, env)?;
                 Ok(id.to_string())
@@ -399,20 +601,45 @@ impl PtyManager {
         shell: Option<&ShellType>,
         env: &HashMap<String, String>,
     ) -> Result<()> {
-        let pty_system = native_pty_system();
-        let pair = pty_system.openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-
         // Build command based on session backend and shell config
         #[cfg(unix)]
         let cmd = self.build_terminal_command(terminal_id, cwd, shell, env);
         #[cfg(windows)]
         let (cmd, wsl_distro, wsl_backend) =
             self.build_terminal_command(terminal_id, cwd, shell, env);
+
+        if let Some(server) = self.live_server() {
+            return self.spawn_on_server(&server, terminal_id, cmd, false);
+        }
+
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        self.spawn_shell(
+            terminal_id,
+            cmd,
+            size,
+            #[cfg(windows)]
+            wsl_distro,
+            #[cfg(windows)]
+            wsl_backend,
+        )
+    }
+
+    /// Start a prepared shell command in a new in-process PTY.
+    fn spawn_shell(
+        &self,
+        terminal_id: &str,
+        cmd: CommandBuilder,
+        size: PtySize,
+        #[cfg(windows)] wsl_distro: Option<String>,
+        #[cfg(windows)] wsl_backend: Option<ResolvedBackend>,
+    ) -> Result<()> {
+        let pty_system = native_pty_system();
+        let pair = pty_system.openpty(size)?;
 
         // Spawn the process
         let child = pair.slave.spawn_command(cmd)?;
@@ -535,14 +762,6 @@ impl PtyManager {
             }
         }
 
-        let pty_system = native_pty_system();
-        let pair = pty_system.openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-
         let mut cmd = CommandBuilder::new(executable);
         for arg in args {
             cmd.arg(arg);
@@ -555,6 +774,28 @@ impl PtyManager {
         for (key, value) in reserved_env {
             cmd.env(key, value);
         }
+
+        if let Some(server) = self.live_server() {
+            if self.server_terminals.lock().contains_key(terminal_id) {
+                anyhow::bail!("terminal {terminal_id} already exists");
+            }
+            return self.spawn_on_server(&server, terminal_id, cmd, true);
+        }
+
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        self.spawn_managed(terminal_id, cmd, size)
+    }
+
+    /// Start a prepared managed command in a new in-process PTY; see
+    /// `create_managed_terminal`.
+    fn spawn_managed(&self, terminal_id: &str, cmd: CommandBuilder, size: PtySize) -> Result<()> {
+        let pty_system = native_pty_system();
+        let pair = pty_system.openpty(size)?;
 
         let mut child = pair.slave.spawn_command(cmd)?;
         let reader = pair.master.try_clone_reader()?;
@@ -681,6 +922,9 @@ impl PtyManager {
 
     /// Whether a terminal was started through `create_managed_terminal`.
     pub fn is_managed(&self, terminal_id: &str) -> bool {
+        if let Some(t) = self.server_terminals.lock().get(terminal_id) {
+            return t.managed;
+        }
         self.terminals
             .lock()
             .get(terminal_id)
@@ -1038,6 +1282,12 @@ impl PtyManager {
     /// Input is sent through a channel to a dedicated writer thread,
     /// which batches writes for better performance.
     pub fn send_input(&self, terminal_id: &str, data: &[u8]) {
+        if let Some(server) = &self.server
+            && self.server_terminals.lock().contains_key(terminal_id)
+        {
+            server.send_input(terminal_id, data);
+            return;
+        }
         if let Some(handle) = self.terminals.lock().get(terminal_id) {
             let _ = handle.input_tx.send(data.to_vec());
         }
@@ -1045,6 +1295,11 @@ impl PtyManager {
 
     /// Resize a terminal
     pub fn resize(&self, terminal_id: &str, cols: u16, rows: u16) {
+        if let Some(server) = &self.server
+            && self.server_terminals.lock().contains_key(terminal_id)
+        {
+            server.resize(terminal_id, crate::pty_server::TermSize { cols, rows });
+        }
         if let Some(handle) = self.terminals.lock().get(terminal_id)
             && let Err(e) = handle.master.resize(PtySize {
                 rows,
@@ -1064,6 +1319,12 @@ impl PtyManager {
     /// Kill a terminal
     /// Also kills the underlying tmux/screen session if applicable
     pub fn kill(&self, terminal_id: &str) {
+        if let Some(server) = &self.server
+            && self.server_terminals.lock().remove(terminal_id).is_some()
+        {
+            server.kill(terminal_id);
+            return;
+        }
         // Remove handle from map immediately (fast, non-blocking)
         let handle = self.terminals.lock().remove(terminal_id);
         let session_backend = self.session_backend;
@@ -1153,6 +1414,13 @@ impl PtyManager {
     /// Detach from all terminals without killing sessions
     /// Sessions will persist and can be reconnected on next app start
     pub fn detach_all(&self) {
+        // Server terminals keep running in the server; only stop receiving.
+        if let Some(server) = &self.server {
+            let ids: Vec<String> = self.server_terminals.lock().drain().map(|(id, _)| id).collect();
+            for id in ids {
+                server.detach(&id);
+            }
+        }
         // Drain all handles while holding the lock, then release lock before joining
         let handles: Vec<PtyHandle> = self.terminals.lock().drain().map(|(_, h)| h).collect();
         for handle in handles {
@@ -1162,8 +1430,12 @@ impl PtyManager {
 
     /// Get the shell process PID for a terminal
     pub fn get_shell_pid(&self, terminal_id: &str) -> Option<u32> {
+        if let Some(t) = self.server_terminals.lock().get(terminal_id) {
+            return t.pid;
+        }
         self.terminals.lock().get(terminal_id).and_then(|h| h.pid)
     }
+
 
     /// Get the real foreground shell pid for this terminal, resolving through
     /// session-backend proxies (dtach / tmux). For plain PTYs this is the same
@@ -1487,6 +1759,12 @@ impl PtyManager {
     /// Clean up a PtyHandle after the process exited naturally (reader got EOF).
     /// Removes the handle from the internal map and joins threads in the background.
     pub fn cleanup_exited(&self, terminal_id: &str) {
+        if let Some(server) = &self.server
+            && self.server_terminals.lock().remove(terminal_id).is_some()
+        {
+            server.forget(terminal_id);
+            return;
+        }
         let handle = self.terminals.lock().remove(terminal_id);
         if let Some(handle) = handle {
             let short_id = terminal_id[..8.min(terminal_id.len())].to_string();

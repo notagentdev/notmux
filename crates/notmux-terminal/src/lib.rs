@@ -17,6 +17,7 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
 pub mod input;
 pub mod process;
 pub mod pty_manager;
+pub mod pty_server;
 pub mod scrollback_snapshot;
 pub mod session_backend;
 pub mod shell_config;

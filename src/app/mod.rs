@@ -339,9 +339,9 @@ impl NotMux {
         // Create bridge channel and start command loop
         let (bridge_tx, bridge_rx) = bridge::bridge_channel();
 
-        // Agent orchestration: one store per instance, launched processes
-        // are killed on quit.
-        match crate::orchestration::install() {
+        // Agent orchestration: one store per instance. Launched processes
+        // are killed on quit, unless they live in the session server.
+        match crate::orchestration::install_for(&pty_manager) {
             Ok(runtime) => {
                 let pty = pty_manager.clone();
                 runtime.set_process_killer(Arc::new(move |terminal_id: &str| pty.kill(terminal_id)));
@@ -634,6 +634,13 @@ impl NotMux {
                         }
                         dirty_terminal_ids.push(terminal_id.clone());
                     }
+                    PtyEvent::Replay { terminal_id, data } => {
+                        let terminal = terminals.lock().get(terminal_id).cloned();
+                        if let Some(terminal) = terminal {
+                            terminal.process_replayed_output(data);
+                        }
+                        dirty_terminal_ids.push(terminal_id.clone());
+                    }
                     PtyEvent::Exit {
                         terminal_id,
                         exit_code,
@@ -654,6 +661,13 @@ impl NotMux {
                             let terminal = terminals.lock().get(terminal_id).cloned();
                             if let Some(terminal) = terminal {
                                 terminal.process_output(data);
+                            }
+                            dirty_terminal_ids.push(terminal_id.clone());
+                        }
+                        PtyEvent::Replay { terminal_id, data } => {
+                            let terminal = terminals.lock().get(terminal_id).cloned();
+                            if let Some(terminal) = terminal {
+                                terminal.process_replayed_output(data);
                             }
                             dirty_terminal_ids.push(terminal_id.clone());
                         }

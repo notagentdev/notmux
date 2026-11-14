@@ -1346,11 +1346,29 @@ impl Model {
     /// After a restart no managed process is ours any more: every live run
     /// is lost, its open assignments interrupted, its root interrupted.
     /// Returns the affected run IDs.
+    #[cfg(test)]
     pub fn interrupt_live_runs(&mut self, now: i64) -> Vec<String> {
+        self.interrupt_live_runs_except(now, &|_| false)
+    }
+
+    /// Like `interrupt_live_runs`, but runs whose terminal `still_running`
+    /// confirms (it lives on in the session server across the restart) keep
+    /// running untouched.
+    pub fn interrupt_live_runs_except(
+        &mut self,
+        now: i64,
+        still_running: &dyn Fn(&str) -> bool,
+    ) -> Vec<String> {
         let live: Vec<String> = self
             .runs
             .values()
             .filter(|r| r.process_state.is_live() || r.cleanup_error.is_some())
+            .filter(|r| {
+                !(r.process_state.is_live()
+                    && r.cleanup_error.is_none()
+                    && !r.terminal_id.is_empty()
+                    && still_running(&r.terminal_id))
+            })
             .map(|r| r.id.clone())
             .collect();
         let mut roots: Vec<String> = vec![];
@@ -1803,6 +1821,21 @@ mod tests {
         assert_eq!(m.run(&r).unwrap().root_state, Some(RootState::Interrupted));
         assert_eq!(m.live_workers_total(), 0);
         assert!(m.interrupt_live_runs(T0 + 2).is_empty());
+    }
+
+    #[test]
+    fn restart_keeps_runs_whose_terminal_lives_on_in_the_server() {
+        let mut m = Model::default();
+        let r = root(&mut m, 4);
+        let (a, ta) = started_worker(&mut m, &r, "a");
+        let (b, tb) = started_worker(&mut m, &r, "b");
+        let affected = m.interrupt_live_runs_except(T0 + 1, &|t| t == "term-a" || t == "term-root");
+        assert_eq!(affected, vec![b.clone()]);
+        assert!(m.run(&a).is_ok_and(|run| run.process_state.is_live()));
+        assert!(m.assignments.get(&ta).is_some_and(|x| x.state != AssignmentState::Interrupted));
+        assert!(m.run(&b).is_ok_and(|run| run.process_state == ProcessState::Lost));
+        assert!(m.assignments.get(&tb).is_some_and(|x| x.state == AssignmentState::Interrupted));
+        assert!(m.run(&r).is_ok_and(|run| run.root_state != Some(RootState::Interrupted)));
     }
 
     #[test]

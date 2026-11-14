@@ -1,0 +1,567 @@
+//! PTYs owned by the server.
+//!
+//! - Unix: held as raw master file descriptors, so a running terminal can be
+//!   handed to a newer server process (see `handoff`) without its program
+//!   noticing.
+//! - Elsewhere (Windows, ConPTY): through portable-pty's master. A pseudo
+//!   console cannot move to another process, so there is no handoff there.
+//!   This variant also builds and is tested on Unix.
+
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
+use parking_lot::Mutex;
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(unix)]
+use std::fs::File;
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Something a PTY reported, delivered to the server's event loop.
+pub enum PtyEvent {
+    Output { terminal_id: String, bytes: Vec<u8> },
+    Exited { terminal_id: String, exit_code: Option<u32> },
+    /// Answered by the event loop once everything queued before it is
+    /// processed (used to drain output before a handoff).
+    Barrier(mpsc::Sender<()>),
+}
+
+/// How long a reader that saw EOF waits for the exit status.
+const EXIT_STATUS_GRACE: Duration = Duration::from_secs(2);
+/// Managed launches: how long after the process exited the waiter lets the
+/// reader drain output before it reports the exit itself (a grandchild may
+/// keep the PTY open).
+const MANAGED_DRAIN_GRACE: Duration = Duration::from_secs(3);
+
+/// Lets the server stop all readers at a byte boundary before a handoff, so
+/// no output is read by the old process after its state was captured.
+#[derive(Default)]
+pub struct Freeze {
+    frozen: AtomicBool,
+}
+
+impl Freeze {
+    pub fn freeze(&self) {
+        self.frozen.store(true, Ordering::SeqCst);
+    }
+
+    pub fn thaw(&self) {
+        self.frozen.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
+    }
+}
+
+struct Shared {
+    terminal_id: String,
+    shutdown: AtomicBool,
+    /// The reader is parked by a freeze and reads nothing more (Unix
+    /// descriptor PTYs only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    parked: AtomicBool,
+    exit_reported: AtomicBool,
+    exit_status: Mutex<Option<Option<u32>>>,
+}
+
+impl Shared {
+    fn new(terminal_id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            terminal_id: terminal_id.to_string(),
+            shutdown: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            exit_reported: AtomicBool::new(false),
+            exit_status: Mutex::new(None),
+        })
+    }
+
+    fn report_exit(&self, tx: &mpsc::Sender<PtyEvent>, exit_code: Option<u32>) {
+        if !self.exit_reported.swap(true, Ordering::SeqCst) {
+            let _ = tx.send(PtyEvent::Exited {
+                terminal_id: self.terminal_id.clone(),
+                exit_code,
+            });
+        }
+    }
+
+    fn wait_status(&self, limit: Duration) -> Option<Option<u32>> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = *self.exit_status.lock() {
+                return Some(status);
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// After the output ended: report the exit with the status, if the
+    /// waiter has it in time.
+    fn finish(&self, events: &mpsc::Sender<PtyEvent>) {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let status = self.wait_status(EXIT_STATUS_GRACE).flatten();
+        self.report_exit(events, status);
+    }
+}
+
+enum Master {
+    #[cfg(unix)]
+    Fd(OwnedFd),
+    Portable {
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    },
+}
+
+pub struct HostPty {
+    master: Master,
+    pid: Option<u32>,
+    input: mpsc::Sender<Vec<u8>>,
+    shared: Arc<Shared>,
+}
+
+#[cfg(unix)]
+fn dup_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: dup on a descriptor we own; the result is a new descriptor
+    // that the returned OwnedFd takes ownership of.
+    let new = unsafe { libc::dup(fd) };
+    if new < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `new` is a freshly created, valid descriptor nobody else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+fn short(terminal_id: &str) -> &str {
+    &terminal_id[..8.min(terminal_id.len())]
+}
+
+/// The waiter reaps the child and records its status for the reader; for
+/// managed launches it reports the exit itself if the PTY stays open.
+fn spawn_waiter(
+    terminal_id: &str,
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    shared: Arc<Shared>,
+    managed: bool,
+    events: mpsc::Sender<PtyEvent>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name(format!("srv-wait-{}", short(terminal_id)))
+        .spawn(move || {
+            let status = match child.wait() {
+                Ok(status) if status.signal().is_some() => None,
+                Ok(status) => Some(status.exit_code()),
+                Err(_) => None,
+            };
+            *shared.exit_status.lock() = Some(status);
+            if managed {
+                let start = Instant::now();
+                while start.elapsed() < MANAGED_DRAIN_GRACE {
+                    if shared.exit_reported.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                shared.report_exit(&events, status);
+            }
+        })?;
+    Ok(())
+}
+
+fn spawn_writer(
+    terminal_id: &str,
+    mut writer: Box<dyn Write + Send>,
+    shared: Arc<Shared>,
+) -> Result<mpsc::Sender<Vec<u8>>> {
+    let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new()
+        .name(format!("srv-write-{}", short(terminal_id)))
+        .spawn(move || {
+            while let Ok(first) = input_rx.recv() {
+                let mut batch = first;
+                while let Ok(more) = input_rx.try_recv() {
+                    batch.extend(more);
+                }
+                if shared.shutdown.load(Ordering::SeqCst)
+                    || writer.write_all(&batch).is_err()
+                    || writer.flush().is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    Ok(input)
+}
+
+impl HostPty {
+    /// Start `command` in a new PTY of `size`: descriptor-based on Unix
+    /// (handoff-capable), portable-pty elsewhere.
+    pub fn spawn(
+        terminal_id: &str,
+        command: CommandBuilder,
+        size: PtySize,
+        managed: bool,
+        events: mpsc::Sender<PtyEvent>,
+        freeze: Arc<Freeze>,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Self::spawn_fd(terminal_id, command, size, managed, events, freeze)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = freeze;
+            Self::spawn_portable(terminal_id, command, size, managed, events)
+        }
+    }
+
+    /// Through portable-pty's master (ConPTY on Windows). No handoff.
+    pub fn spawn_portable(
+        terminal_id: &str,
+        command: CommandBuilder,
+        size: PtySize,
+        managed: bool,
+        events: mpsc::Sender<PtyEvent>,
+    ) -> Result<Self> {
+        let pair = native_pty_system().openpty(size)?;
+        let child = pair.slave.spawn_command(command)?;
+        drop(pair.slave);
+        let pid = child.process_id();
+        let killer = child.clone_killer();
+        let shared = Shared::new(terminal_id);
+        spawn_waiter(terminal_id, child, shared.clone(), managed, events.clone())?;
+
+        let mut reader = pair.master.try_clone_reader()?;
+        let reader_shared = shared.clone();
+        let reader_events = events;
+        std::thread::Builder::new()
+            .name(format!("srv-read-{}", short(terminal_id)))
+            .spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if reader_shared.shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let event = PtyEvent::Output {
+                                terminal_id: reader_shared.terminal_id.clone(),
+                                bytes: buf[..n].to_vec(),
+                            };
+                            if reader_events.send(event).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                reader_shared.finish(&reader_events);
+            })?;
+
+        let writer = pair.master.take_writer()?;
+        let input = spawn_writer(terminal_id, writer, shared.clone())?;
+        Ok(Self {
+            master: Master::Portable {
+                master: Mutex::new(pair.master),
+                killer: Mutex::new(killer),
+            },
+            pid,
+            input,
+            shared,
+        })
+    }
+
+    #[cfg(unix)]
+    fn spawn_fd(
+        terminal_id: &str,
+        command: CommandBuilder,
+        size: PtySize,
+        managed: bool,
+        events: mpsc::Sender<PtyEvent>,
+        freeze: Arc<Freeze>,
+    ) -> Result<Self> {
+        let pair = native_pty_system().openpty(size)?;
+        let child = pair.slave.spawn_command(command)?;
+        drop(pair.slave);
+        let raw = pair.master.as_raw_fd().context("the PTY has no file descriptor")?;
+        // Keep our own descriptor; portable-pty's master is closed below.
+        let master = dup_fd(raw)?;
+        drop(pair.master);
+        let pid = child.process_id();
+        let pty = Self::start_fd(terminal_id, master, pid, events.clone(), freeze)?;
+        spawn_waiter(terminal_id, child, pty.shared.clone(), managed, events)?;
+        Ok(pty)
+    }
+
+    /// Take over a PTY handed over by a previous server. Its process is not
+    /// our child, so an exit is noticed at end of output, without a code.
+    #[cfg(unix)]
+    pub fn adopt(
+        terminal_id: &str,
+        master: OwnedFd,
+        pid: Option<u32>,
+        events: mpsc::Sender<PtyEvent>,
+        freeze: Arc<Freeze>,
+    ) -> Result<Self> {
+        let pty = Self::start_fd(terminal_id, master, pid, events, freeze)?;
+        *pty.shared.exit_status.lock() = Some(None);
+        Ok(pty)
+    }
+
+    #[cfg(unix)]
+    fn start_fd(
+        terminal_id: &str,
+        master: OwnedFd,
+        pid: Option<u32>,
+        events: mpsc::Sender<PtyEvent>,
+        freeze: Arc<Freeze>,
+    ) -> Result<Self> {
+        let shared = Shared::new(terminal_id);
+        let reader_fd = dup_fd(master.as_raw_fd())?;
+        let reader_shared = shared.clone();
+        let reader_events = events;
+        std::thread::Builder::new()
+            .name(format!("srv-read-{}", short(terminal_id)))
+            .spawn(move || read_fd_loop(reader_fd, reader_shared, reader_events, freeze))?;
+        let writer = File::from(dup_fd(master.as_raw_fd())?);
+        let input = spawn_writer(terminal_id, Box::new(writer), shared.clone())?;
+        Ok(Self {
+            master: Master::Fd(master),
+            pid,
+            input,
+            shared,
+        })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn write(&self, bytes: &[u8]) {
+        let _ = self.input.send(bytes.to_vec());
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        match &self.master {
+            #[cfg(unix)]
+            Master::Fd(fd) => {
+                let size = libc::winsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                // SAFETY: TIOCSWINSZ reads a winsize struct from a valid
+                // pointer on a descriptor we own.
+                unsafe {
+                    libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &size);
+                }
+            }
+            Master::Portable { master, .. } => {
+                let _ = master.lock().resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
+        }
+    }
+
+    /// Leader of the foreground process group: the program in front.
+    pub fn foreground_pid(&self) -> Option<u32> {
+        match &self.master {
+            #[cfg(unix)]
+            Master::Fd(fd) => {
+                // SAFETY: tcgetpgrp only reads from a descriptor we own.
+                let pgrp = unsafe { libc::tcgetpgrp(fd.as_raw_fd()) };
+                u32::try_from(pgrp).ok().filter(|p| *p > 0)
+            }
+            #[cfg(unix)]
+            Master::Portable { master, .. } => master
+                .lock()
+                .process_group_leader()
+                .and_then(|p| u32::try_from(p).ok()),
+            #[cfg(not(unix))]
+            Master::Portable { .. } => None,
+        }
+    }
+
+    /// End the terminal's program: on Unix SIGHUP to its process group and
+    /// SIGKILL a moment later; with portable-pty its killer.
+    pub fn kill(&self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        match &self.master {
+            #[cfg(unix)]
+            Master::Fd(_) => {
+                let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok()) else {
+                    return;
+                };
+                // SAFETY: plain signal delivery; the pid was ours (or handed
+                // to us).
+                unsafe {
+                    libc::kill(-pid, libc::SIGHUP);
+                    libc::kill(pid, libc::SIGHUP);
+                }
+                let _ = std::thread::Builder::new()
+                    .name("srv-kill".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(2));
+                        // SAFETY: as above; signal 0 only checks existence.
+                        unsafe {
+                            if libc::kill(pid, 0) == 0 {
+                                libc::kill(-pid, libc::SIGKILL);
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
+                    });
+            }
+            Master::Portable { killer, .. } => {
+                let _ = killer.lock().kill();
+            }
+        }
+    }
+
+    /// The reader stopped reading because of a freeze (portable PTYs are
+    /// never handed over and count as parked).
+    pub fn is_parked(&self) -> bool {
+        match &self.master {
+            #[cfg(unix)]
+            Master::Fd(_) => {
+                self.shared.parked.load(Ordering::SeqCst)
+                    || self.shared.exit_reported.load(Ordering::SeqCst)
+            }
+            Master::Portable { .. } => true,
+        }
+    }
+
+    /// A duplicate of the master descriptor, for a handoff.
+    #[cfg(unix)]
+    pub fn dup_master(&self) -> std::io::Result<OwnedFd> {
+        match &self.master {
+            Master::Fd(fd) => dup_fd(fd.as_raw_fd()),
+            Master::Portable { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this terminal cannot be handed over",
+            )),
+        }
+    }
+}
+
+impl Drop for HostPty {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(unix)]
+fn read_fd_loop(fd: OwnedFd, shared: Arc<Shared>, events: mpsc::Sender<PtyEvent>, freeze: Arc<Freeze>) {
+    let raw = fd.as_raw_fd();
+    let mut file = File::from(fd);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        if freeze.is_frozen() {
+            shared.parked.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        shared.parked.store(false, Ordering::SeqCst);
+        let mut poll = libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for a descriptor we own.
+        let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        // A freeze that started while polling: read nothing more.
+        if freeze.is_frozen() {
+            continue;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if events
+                    .send(PtyEvent::Output {
+                        terminal_id: shared.terminal_id.clone(),
+                        bytes: buf[..n].to_vec(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // EIO: the last process holding the terminal is gone.
+            Err(_) => break,
+        }
+    }
+    shared.finish(&events);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size() -> PtySize {
+        PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        }
+    }
+
+    /// The portable (Windows) variant, exercised here on Unix: output,
+    /// input, resize and the exit code.
+    #[test]
+    fn a_portable_pty_runs_echoes_and_reports_its_exit() -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "read line; echo \"got:$line\"; exit 7"]);
+        let pty = HostPty::spawn_portable("p", command, size(), false, tx)?;
+        assert!(pty.is_parked());
+        pty.resize(100, 30);
+        pty.write(b"hello\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(PtyEvent::Output { bytes, .. }) => seen.extend(bytes),
+                Ok(PtyEvent::Exited { exit_code, .. }) => {
+                    let text = String::from_utf8_lossy(&seen);
+                    assert!(text.contains("got:hello"), "{text:?}");
+                    assert_eq!(exit_code, Some(7));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        anyhow::bail!("no exit; output {:?}", String::from_utf8_lossy(&seen))
+    }
+}

@@ -3,6 +3,7 @@ mod agent_session;
 mod browser_commands;
 mod commands;
 mod hooks;
+pub mod server_commands;
 mod terminal_commands;
 #[cfg(test)]
 mod tests;
@@ -51,6 +52,8 @@ pub fn try_handle_cli() -> Option<i32> {
         "agent-session" => agent_session::cli_agent_session(rest),
         "hooks" => hooks::cli_hooks(rest),
         "whoami" => commands::cli_whoami(rest),
+        "server" => server_commands::cli_server(rest),
+        "session" => server_commands::cli_session(rest),
         "--help" | "-h" | "help" => {
             print_help();
             0
@@ -97,6 +100,8 @@ fn print_help() {
     eprintln!("  whoami [--json]                    Identify current terminal and project");
     eprintln!("  health [--json]                    Server health check");
     eprintln!("  pair                               Generate a pairing code for remote clients");
+    eprintln!("  server <status|list|stop|run|bridge>  Session server that keeps terminals running;");
+    eprintln!("                                     see `notmux server help`");
     eprintln!();
     eprintln!("Default output is tab-separated (grep/awk friendly).");
     eprintln!("Use --json for structured JSON output.");

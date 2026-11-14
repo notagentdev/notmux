@@ -357,6 +357,24 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
         // created. Once that process is gone the pane stays as it is: it is
         // never respawned as a shell and never fed a resume command.
         if self.workspace.read(cx).is_managed_slot(&self.slot_id) {
+            // With the session server the agent may have kept running while
+            // the app was closed: adopt its terminal again, never a new one.
+            if self.backend.reattach_existing(&terminal_id) {
+                let cwd = self.project_path.clone();
+                let terminal = Arc::new(Terminal::new(
+                    terminal_id.clone(),
+                    TerminalSize::default(),
+                    self.backend.transport(),
+                    cwd,
+                ));
+                if let Some(pid) = self.backend.get_shell_pid(&terminal_id) {
+                    terminal.set_shell_pid(pid);
+                }
+                self.terminals.lock().insert(terminal_id, terminal.clone());
+                self.terminal = Some(terminal.clone());
+                self.update_child_terminals(terminal, cx);
+                return;
+            }
             log::info!(
                 "managed pane {} has no live terminal {}; not respawning",
                 self.slot_id,
@@ -425,13 +443,16 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
         if let Some(pid) = self.backend.get_foreground_shell_pid(&terminal_id) {
             terminal.set_shell_pid(pid);
         }
-        replay_persisted_scrollback(
-            &self.project_id,
-            &self.project_path,
-            &self.slot_id,
-            &terminal,
-            &settings,
-        );
+        // The session server replays a re-attached terminal's output itself.
+        if !self.backend.replays_history_on_reattach(&terminal_id) {
+            replay_persisted_scrollback(
+                &self.project_id,
+                &self.project_path,
+                &self.slot_id,
+                &terminal,
+                &settings,
+            );
+        }
         self.terminals.lock().insert(terminal_id, terminal.clone());
         self.terminal = Some(terminal.clone());
         self.update_child_terminals(terminal, cx);

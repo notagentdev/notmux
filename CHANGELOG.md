@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Experimental session server (`notmux server`; Windows via ConPTY and a
+  token-protected loopback transport, not yet run on Windows): terminals and the
+  agents in them keep running while no NotMux window is open, move to a new
+  server version without stopping (`notmux server upgrade`, automatic for a
+  newer client) and are restored after a server or machine restart. Choose
+  the "NotMux server" session backend or set `NOTMUX_SESSION_BACKEND=server`.
+  `notmux server spawn|send|keys|read|wait|resize|kill|agents|events` drive
+  terminals and agents from scripts without the app (`wait --agent-state
+  blocked`, `agents --machines` across SSH hosts, `events` as a JSON stream).
+  Orchestrated `notmux agent` runs survive app restarts with the server.
+  `notmux server upgrade` reports whether the old server kept the terminals
+  when a handoff fails, and `--ssh <host>` upgrades another machine's server.
+  Named sessions (`--session <name>`, `notmux session list|stop`) run
+  separate servers; `notmux server report-metadata` attaches values to
+  terminals and workspaces for clients to show.
+  See `docs/session-server.md`.
+
 ## [0.2.1] - 2026-10-25
 
 ### Fixed

@@ -28,6 +28,9 @@ pub enum SessionBackend {
     Dtach,
     /// Auto-detect: prefer dtach, fallback to tmux, screen, then none (default)
     Auto,
+    /// The NotMux session server (`notmux server`) owns the PTYs; the app
+    /// attaches to it and terminals outlive the window.
+    Server,
 }
 
 impl SessionBackend {
@@ -38,6 +41,7 @@ impl SessionBackend {
             "tmux" => Self::Tmux,
             "screen" => Self::Screen,
             "dtach" => Self::Dtach,
+            "server" => Self::Server,
             "none" | "off" | "false" | "0" => Self::None,
             "auto" | "smart" | "on" | "true" | "1" => Self::Auto,
             _ => Self::None,
@@ -57,6 +61,7 @@ impl SessionBackend {
     pub fn resolve(self) -> ResolvedBackend {
         match self {
             Self::None => ResolvedBackend::None,
+            Self::Server => ResolvedBackend::Server,
             Self::Tmux => {
                 if is_tmux_available() {
                     ResolvedBackend::Tmux
@@ -109,6 +114,7 @@ impl SessionBackend {
             Self::Tmux => "tmux",
             Self::Screen => "screen",
             Self::Dtach => "dtach (minimal)",
+            Self::Server => "NotMux server (experimental)",
         }
     }
 
@@ -120,6 +126,7 @@ impl SessionBackend {
             SessionBackend::Dtach,
             SessionBackend::Tmux,
             SessionBackend::Screen,
+            SessionBackend::Server,
         ]
     }
 }
@@ -131,6 +138,8 @@ pub enum ResolvedBackend {
     Tmux,
     Screen,
     Dtach,
+    /// PTYs live in `notmux server`; commands are spawned there unwrapped.
+    Server,
 }
 
 impl ResolvedBackend {
@@ -171,7 +180,7 @@ impl ResolvedBackend {
         command: Option<&str>,
     ) -> Option<(String, Vec<String>)> {
         match self {
-            Self::None => None,
+            Self::None | Self::Server => None,
             Self::Tmux => {
                 // Use sh -c to properly chain tmux commands
                 // \; is tmux command separator - since args are passed directly via CommandBuilder
@@ -250,7 +259,8 @@ impl ResolvedBackend {
     /// Kill a session
     pub fn kill_session(&self, session_name: &str) {
         match self {
-            Self::None => {}
+            // The server kills its PTY itself (PtyManager::kill forwards it).
+            Self::None | Self::Server => {}
             Self::Tmux => {
                 #[cfg(target_os = "macos")]
                 let _ = Command::new("tmux")
@@ -375,7 +385,8 @@ pub fn resolve_for_wsl(distro: Option<&str>, preference: SessionBackend) -> Reso
     }
 
     let result = match preference {
-        SessionBackend::None => ResolvedBackend::None,
+        // The session server keeps WSL terminals itself; nothing inside WSL.
+        SessionBackend::None | SessionBackend::Server => ResolvedBackend::None,
         SessionBackend::Tmux => {
             if is_wsl_tool_available(distro, "tmux") {
                 ResolvedBackend::Tmux
@@ -470,7 +481,7 @@ impl ResolvedBackend {
         command: Option<&str>,
     ) -> Option<(String, Vec<String>)> {
         let inner_cmd = match self {
-            Self::None => return None,
+            Self::None | Self::Server => return None,
             Self::Tmux => {
                 // Tmux doesn't reference host paths or $SHELL, so delegate to build_command
                 let (_program, inner_args) = self.build_command(session_name, wsl_cwd, command)?;
@@ -521,7 +532,7 @@ impl ResolvedBackend {
 #[cfg(windows)]
 pub fn kill_wsl_session(backend: ResolvedBackend, distro: Option<&str>, session_name: &str) {
     let kill_cmd = match backend {
-        ResolvedBackend::None => return,
+        ResolvedBackend::None | ResolvedBackend::Server => return,
         ResolvedBackend::Tmux => {
             format!("tmux kill-session -t {}", shell_escape(session_name))
         }

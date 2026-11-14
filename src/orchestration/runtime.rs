@@ -147,6 +147,9 @@ struct Inner {
     generation: AtomicU64,
     /// Kills a terminal's process at shutdown, installed by the app.
     killer: std::sync::Mutex<Option<ProcessKiller>>,
+    /// The terminals live in the session server: launched processes keep
+    /// running when the app quits and are picked up again on the next start.
+    outlive_app: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -160,8 +163,20 @@ fn err(code: AgentErrorCode, message: impl Into<String>) -> AgentError {
 
 impl Runtime {
     /// Open the store under `dir`, interrupt what was live, and start.
+    #[cfg(test)]
     pub fn open(dir: &Path, vendor: VendorPaths, search_path: String) -> Result<(Runtime, Opened), AgentError> {
-        let (store, opened) = Store::open(dir, now_ms())?;
+        Self::open_keeping(dir, vendor, search_path, &|_| false)
+    }
+
+    /// Like `open`; runs whose terminal `still_running` confirms survived
+    /// the restart in the session server and keep running.
+    pub fn open_keeping(
+        dir: &Path,
+        vendor: VendorPaths,
+        search_path: String,
+        still_running: &dyn Fn(&str) -> bool,
+    ) -> Result<(Runtime, Opened), AgentError> {
+        let (store, opened) = Store::open_keeping(dir, now_ms(), still_running)?;
         let (changes, _) = watch::channel(0u64);
         let runtime = Runtime {
             inner: Arc::new(Inner {
@@ -172,9 +187,16 @@ impl Runtime {
                 changes,
                 generation: AtomicU64::new(0),
                 killer: std::sync::Mutex::new(None),
+                outlive_app: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         Ok((runtime, opened))
+    }
+
+    /// Launched processes run in the session server and outlive the app:
+    /// [`Runtime::shutdown`] leaves them running.
+    pub fn set_processes_outlive_app(&self, outlive: bool) {
+        self.inner.outlive_app.store(outlive, Ordering::SeqCst);
     }
 
     /// Install the function that kills a managed terminal's process; used
@@ -186,6 +208,10 @@ impl Runtime {
     /// Kill every launched process before the application exits. The
     /// records are settled on the next open.
     pub fn shutdown(&self) {
+        if self.inner.outlive_app.load(Ordering::SeqCst) {
+            log::info!("orchestration: agents keep running in the session server");
+            return;
+        }
         let killer = self.inner.killer.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(killer) = killer else {
             return;

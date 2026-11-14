@@ -32,15 +32,54 @@ static RUNTIME: OnceLock<runtime::Runtime> = OnceLock::new();
 /// reason when it could not be opened; the app then runs without agent
 /// orchestration and the API answers `storage_failed`.
 pub fn install() -> Result<runtime::Runtime, String> {
+    install_keeping(&|_| false)
+}
+
+/// `install` for an app whose terminals live in the session server: runs
+/// whose terminal `still_running` confirms survived the app's restart and
+/// keep running; launched processes outlive the app from now on.
+pub fn install_keeping(still_running: &dyn Fn(&str) -> bool) -> Result<runtime::Runtime, String> {
     if let Some(existing) = RUNTIME.get() {
         return Ok(existing.clone());
     }
     let vendor = harness::VendorPaths::from_env().map_err(|e| e.to_string())?;
-    let (rt, opened) = runtime::Runtime::open(&orchestration_dir(), vendor, harness::default_search_path())
-        .map_err(|e| e.to_string())?;
+    let (rt, opened) = runtime::Runtime::open_keeping(
+        &orchestration_dir(),
+        vendor,
+        harness::default_search_path(),
+        still_running,
+    )
+    .map_err(|e| e.to_string())?;
     log::info!("orchestration: store opened ({opened:?})");
     let _ = RUNTIME.set(rt.clone());
     Ok(rt)
+}
+
+/// Install the runtime for this PTY manager: with a session server, agents
+/// survive app restarts.
+pub fn install_for(pty: &crate::terminal::pty_manager::PtyManager) -> Result<runtime::Runtime, String> {
+    if let Some(server) = pty.server() {
+        let live: std::collections::HashSet<String> = server
+            .list()
+            .map(|list| {
+                list.into_iter()
+                    .filter(|t| !t.exited)
+                    .map(|t| t.terminal_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rt = install_keeping(&|id| live.contains(id))?;
+        rt.set_processes_outlive_app(true);
+        // Receive the surviving agents' output and exits again, so their
+        // ends are recorded even before a pane shows them.
+        for terminal_id in rt.live_terminal_ids() {
+            if !pty.reattach_existing(&terminal_id) {
+                log::warn!("orchestration: agent terminal {terminal_id} is gone");
+            }
+        }
+        return Ok(rt);
+    }
+    install()
 }
 
 /// The installed runtime, if any.

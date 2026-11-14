@@ -79,6 +79,18 @@ pub trait TerminalBackend: Send + Sync {
             .map(|tid| (tid.to_string(), self.get_service_pids(tid)))
             .collect()
     }
+    /// The terminal was re-attached to a live process whose recent output
+    /// the backend replays itself (the session server), so a saved
+    /// scrollback snapshot must not be replayed on top of it.
+    fn replays_history_on_reattach(&self, _terminal_id: &str) -> bool {
+        false
+    }
+    /// Attach to the terminal if its process is still running (in the
+    /// session server); never starts anything. Used for managed agent panes,
+    /// which must never be respawned as shells.
+    fn reattach_existing(&self, _terminal_id: &str) -> bool {
+        false
+    }
 }
 
 /// Local backend wrapping PtyManager for local terminal processes.
@@ -179,5 +191,13 @@ impl TerminalBackend for LocalBackend {
 
     fn get_batch_service_pids(&self, terminal_ids: &[&str]) -> HashMap<String, Vec<u32>> {
         self.pty_manager.get_batch_service_pids(terminal_ids)
+    }
+
+    fn replays_history_on_reattach(&self, terminal_id: &str) -> bool {
+        self.pty_manager.replays_history_on_reattach(terminal_id)
+    }
+
+    fn reattach_existing(&self, terminal_id: &str) -> bool {
+        self.pty_manager.reattach_existing(terminal_id)
     }
 }

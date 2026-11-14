@@ -1157,9 +1157,22 @@ pub fn ensure_terminal(
     }
 
     // Managed agent panes are never respawned: their PTY exists only while
-    // the orchestration runtime keeps it alive.
+    // the orchestration runtime keeps it alive — or, with the session
+    // server, while the agent kept running across an app restart.
     if ws.is_managed_terminal(terminal_id) {
-        return None;
+        if !backend.reattach_existing(terminal_id) {
+            return None;
+        }
+        let terminal = Arc::new(Terminal::new(
+            terminal_id.to_string(),
+            TerminalSize::default(),
+            backend.transport(),
+            String::new(),
+        ));
+        terminals
+            .lock()
+            .insert(terminal_id.to_string(), terminal.clone());
+        return Some(terminal);
     }
 
     // Find which project owns this terminal_id and get its path

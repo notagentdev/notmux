@@ -213,8 +213,9 @@ impl HeadlessApp {
         // Agent detection + lifecycle event drain (shared with the GUI)
         super::agent_detection::spawn_agent_detection(terminals.clone(), workspace.clone(), cx);
 
-        // Agent orchestration store; launched processes die with the app.
-        match crate::orchestration::install() {
+        // Agent orchestration store; launched processes die with the app
+        // unless they live in the session server.
+        match crate::orchestration::install_for(&pty_manager) {
             Ok(runtime) => {
                 let pty = pty_manager.clone();
                 runtime.set_process_killer(Arc::new(move |terminal_id: &str| pty.kill(terminal_id)));
@@ -319,6 +320,12 @@ impl HeadlessApp {
                             terminal.process_output(data);
                         }
                     }
+                    PtyEvent::Replay { terminal_id, data } => {
+                        let terminals_guard = terminals.lock();
+                        if let Some(terminal) = terminals_guard.get(terminal_id) {
+                            terminal.process_replayed_output(data);
+                        }
+                    }
                     PtyEvent::Exit {
                         terminal_id,
                         exit_code,
@@ -335,6 +342,12 @@ impl HeadlessApp {
                             let terminals_guard = terminals.lock();
                             if let Some(terminal) = terminals_guard.get(terminal_id) {
                                 terminal.process_output(data);
+                            }
+                        }
+                        PtyEvent::Replay { terminal_id, data } => {
+                            let terminals_guard = terminals.lock();
+                            if let Some(terminal) = terminals_guard.get(terminal_id) {
+                                terminal.process_replayed_output(data);
                             }
                         }
                         PtyEvent::Exit {

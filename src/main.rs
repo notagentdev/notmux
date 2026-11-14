@@ -330,6 +330,35 @@ fn set_app_menus(cx: &mut App) {
     ]);
 }
 
+/// `NOTMUX_SESSION_BACKEND` (none, dtach, tmux, screen, auto, server)
+/// overrides the configured session backend for this run without saving it.
+/// Applied before the workspace loads, because loading decides whether
+/// terminal ids are kept for reattaching.
+fn apply_session_backend_override(
+    settings_entity: &Entity<settings::SettingsState>,
+    app_settings: &mut persistence::AppSettings,
+    cx: &mut App,
+) {
+    let Ok(value) = std::env::var("NOTMUX_SESSION_BACKEND") else {
+        return;
+    };
+    let backend = crate::terminal::session_backend::SessionBackend::parse_backend(&value);
+    log::info!("NOTMUX_SESSION_BACKEND={value}: session backend {backend:?} for this run");
+    app_settings.session_backend = backend;
+    settings_entity.update(cx, |state, _cx| state.settings.session_backend = backend);
+}
+
+/// The PTY manager for the configured backend; `Server` connects to (or
+/// starts) the session server.
+fn create_pty_manager(
+    backend: crate::terminal::session_backend::SessionBackend,
+) -> (PtyManager, async_channel::Receiver<crate::terminal::pty_manager::PtyEvent>) {
+    if backend == crate::terminal::session_backend::SessionBackend::Server {
+        return PtyManager::new_with_server(&cli::server_commands::app_server());
+    }
+    PtyManager::new(backend)
+}
+
 /// `notmux pair` — generate a pairing code and write it to a file for the running server to validate.
 /// Global handle keeping the headless app entity alive for the process lifetime.
 struct GlobalHeadless(#[allow(dead_code)] Entity<HeadlessApp>);
@@ -354,6 +383,7 @@ fn run_headless(listen_addr: IpAddr) {
             });
             app_settings.active_session = None;
         }
+        apply_session_backend_override(&settings_entity, &mut app_settings, cx);
 
         // Load or create workspace
         let workspace_data = persistence::load_active_workspace(&app_settings).unwrap_or_else(|e| {
@@ -366,7 +396,7 @@ fn run_headless(listen_addr: IpAddr) {
         });
 
         // Create PTY manager
-        let (pty_manager, pty_events) = PtyManager::new(app_settings.session_backend);
+        let (pty_manager, pty_events) = create_pty_manager(app_settings.session_backend);
         let pty_manager = Arc::new(pty_manager);
 
         // Create the headless app entity (starts PTY loop, command loop, and remote server)
@@ -642,6 +672,7 @@ fn main() {
             });
             app_settings.active_session = None;
         }
+        apply_session_backend_override(&settings_entity, &mut app_settings, cx);
 
         // Load or create workspace
         let workspace_data = persistence::load_active_workspace(&app_settings).unwrap_or_else(|e| {
@@ -728,7 +759,7 @@ fn main() {
         // ExtensionSettingsStore (registered above) — no separate globals needed.
 
         // Create PTY manager with session backend from settings
-        let (pty_manager, pty_events) = PtyManager::new(app_settings.session_backend);
+        let (pty_manager, pty_events) = create_pty_manager(app_settings.session_backend);
         let pty_manager = Arc::new(pty_manager);
 
         // Create the main window

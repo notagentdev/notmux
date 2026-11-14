@@ -699,6 +699,13 @@ impl Terminal {
         self.process_output_inner(data, false, true);
     }
 
+    /// Output history replayed by the session server on re-attach: real
+    /// content (kept for snapshots), but queries in it are history and must
+    /// not be answered.
+    pub fn process_replayed_output(&self, data: &[u8]) {
+        self.process_output_inner(data, true, true);
+    }
+
     /// Replay persisted scrollback, keep it for the next snapshot, and suppress
     /// emulator-generated replies so the live shell never receives them.
     pub fn restore_scrollback_output(&self, data: &[u8]) {
