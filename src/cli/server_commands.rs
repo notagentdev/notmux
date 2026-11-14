@@ -1,4 +1,4 @@
-//! `notmux server …`: run, inspect and drive the session
+//! `notmux server …` and `notmux tui`: run, inspect and drive the session
 //! server that owns the terminals.
 
 use crate::workspace::persistence::config_dir;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Seconds without terminals and clients after which the server exits.
 const DEFAULT_IDLE_EXIT_SECS: u64 = 30;
-/// Other machines (`agents --machines`), one per line:
+/// Machines `notmux tui` connects to besides this one, one per line:
 /// `host [notmux path on host]`.
 const MACHINES_FILE: &str = "tui-machines";
 
@@ -120,6 +120,17 @@ pub fn cli_session(rest: &[String]) -> i32 {
             }
             0
         }
+        Some("attach") => match args.first() {
+            Some(name) => {
+                let mut tui_args = vec!["--session".to_string(), name.clone()];
+                tui_args.extend(args.iter().skip(1).cloned());
+                cli_tui(&tui_args)
+            }
+            None => {
+                eprintln!("usage: notmux session attach <name>");
+                2
+            }
+        },
         Some("stop") => match args.first() {
             Some(name) => match take_session_flag(&["--session".to_string(), name.clone()]) {
                 Ok(_) => stop(),
@@ -134,10 +145,10 @@ pub fn cli_session(rest: &[String]) -> i32 {
             }
         },
         _ => {
-            eprintln!("Usage: notmux session list | stop <name>");
+            eprintln!("Usage: notmux session list | attach <name> | stop <name>");
             eprintln!("  Named sessions are separate servers with their own terminals and saved");
             eprintln!("  state. `--session <name>` (or NOTMUX_SESSION) selects one for any");
-            eprintln!("  `notmux server …` command. The app uses `default`.");
+            eprintln!("  `notmux server …` command and for `notmux tui`. The app uses `default`.");
             2
         }
     }
@@ -185,7 +196,7 @@ fn print_help() {
     eprintln!("Usage: notmux server <command>");
     eprintln!();
     eprintln!("The session server owns the terminals, so they keep running while no");
-    eprintln!("NotMux window is open, survive upgrades (`upgrade`), and");
+    eprintln!("NotMux window or `notmux tui` is open, survive upgrades (`upgrade`), and");
     eprintln!("come back after a restart. It starts on demand and exits by itself once it");
     eprintln!("has no terminals and no clients.");
     eprintln!();
@@ -195,7 +206,7 @@ fn print_help() {
     eprintln!("                      Agents and their state, on this and/or other machines");
     eprintln!("                      (--machines: the hosts in tui-machines)");
     eprintln!("  report-metadata [<id>] [--workspace <name>] --token k=v… [--clear k]…");
-    eprintln!("                      Metadata for clients' displays (`$k` tokens)");
+    eprintln!("                      Values for `$k` tokens in the tui sidebar");
     eprintln!("  --session <name>    Use a named session (also NOTMUX_SESSION; `notmux session`)");
     eprintln!("  events [--interval <ms>]   One JSON line per change: started, exited, removed,");
     eprintln!("                      agent_started, agent_state");
@@ -218,6 +229,8 @@ fn print_help() {
     eprintln!("  keys <id> <key>...                         Send special keys (enter, esc, ctrl-c, up, …)");
     eprintln!("  resize <id> <cols> <rows>                  Resize a terminal");
     eprintln!("  kill <id>                                  Kill a terminal");
+    eprintln!();
+    eprintln!("The interactive client is `notmux tui` (see `notmux tui --help`).");
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -254,7 +267,7 @@ fn run(args: &[String]) -> i32 {
         version: server.version,
         idle_exit: Duration::from_secs(idle_secs),
         adopt: flag_value(args, "--adopt").map(Into::into),
-        observer: None,
+        observer: crate::cli::plugin_commands::server_observer(),
     };
     match host::run(options) {
         Ok(()) => 0,
@@ -563,7 +576,7 @@ fn resize(args: &[String]) -> i32 {
 }
 
 /// One change between two listings, for `events`.
-fn changes(before: &[TerminalInfo], after: &[TerminalInfo]) -> Vec<serde_json::Value> {
+pub(crate) fn changes(before: &[TerminalInfo], after: &[TerminalInfo]) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for t in after {
         match before.iter().find(|b| b.terminal_id == t.terminal_id) {
@@ -759,7 +772,7 @@ fn upgrade(args: &[String]) -> i32 {
 use notmux_terminal::pty_server::protocol::WORKSPACE_METADATA_KEY;
 
 /// `report-metadata [<id>] [--workspace <name>] --token k=v… [--clear k]…`:
-/// values for `$name` tokens in clients' displays (herdr's
+/// values for `$name` tokens in `notmux tui`'s sidebar (herdr's
 /// `pane/workspace report-metadata`). Without an id: the terminal this runs
 /// in (`NOTMUX_TERMINAL_ID`).
 fn report_metadata(args: &[String]) -> i32 {
@@ -1095,6 +1108,76 @@ fn parse_machines(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `notmux tui [--local] [--ssh <host>]… [--remote-command <cmd>]`
+pub fn cli_tui(args: &[String]) -> i32 {
+    let owned = match take_session_flag(args) {
+        Ok(rest) => rest,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let args = owned.as_slice();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        eprintln!("Usage: notmux tui [--session <name>] [--local] [--ssh <host>]... [--remote-command <notmux path on host>]");
+        eprintln!();
+        eprintln!("Terminal client for the session server, modelled on herdr: workspaces of tabs of");
+        eprintln!("split panes over the terminals of this machine and/or other machines over SSH,");
+        eprintln!("with every agent and its state in the sidebar. Terminals keep running when you");
+        eprintln!("detach (ctrl+b q) or lose the connection; `notmux tui` re-attaches.");
+        eprintln!("Without --ssh: this machine plus the machines listed in");
+        eprintln!("{} (`host [notmux path]` per line).", config_dir().join(MACHINES_FILE).display());
+        eprintln!();
+        eprintln!("herdr's keys after ctrl+b: c new tab · v / - split · hjkl focus · z zoom ·");
+        eprintln!("  shift+n new workspace · w workspaces · g go to · [ copy · r resize · x close ·");
+        eprintln!("  b sidebar · ? all keys · q detach. Config: {}", config_dir().join("tui.toml").display());
+        return 0;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let remote_command = flag_value(args, "--remote-command").unwrap_or("notmux");
+    let ssh_hosts = flag_values(args, "--ssh");
+    let mut targets = Vec::new();
+    if ssh_hosts.is_empty() || args.iter().any(|a| a == "--local") {
+        targets.push(notmux_tui::Target::Local(local_server()));
+    }
+    if ssh_hosts.is_empty() {
+        let file = config_dir().join(MACHINES_FILE);
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for (host, command) in parse_machines(&text) {
+                targets.push(notmux_tui::Target::Ssh {
+                    host,
+                    remote_command: command,
+                });
+            }
+        }
+    }
+    for host in ssh_hosts {
+        targets.push(notmux_tui::Target::Ssh {
+            host: host.to_string(),
+            remote_command: remote_command.to_string(),
+        });
+    }
+    let resume_agents = notmux_workspace::settings::load_settings().auto_resume_agent_sessions;
+    let options = notmux_tui::Options {
+        resume_agents,
+        config_dir: config_dir(),
+        session: session(),
+    };
+    match notmux_tui::run(targets, version, options) {
+        Ok(notmux_tui::Exit::Detached) => {
+            eprintln!("detached; the terminals keep running. `notmux tui` re-attaches.");
+            0
+        }
+        Ok(notmux_tui::Exit::ConnectionLost) => {
+            eprintln!("connection lost; the terminals keep running on their machines.");
+            1
+        }
+        Err(e) => {
+            eprintln!("notmux tui: {e:#}");
+            1
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

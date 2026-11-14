@@ -20,10 +20,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Orchestrated `notmux agent` runs survive app restarts with the server.
   `notmux server upgrade` reports whether the old server kept the terminals
   when a handoff fails, and `--ssh <host>` upgrades another machine's server.
-  Named sessions (`--session <name>`, `notmux session list|stop`) run
+  Named sessions (`--session <name>`, `notmux session list|attach|stop`) run
   separate servers; `notmux server report-metadata` attaches values to
   terminals and workspaces for clients to show.
   See `docs/session-server.md`.
+- Experimental `notmux tui`, modelled on herdr's TUI: workspaces of tabs of
+  split panes over the terminals of several machines (local and
+  `--ssh <host>`, or listed in `tui-machines`); a sidebar with the workspaces
+  (state, git branch, ahead/behind) and every agent with its state; herdr's
+  keys (`ctrl+b`) with navigate, resize and copy modes, a go-to picker with
+  search and state filters, rename dialogs, pane swap, border dragging,
+  context menus, notifications when an agent finishes or needs input,
+  popups and custom commands, git worktree workspaces and a `tui.toml`
+  config with herdr's options (keys, theme, `[ui]`, notifications delivered as
+  toast, terminal or system notifications, sounds, configurable sidebar rows
+  with tokens, rules and reported metadata, IME cursor, ASCII input source in
+  prefix mode). Kitty graphics in panes are shown in compatible terminals.
+  Plugins follow herdr's plugin v1 (`notmux plugin install|link|…`, actions,
+  event and startup hooks, panes, link handlers). The layout is saved on the
+  server; detaching leaves everything running; restored terminals resume their
+  agent conversation. See `docs/tui.md`.
 
 ## [0.2.1] - 2026-10-25
 
