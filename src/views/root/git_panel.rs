@@ -328,6 +328,14 @@ impl RootView {
             .pr(px(right_reserve))
             .border_b_1()
             .border_color(rgb(t.border))
+            // The empty bar moves the window like the rest of the title-bar
+            // row (the pills stop mouse-down propagation): the latch on macOS,
+            // the OS hit-test area on Windows.
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.title_should_move = true),
+            )
             .child(render_tab(
                 self,
                 super::RightView::Git,
@@ -421,6 +429,11 @@ impl RootView {
                     .bg(rgb(t.bg_header))
                     .border_b_1()
                     .border_color(rgb(t.border))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.title_should_move = true),
+                    )
                     .child(
                         svg()
                             .path("icons/pinned.svg")
