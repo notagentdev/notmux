@@ -248,6 +248,32 @@ static NOTAGENT_POLICY: Policy = Policy {
     skip_claude_hook_settings: false,
 };
 
+/// notagent-lite (`src/cli/args.ts`): notagent's flags minus `--export`,
+/// plus extensions and `--use-theme`.
+static NOTAGENT_LITE_POLICY: Policy = Policy {
+    value_options: &[
+        "--provider", "--model", "--models", "--api-key", "--thinking",
+        "--system-prompt", "--append-system-prompt", "--mode", "--session",
+        "--fork", "--session-id", "--name", "-n", "--session-dir", "--tools",
+        "-t", "--exclude-tools", "-xt", "--extension", "-e", "--skill",
+        "--prompt-template", "--theme", "--tui-mode", "--use-theme",
+    ],
+    optional_value_options: EMPTY,
+    variadic_options: EMPTY,
+    non_restorable_commands: EMPTY,
+    dropped_options: &[
+        "--session", "--session-id", "--fork", "--continue", "-c", "--resume",
+        "-r", "--no-session",
+    ],
+    dropped_option_prefixes: &["--session=", "--session-id=", "--fork="],
+    reject_options: &[
+        "--print", "-p", "--list-models", "--help", "-h", "--version", "-v",
+    ],
+    resume_subcommand: None,
+    preserve_first_positional: false,
+    skip_claude_hook_settings: false,
+};
+
 // Runtime/interpreter flags that may appear in captured argv but are not
 // portable session options.
 fn runtime_only_option_width(arg: &str) -> Option<usize> {
@@ -269,6 +295,7 @@ fn kind_executable_names(kind: &str) -> &'static [&'static str] {
         "claude" => &["claude"],
         "codex" => &["codex"],
         "notagent" => &["notagent"],
+        "notagent-lite" => &["notagent-lite"],
         "opencode" => &["opencode"],
         "pi" => &["pi"],
         "cursor" => &["cursor-agent", "cursor"],
@@ -311,6 +338,7 @@ pub fn preserved_launch_args(kind: &str, tail: &[String]) -> Option<Vec<String>>
         "pi" => preserve_options(tail, &PI_POLICY),
         "antigravity" => preserve_options(tail, &ANTIGRAVITY_POLICY),
         "notagent" => preserve_options(tail, &NOTAGENT_POLICY),
+        "notagent-lite" => preserve_options(tail, &NOTAGENT_LITE_POLICY),
         _ => None,
     }
 }

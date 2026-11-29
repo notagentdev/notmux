@@ -1638,6 +1638,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more 2.1.1",
  "document-features",
+ "filedescriptor",
  "mio 1.2.1",
  "parking_lot",
  "rustix 1.1.4",
@@ -5242,8 +5243,8 @@ dependencies = [
  "notmux-files",
  "notmux-git",
  "notmux-hooks",
+ "notmux-layout",
  "notmux-markdown",
- "notmux-remote-client",
  "notmux-services",
  "notmux-terminal",
  "notmux-theme",
@@ -5436,23 +5437,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "notmux-remote-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "gpui",
- "log",
- "notmux-core",
- "notmux-terminal",
- "notmux-workspace",
- "parking_lot",
- "reqwest",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "notmux-services"
 version = "0.1.0"
 dependencies = [
@@ -5496,6 +5480,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sysinfo 0.33.1",
  "uuid",
 ]
 
@@ -5517,13 +5502,20 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "base64",
+ "crossterm",
+ "libc",
  "log",
+ "notagent_theme",
  "notmux-core",
+ "notmux-git",
+ "notmux-layout",
+ "notmux-state",
  "notmux-terminal",
  "ratatui",
  "regex",
  "serde",
  "serde_json",
+ "signal-hook",
  "toml_edit 0.22.27",
  "uuid",
 ]
@@ -5569,17 +5561,10 @@ dependencies = [
 name = "notmux-views-remote"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "gpui",
- "gpui-component",
- "log",
- "notmux-core",
- "notmux-remote-client",
+ "notmux-terminal",
  "notmux-ui",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -5639,6 +5624,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol",
+ "uuid",
 ]
 
 [[package]]

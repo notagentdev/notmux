@@ -433,7 +433,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             Some(
                 ref n @ (LayoutNode::Terminal { .. }
                 | LayoutNode::Editor { .. }
-                | LayoutNode::Browser { .. }),
+                | LayoutNode::Browser { .. }
+                | LayoutNode::Board { .. }),
             ) => std::slice::from_ref(n),
             _ => &[],
         };
@@ -513,6 +514,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 let pane_id = match child {
                     LayoutNode::Editor { slot_id, .. }
                     | LayoutNode::Browser { slot_id, .. }
+                    | LayoutNode::Board { slot_id }
                     | LayoutNode::Terminal { slot_id, terminal_id: None, .. } => Some(slot_id.clone()),
                     _ => terminal_id.clone(),
                 };
@@ -557,6 +559,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                         .filter(|h| !h.is_empty())
                         .unwrap_or("Browser")
                         .to_string()
+                } else if matches!(child, LayoutNode::Board { .. }) {
+                    "Board".to_string()
                 } else if let Some(ref tid) = terminal_id {
                     if let Some(ref p) = project_for_names {
                         let osc_title = terminals.lock().get(tid).and_then(|t| t.title());
@@ -1145,7 +1149,8 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             match children.first() {
                 Some(LayoutNode::Terminal { terminal_id, .. }) => terminal_id.clone(),
                 Some(LayoutNode::Editor { slot_id, .. })
-                | Some(LayoutNode::Browser { slot_id, .. }) => Some(slot_id.clone()),
+                | Some(LayoutNode::Browser { slot_id, .. })
+                | Some(LayoutNode::Board { slot_id }) => Some(slot_id.clone()),
                 _ => None,
             }
         } else {

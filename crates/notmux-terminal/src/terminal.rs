@@ -13,21 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-const REPLAY_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
-
-/// Trim a replay buffer with hysteresis: when it exceeds the cap, cut it back
-/// to HALF the cap in one drain. Trimming to exactly the cap would memmove
-/// ~4MB on EVERY subsequent PTY chunk once full (`drain(..overflow)` shifts
-/// the whole tail) — with a chatty terminal that is hundreds of MB/s of
-/// copying on the event loop. Hysteresis amortizes it to one drain per 2MB
-/// of new output; snapshots only use the newest `max_lines` anyway.
-fn trim_replay_buffer(buffer: &mut Vec<u8>) {
-    if buffer.len() > REPLAY_BUFFER_MAX_BYTES {
-        let overflow = buffer.len() - REPLAY_BUFFER_MAX_BYTES / 2;
-        buffer.drain(..overflow);
-    }
-}
-
 /// Transport trait for terminal I/O operations.
 /// Implemented by PtyManager (local) and RemoteTransport (remote).
 pub trait TerminalTransport: Send + Sync {
@@ -129,6 +114,32 @@ pub struct ManagedRunInfo {
     /// `cancelled`, `interrupted`, `queued`), workers only.
     pub task_state: Option<String>,
 }
+/// The newest mouse pointer shape in `data`: `ESC ] 22 ; <name> BEL` or
+/// `… ESC \`. `Some("")` asks for the default. A sequence split across two
+/// reads is missed, like the notifications below.
+fn extract_osc_pointer(data: &[u8]) -> Option<String> {
+    const START: &[u8] = b"\x1b]22;";
+    let mut found = None;
+    let mut i = 0;
+    while let Some(offset) = data[i..].windows(START.len()).position(|w| w == START) {
+        let begin = i + offset + START.len();
+        let end = data[begin..]
+            .iter()
+            .position(|&b| b == 0x07 || b == 0x1b)
+            .map(|e| begin + e);
+        let Some(end) = end else {
+            break;
+        };
+        let name = &data[begin..end];
+        // CSS cursor names: short, lowercase letters and dashes.
+        if name.len() <= 32 && name.iter().all(|b| b.is_ascii_lowercase() || *b == b'-') {
+            found = Some(String::from_utf8_lossy(name).into_owned());
+        }
+        i = end;
+    }
+    found
+}
+
 fn extract_osc_notifications(data: &[u8]) -> Vec<TerminalNotification> {
     let mut out = Vec::new();
     let bytes = data;
@@ -435,8 +446,7 @@ pub struct SnapshotStats {
     pub cols: u16,
     pub rows: u16,
     pub pending_output_len: usize,
-    pub replay_buffer_len: usize,
-    pub restored_replay_buffer_len: usize,
+    pub restored_history_len: usize,
     pub restored_from_snapshot: bool,
     pub had_user_input: bool,
     pub content_generation: u64,
@@ -455,6 +465,9 @@ pub struct Terminal {
     title: Arc<Mutex<Option<String>>>,
     has_bell: Arc<Mutex<bool>>,
     last_notification: Arc<Mutex<Option<TerminalNotification>>>,
+    /// The mouse pointer shape the program asked for with OSC 22 (a CSS
+    /// cursor name); `None` for the default.
+    mouse_pointer: Mutex<Option<String>>,
     /// True when an OSC-announced notification has not yet been forwarded to
     /// the OS notification system (drained via `take_unposted_notification`).
     notification_unposted: AtomicBool,
@@ -469,22 +482,16 @@ pub struct Terminal {
     /// Set by the orchestration runtime for managed panes.
     managed_run: Mutex<Option<ManagedRunInfo>>,
     pending_output: Mutex<Vec<u8>>,
-    /// Rolling PTY byte stream used for persistent scrollback snapshots.
+    /// Rendered history seeded from a persisted snapshot during revival.
     ///
-    /// This mirrors VS Code's revive path at a smaller scale: persist the bytes
-    /// that fed the terminal emulator rather than reconstructing bytes from the
-    /// already-rendered grid, which bakes stale column spacing into snapshots.
-    replay_buffer: Mutex<Vec<u8>>,
-    /// Raw bytes loaded from a persisted snapshot during terminal revival.
-    ///
-    /// Mirrors VS Code's `rawReviveBuffer`: while the terminal has only been
-    /// replayed and not interacted with, persistence writes this raw buffer
-    /// back instead of the visible buffer that includes restore UI text and a
-    /// freshly spawned shell prompt.
-    restored_replay_buffer: Mutex<Vec<u8>>,
+    /// While the terminal has only been restored and not interacted with,
+    /// persistence writes this back unchanged instead of the visible grid,
+    /// which also holds the restore banner and the freshly spawned prompt —
+    /// otherwise every restart would append another prompt to the history.
+    restored_history: Mutex<Vec<u8>>,
     /// Whether this terminal instance was revived from a persisted snapshot.
     ///
-    /// Kept separate from `restored_replay_buffer` so an empty raw revive buffer
+    /// Kept separate from `restored_history` so an empty restored history
     /// still has explicit lifecycle semantics and fresh terminals are never
     /// mistaken for restored sessions.
     restored_from_snapshot: AtomicBool,
@@ -507,11 +514,6 @@ pub struct Terminal {
     had_user_input: AtomicBool,
     /// Bumped on every user input; lets observers detect "input since snapshot"
     input_generation: AtomicU64,
-    /// Best-effort tracking of the current shell input line.
-    current_input_line: Mutex<String>,
-    /// Last submitted shell command, used to persist alt-screen sessions without
-    /// replaying TUI control sequences.
-    last_submitted_command: Mutex<Option<String>>,
     /// Set after an alternate-screen app returns to the normal screen. The next
     /// normal-buffer output may need to be moved below preserved lines under the cursor.
     pending_cursor_below_guard: AtomicBool,
@@ -564,13 +566,13 @@ impl Terminal {
             title,
             has_bell,
             last_notification,
+            mouse_pointer: Mutex::new(None),
             notification_unposted: AtomicBool::new(false),
             notification_sticky: AtomicBool::new(false),
             agent: Mutex::new(AgentRuntime::default()),
             managed_run: Mutex::new(None),
             pending_output: Mutex::new(Vec::new()),
-            replay_buffer: Mutex::new(Vec::new()),
-            restored_replay_buffer: Mutex::new(Vec::new()),
+            restored_history: Mutex::new(Vec::new()),
             restored_from_snapshot: AtomicBool::new(false),
             suppress_pty_responses,
             dirty: AtomicBool::new(false),
@@ -581,100 +583,32 @@ impl Terminal {
             waiting_for_input: AtomicBool::new(false),
             had_user_input: AtomicBool::new(false),
             input_generation: AtomicU64::new(0),
-            current_input_line: Mutex::new(String::new()),
-            last_submitted_command: Mutex::new(None),
             pending_cursor_below_guard: AtomicBool::new(false),
             last_viewed_time: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
-    /// Capture up to `max_lines` of replayable PTY output bytes. The `cwd` is
-    /// embedded in the snapshot header so the next launch can spawn the shell
-    /// in the same directory the user was last working in.
+    /// Capture up to `max_lines` rows of rendered history as a snapshot, like
+    /// herdr's `snapshot_history`. The `cwd` is embedded in the snapshot header
+    /// so the next launch can spawn the shell in the same directory the user
+    /// was last working in.
+    ///
+    /// A terminal that was restored and never touched writes its restored
+    /// history back unchanged, so restarts don't pile up banners and prompts.
     pub fn capture_scrollback(&self, max_lines: u32, cwd: Option<&str>) -> Vec<u8> {
-        let replay_bytes = self.replay_buffer.lock().clone();
         let size = self.resize_state.lock().size;
-        crate::scrollback_snapshot::capture_raw(&replay_bytes, size.cols, size.rows, max_lines, cwd)
-    }
-
-    /// Capture scrollback by merging the existing persisted snapshot with new
-    /// live PTY output, then trimming the combined stream to `max_lines`.
-    pub fn capture_scrollback_merged(
-        &self,
-        dir: &std::path::Path,
-        key: &str,
-        max_lines: u32,
-        cwd: Option<&str>,
-    ) -> Vec<u8> {
-        let size = self.resize_state.lock().size;
-
-        if self.is_alt_screen() {
-            return self.capture_alt_screen_command(size, max_lines, cwd);
-        }
-
-        if self.restored_from_snapshot.load(Ordering::Relaxed)
+        let history = if self.restored_from_snapshot.load(Ordering::Relaxed)
             && !self.had_user_input.load(Ordering::Relaxed)
         {
-            let restored_replay_bytes = self.restored_replay_buffer.lock().clone();
-            return crate::scrollback_snapshot::capture_raw(
-                &restored_replay_bytes,
-                size.cols,
-                size.rows,
-                max_lines,
-                cwd,
-            );
-        }
-        let replay_bytes = self.replay_buffer.lock().clone();
-        crate::scrollback_snapshot::merge_existing_with_capture(
-            crate::scrollback_snapshot::MergeCapture {
-                dir,
-                key,
-                restored_replay_bytes: &[],
-                replay_bytes: &replay_bytes,
-                cols: size.cols,
-                rows: size.rows,
-                max_lines,
-                cwd,
-            },
-        )
-    }
-
-    fn capture_alt_screen_command(
-        &self,
-        size: TerminalSize,
-        max_lines: u32,
-        cwd: Option<&str>,
-    ) -> Vec<u8> {
-        let replay_bytes = self.replay_buffer.lock().clone();
-        let prefix = replay_prefix_before_alt_screen(&replay_bytes).unwrap_or(&[]);
-        let command = self.last_submitted_command.lock().clone();
-        let command = command.as_deref().map(str::trim).filter(|cmd| !cmd.is_empty());
-
-        if prefix.is_empty() && command.is_none() {
-            return Vec::new();
-        }
-
-        let mut bytes =
-            Vec::with_capacity(prefix.len() + command.map(|cmd| cmd.len() + 2).unwrap_or(0));
-        bytes.extend_from_slice(prefix);
-
-        if let Some(command) = command
-            && !byte_slice_contains(prefix, command.as_bytes())
-        {
-            if !bytes.is_empty() && !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
-                bytes.extend_from_slice(b"\r\n");
-            }
-            bytes.extend_from_slice(command.as_bytes());
-            bytes.extend_from_slice(b"\r\n");
-        }
-
-        crate::scrollback_snapshot::capture_raw(&bytes, size.cols, size.rows, max_lines, cwd)
+            self.restored_history.lock().clone()
+        } else {
+            history_to_unwrapped_ansi(&self.term.lock(), max_lines as usize)
+        };
+        crate::scrollback_snapshot::encode(&history, size.cols, size.rows, cwd)
     }
 
     pub fn capture_scrollback_snapshot(
         &self,
-        dir: &std::path::Path,
-        key: &str,
         max_lines: u32,
         cwd: Option<&str>,
         _reason: SnapshotReason,
@@ -682,7 +616,7 @@ impl Terminal {
         self.drain_pending_output_for_snapshot();
         let stats = self.snapshot_stats();
 
-        let bytes = self.capture_scrollback_merged(dir, key, max_lines, cwd);
+        let bytes = self.capture_scrollback(max_lines, cwd);
         (bytes, stats)
     }
 
@@ -693,52 +627,30 @@ impl Terminal {
 
     /// Replay previously persisted terminal output.
     ///
-    /// Unlike live PTY output this must not be appended to the replay buffer
-    /// again, and emulator-generated replies must not be sent to the new shell.
+    /// Emulator-generated replies must not be sent to the new shell.
     pub fn replay_output(&self, data: &[u8]) {
         self.process_output_inner(data, false, true);
     }
 
     /// Output history replayed by the session server on re-attach: real
-    /// content (kept for snapshots), but queries in it are history and must
-    /// not be answered.
+    /// content, but queries in it are history and must not be answered.
     pub fn process_replayed_output(&self, data: &[u8]) {
         self.process_output_inner(data, true, true);
     }
 
-    /// Replay persisted scrollback, keep it for the next snapshot, and suppress
-    /// emulator-generated replies so the live shell never receives them.
-    pub fn restore_scrollback_output(&self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        self.restored_from_snapshot.store(true, Ordering::Relaxed);
-        self.restored_replay_buffer.lock().extend_from_slice(data);
-        self.record_replay_bytes(data);
-        self.process_output_inner(data, false, true);
-    }
-
-    /// Restore raw scrollback plus visible revive text.
-    ///
-    /// The raw bytes are retained separately for replay-only persistence, while
-    /// the visible replay buffer is initialized with exactly what the user sees.
-    pub fn restore_scrollback_with_initial_text(&self, raw: &[u8], initial_text: &[u8]) {
-        if raw.is_empty() && initial_text.is_empty() {
+    /// Seed rendered history (herdr's `seed_history_ansi`) plus visible revive
+    /// text. The history is kept for persistence until the user interacts; the
+    /// revive text only goes to the screen.
+    pub fn restore_scrollback_with_initial_text(&self, history: &[u8], initial_text: &[u8]) {
+        if history.is_empty() && initial_text.is_empty() {
             return;
         }
 
         self.restored_from_snapshot.store(true, Ordering::Relaxed);
-        self.restored_replay_buffer.lock().extend_from_slice(raw);
-        self.process_output_inner(raw, false, true);
+        self.restored_history.lock().extend_from_slice(history);
+        self.process_output_inner(history, false, true);
 
         let initial_text = self.initial_text_after_restored_cursor(initial_text);
-        {
-            let mut replay = self.replay_buffer.lock();
-            replay.extend_from_slice(raw);
-            replay.extend_from_slice(&initial_text);
-            trim_replay_buffer(&mut replay);
-        }
-
         self.process_output_inner(&initial_text, false, true);
     }
 
@@ -803,25 +715,25 @@ impl Terminal {
             .unwrap_or(0)
     }
 
-    fn process_output_inner(&self, data: &[u8], record_replay: bool, suppress_replies: bool) {
+    fn process_output_inner(&self, data: &[u8], live: bool, suppress_replies: bool) {
         if data.is_empty() {
             return;
         }
-        if record_replay
+        if live
             && !suppress_replies
             && let Some((before_exit, after_exit)) = split_after_alt_screen_exit(data)
         {
-            self.process_output_inner(before_exit, record_replay, suppress_replies);
-            self.process_output_inner(after_exit, record_replay, suppress_replies);
+            self.process_output_inner(before_exit, live, suppress_replies);
+            self.process_output_inner(after_exit, live, suppress_replies);
             return;
         }
         let was_alt_screen = self.is_alt_screen();
-        let data = if record_replay {
+        let data = if live {
             self.output_after_cursor_guarded(data)
         } else {
             data.to_vec()
         };
-        if record_replay && !suppress_replies && let Some(notif) = extract_osc_notifications(&data).into_iter().last() {
+        if live && !suppress_replies && let Some(notif) = extract_osc_notifications(&data).into_iter().last() {
             // Same lifecycle effect as a hook-sent badge (idle → done), so it
             // goes through the transition report like every other path.
             let before = self.agent_state();
@@ -830,11 +742,13 @@ impl Terminal {
             self.notification_unposted.store(true, Ordering::Relaxed);
             self.report_transition(before, "notification", None);
         }
+        // The program's pointer shape (OSC 22), also from a replay: the
+        // newest one counts.
+        if let Some(shape) = extract_osc_pointer(&data) {
+            *self.mouse_pointer.lock() = (!shape.is_empty() && shape != "default").then_some(shape);
+        }
         if suppress_replies {
             self.suppress_pty_responses.store(true, Ordering::Relaxed);
-        }
-        if record_replay {
-            self.record_replay_bytes(&data);
         }
         let mut term = self.term.lock();
         let mut processor = self.processor.lock();
@@ -856,54 +770,11 @@ impl Terminal {
         *self.last_output_time.lock() = Instant::now();
     }
 
-    fn record_replay_bytes(&self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        let mut buffer = self.replay_buffer.lock();
-        buffer.extend_from_slice(data);
-        trim_replay_buffer(&mut buffer);
-    }
-
     fn mark_session_interaction(&self) {
         self.had_user_input.store(true, Ordering::Relaxed);
         self.input_generation.fetch_add(1, Ordering::Relaxed);
         self.restored_from_snapshot.store(false, Ordering::Relaxed);
-        self.restored_replay_buffer.lock().clear();
-    }
-
-    fn record_user_input_for_command(&self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-
-        let Ok(text) = std::str::from_utf8(data) else {
-            return;
-        };
-        if text.contains('\u{1b}') {
-            return;
-        }
-
-        let mut line = self.current_input_line.lock();
-        for ch in text.chars() {
-            match ch {
-                '\r' | '\n' => {
-                    let submitted = line.trim();
-                    if !submitted.is_empty() {
-                        *self.last_submitted_command.lock() = Some(submitted.to_string());
-                    }
-                    line.clear();
-                }
-                '\u{7f}' | '\u{8}' => {
-                    line.pop();
-                }
-                '\u{3}' | '\u{4}' => {
-                    line.clear();
-                }
-                ch if !ch.is_control() => line.push(ch),
-                _ => {}
-            }
-        }
+        self.restored_history.lock().clear();
     }
 
     /// Enqueue output data for deferred processing.
@@ -949,8 +820,7 @@ impl Terminal {
             cols: size.cols,
             rows: size.rows,
             pending_output_len: self.pending_output.lock().len(),
-            replay_buffer_len: self.replay_buffer.lock().len(),
-            restored_replay_buffer_len: self.restored_replay_buffer.lock().len(),
+            restored_history_len: self.restored_history.lock().len(),
             restored_from_snapshot: self.restored_from_snapshot.load(Ordering::Relaxed),
             had_user_input: self.had_user_input.load(Ordering::Relaxed),
             content_generation: self.content_generation.load(Ordering::Relaxed),
@@ -973,7 +843,6 @@ impl Terminal {
     /// Automatically scrolls to bottom if scrolled into history
     pub fn send_input(&self, input: &str) {
         self.mark_session_interaction();
-        self.record_user_input_for_command(input.as_bytes());
         self.scroll_to_bottom();
         self.transport
             .send_input(&self.terminal_id, input.as_bytes());
@@ -994,7 +863,6 @@ impl Terminal {
                 .replace("\x1b[200~", "")
                 .replace("\x1b[201~", "")
                 .replace('\x1b', "");
-            self.record_user_input_for_command(sanitized.as_bytes());
             let mut buf = Vec::with_capacity(sanitized.len() + 12);
             buf.extend_from_slice(b"\x1b[200~");
             buf.extend_from_slice(sanitized.as_bytes());
@@ -1003,7 +871,6 @@ impl Terminal {
         } else {
             // Without bracketed paste, terminals submit lines with carriage returns.
             let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-            self.record_user_input_for_command(normalized.as_bytes());
             self.transport
                 .send_input(&self.terminal_id, normalized.as_bytes());
         }
@@ -1013,7 +880,6 @@ impl Terminal {
     /// Automatically scrolls to bottom if scrolled into history
     pub fn send_bytes(&self, data: &[u8]) {
         self.mark_session_interaction();
-        self.record_user_input_for_command(data);
         self.scroll_to_bottom();
         self.transport.send_input(&self.terminal_id, data);
     }
@@ -1351,6 +1217,12 @@ impl Terminal {
     pub fn last_notification(&self) -> Option<TerminalNotification> {
         self.last_notification.lock().clone()
     }
+
+    /// The mouse pointer shape the program asked for (OSC 22, a CSS cursor
+    /// name such as `pointer` or `ew-resize`); `None` for the default.
+    pub fn mouse_pointer(&self) -> Option<String> {
+        self.mouse_pointer.lock().clone()
+    }
     /// Take the latest OSC-announced notification exactly once, for native OS
     /// notification posting. Returns `None` until PTY output carries a new
     /// OSC 9/99/777 notification. Notifications set via [`set_notification`]
@@ -1578,6 +1450,46 @@ impl Terminal {
         }
         lines
     }
+    /// The last `rows` rendered rows, scrollback included, oldest first,
+    /// trailing whitespace trimmed; each with whether it wraps into the next
+    /// row (a soft line break), so callers can unwrap long lines.
+    pub fn recent_text_lines(&self, rows: usize) -> Vec<(String, bool)> {
+        use alacritty_terminal::term::cell::Flags;
+        let term = self.term.lock();
+        let grid = term.grid();
+        let screen = grid.screen_lines() as i32;
+        let history = grid.history_size() as i32;
+        let cols = grid.columns();
+        // Rendered rows end at the cursor or the last written row, not at
+        // the blank rows below them.
+        let blank = |row: i32| (0..cols).all(|col| grid[Point::new(Line(row), Column(col))].c == ' ');
+        let mut end = screen;
+        while end > grid.cursor.point.line.0 + 1 && end > 0 && blank(end - 1) {
+            end -= 1;
+        }
+        let total = end + history;
+        let wanted = i32::try_from(rows).unwrap_or(i32::MAX).min(total);
+        let mut lines = Vec::with_capacity(wanted.max(0) as usize);
+        for row in (end - wanted)..end {
+            let mut line = String::with_capacity(cols);
+            let mut wraps = false;
+            for col in 0..cols {
+                let cell = &grid[Point::new(Line(row), Column(col))];
+                line.push(cell.c);
+                if col + 1 == cols {
+                    wraps = cell.flags.contains(Flags::WRAPLINE);
+                }
+            }
+            lines.push((line.trim_end().to_string(), wraps));
+        }
+        lines
+    }
+
+    /// Whether the program enabled bracketed paste (DECSET 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     /// The user typed into the pane: dismiss the badge and, if the agent was
     /// waiting on a decision, treat the keystroke as that decision — the
     /// agent's next hook event (or screen detection) settles the real state.
@@ -2385,6 +2297,19 @@ impl Terminal {
         self.send_bytes(&buf);
     }
 
+    /// True if the active app asked for every motion, also without a
+    /// pressed button (DEC mode 1003).
+    pub fn supports_mouse_motion(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::MOUSE_MOTION)
+    }
+
+    /// Forward a motion without a pressed button (mode 1003): xterm reports
+    /// it as button 3 ("released") with the motion bit.
+    /// Caller should gate on `supports_mouse_motion()`.
+    pub fn send_mouse_motion(&self, col: usize, row: usize, modifiers: u8) {
+        self.send_mouse_drag(3, col, row, modifiers);
+    }
+
     /// Forward a drag (button-held motion) event to the PTY.
     /// Caller should gate on `supports_mouse_drag()`.
     pub fn send_mouse_drag(&self, button: u8, col: usize, row: usize, modifiers: u8) {
@@ -2730,12 +2655,140 @@ fn grid_to_ansi(term: &Term<ZedEventListener>) -> Vec<u8> {
     buf
 }
 
-fn replay_prefix_before_alt_screen(bytes: &[u8]) -> Option<&[u8]> {
-    const ALT_SCREEN_ENTERS: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
-    ALT_SCREEN_ENTERS
-        .iter()
-        .filter_map(|needle| find_bytes(bytes, needle).map(|idx| &bytes[..idx]))
-        .next()
+/// SGR state of one cell, the same mapping `grid_to_ansi` uses.
+fn cell_sgr_state(cell: &alacritty_terminal::term::cell::Cell) -> SgrState {
+    let default_fg = Color::Named(NamedColor::Foreground);
+    let default_bg = Color::Named(NamedColor::Background);
+    SgrState {
+        bold: cell.flags.contains(Flags::BOLD),
+        dim: cell.flags.contains(Flags::DIM),
+        italic: cell.flags.contains(Flags::ITALIC),
+        underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+        inverse: cell.flags.contains(Flags::INVERSE),
+        strikeout: cell.flags.contains(Flags::STRIKEOUT),
+        fg: (cell.fg != default_fg).then_some(cell.fg),
+        bg: (cell.bg != default_bg).then_some(cell.bg),
+    }
+}
+
+/// A cell carries text when it holds anything but a blank (alacritty stores
+/// empty cells as spaces).
+fn cell_has_text(cell: &alacritty_terminal::term::cell::Cell) -> bool {
+    (cell.c != ' ' && cell.c != '\0') || cell.zerowidth().is_some_and(|chars| !chars.is_empty())
+}
+
+/// Serialize the newest `max_rows` rows of the active screen as styled,
+/// unwrapped lines — herdr's `recent_unwrapped_ansi`, which reads the rows
+/// through ghostty's VT formatter (`unwrap = true`, `trim = true`). The rules
+/// follow that formatter (`libghostty-vt/src/terminal/formatter.zig`):
+/// - soft-wrapped rows join into one logical line, every other row ends in
+///   `\r\n`; rows without text only turn into newlines when text follows, so
+///   trailing blank rows disappear;
+/// - blank cells (no text, no styling) and plain trailing spaces are dropped
+///   unless text follows on the same logical line;
+/// - the style is closed before newlines so backgrounds don't bleed.
+///
+/// The range is herdr's `ghostty_recent_read_range`: on the primary screen
+/// it ends at the last row with text or the cursor row, whichever is lower;
+/// on the alternate screen it ends at the bottom row.
+fn history_to_unwrapped_ansi(term: &Term<ZedEventListener>, max_rows: usize) -> Vec<u8> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let screen_lines = grid.screen_lines() as i32;
+    if cols == 0 || screen_lines == 0 || max_rows == 0 {
+        return Vec::new();
+    }
+    let topmost = -(grid.history_size() as i32);
+    let bottom = screen_lines - 1;
+
+    let end = if term.mode().contains(TermMode::ALT_SCREEN) {
+        bottom
+    } else {
+        let cursor_row = grid.cursor.point.line.0.min(bottom);
+        let last_content_row = (0..screen_lines).rev().find(|&row| {
+            let line = &grid[Line(row)];
+            (0..cols).any(|col| cell_has_text(&line[Column(col)]))
+        });
+        last_content_row.map_or(bottom, |row| row.max(cursor_row))
+    };
+    let start = (end + 1 - max_rows.min(i32::MAX as usize) as i32).max(topmost);
+
+    let mut buf = Vec::new();
+    let mut style = SgrState::default();
+    let mut blank_rows = 0usize;
+    let mut blank_cells = 0usize;
+    let mut previous_wrapped = false;
+
+    for row in start..=end {
+        let line = &grid[Line(row)];
+        let wrapped = line[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let continuation = previous_wrapped;
+        previous_wrapped = wrapped;
+
+        if !(0..cols).any(|col| cell_has_text(&line[Column(col)])) {
+            blank_rows += 1;
+            continue;
+        }
+
+        if blank_rows > 0 {
+            if style != SgrState::default() {
+                buf.extend_from_slice(b"\x1b[0m");
+                style = SgrState::default();
+            }
+            for _ in 0..blank_rows {
+                buf.extend_from_slice(b"\r\n");
+            }
+            blank_rows = 0;
+        }
+        if !wrapped {
+            blank_rows += 1;
+        }
+        if !continuation {
+            blank_cells = 0;
+        }
+
+        for col in 0..cols {
+            let cell = &line[Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let desired = cell_sgr_state(cell);
+            if !cell_has_text(cell) && desired == SgrState::default() {
+                blank_cells += 1;
+                continue;
+            }
+
+            if blank_cells > 0 {
+                if style != SgrState::default() {
+                    buf.extend_from_slice(b"\x1b[0m");
+                    style = SgrState::default();
+                }
+                buf.resize(buf.len() + blank_cells, b' ');
+                blank_cells = 0;
+            }
+            if desired != style {
+                emit_sgr(&mut buf, &desired);
+                style = desired;
+            }
+
+            let mut utf8 = [0u8; 4];
+            let c = if cell.c == '\0' { ' ' } else { cell.c };
+            buf.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+            if let Some(chars) = cell.zerowidth() {
+                for zw in chars {
+                    buf.extend_from_slice(zw.encode_utf8(&mut utf8).as_bytes());
+                }
+            }
+        }
+    }
+
+    if style != SgrState::default() {
+        buf.extend_from_slice(b"\x1b[0m");
+    }
+    buf
 }
 
 fn split_after_alt_screen_exit(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -2934,6 +2987,20 @@ mod tests {
         // PTY drain must not report it again.
         terminal.set_notification("Codex".to_string(), "Turn complete".to_string());
         assert!(terminal.take_unposted_notification().is_none());
+    }
+
+    #[test]
+    fn the_newest_osc22_pointer_shape_counts() {
+        assert_eq!(extract_osc_pointer(b"plain output"), None);
+        assert_eq!(extract_osc_pointer(b"\x1b]22;pointer\x07").as_deref(), Some("pointer"));
+        assert_eq!(
+            extract_osc_pointer(b"\x1b]22;pointer\x07text\x1b]22;ew-resize\x1b\\").as_deref(),
+            Some("ew-resize")
+        );
+        // An empty name resets; an unterminated or odd one is ignored.
+        assert_eq!(extract_osc_pointer(b"\x1b]22;\x07").as_deref(), Some(""));
+        assert_eq!(extract_osc_pointer(b"\x1b]22;point"), None);
+        assert_eq!(extract_osc_pointer(b"\x1b]22;Pointer;x\x07"), None);
     }
 
     #[test]
@@ -3188,12 +3255,6 @@ mod tests {
 
     #[test]
     fn snapshot_capture_drains_pending_output_before_saving() {
-        let dir = std::env::temp_dir().join(format!(
-            "notmux-terminal-pending-snapshot-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
         let transport = Arc::new(NullTransport);
         let terminal = Terminal::new(
             "t".into(),
@@ -3204,7 +3265,7 @@ mod tests {
 
         terminal.enqueue_output(b"pending output\r\n");
         let (snapshot, stats) =
-            terminal.capture_scrollback_snapshot(&dir, "term", 100, None, SnapshotReason::AppQuit);
+            terminal.capture_scrollback_snapshot(100, None, SnapshotReason::AppQuit);
         let body = &snapshot[10..];
 
         assert_eq!(stats.pending_output_len, 0);
@@ -3214,72 +3275,109 @@ mod tests {
             "pending output should be included in snapshot: {:?}",
             String::from_utf8_lossy(body)
         );
+    }
 
-        let _ = std::fs::remove_dir(dir);
+    fn sized_terminal(cols: u16, rows: u16) -> Terminal {
+        Terminal::new(
+            "t".into(),
+            TerminalSize {
+                cols,
+                rows,
+                ..TerminalSize::default()
+            },
+            Arc::new(NullTransport),
+            String::new(),
+        )
+    }
+
+    /// The bug behind the restore artifacts: zsh's PROMPT_SP padding and its
+    /// prompt repaints on every resize only line up at the width they were
+    /// written for. The rendered history holds just the final screen.
+    #[test]
+    fn history_snapshot_collapses_prompt_redraws_into_the_final_screen() {
+        let terminal = sized_terminal(40, 10);
+        let mut output = b"\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m".to_vec();
+        output.extend_from_slice(&[b' '; 39]);
+        output.extend_from_slice(b"\r \r");
+        for _ in 0..20 {
+            output.extend_from_slice(b"\r\r\x1b[0m\x1b[27m\x1b[24m\x1b[Jdev@Max ~ % ");
+        }
+        terminal.process_output(&output);
+
+        let history = history_to_unwrapped_ansi(&terminal.term.lock(), 100);
+
+        assert_eq!(String::from_utf8_lossy(&history), "dev@Max ~ %");
     }
 
     #[test]
-    fn alt_screen_snapshot_persists_only_launch_command() {
-        let dir = std::env::temp_dir().join(format!(
-            "notmux-terminal-alt-screen-snapshot-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn history_snapshot_joins_soft_wrapped_rows_into_one_line() {
+        let terminal = sized_terminal(10, 5);
+        terminal.process_output(b"abcdefghijklmno\r\nnext");
 
-        let transport = Arc::new(NullTransport);
-        let terminal = Terminal::new(
-            "t".into(),
-            TerminalSize::default(),
-            transport,
-            String::new(),
+        let history = history_to_unwrapped_ansi(&terminal.term.lock(), 100);
+
+        assert_eq!(String::from_utf8_lossy(&history), "abcdefghijklmno\r\nnext");
+    }
+
+    #[test]
+    fn history_snapshot_keeps_styles_and_inner_blank_rows() {
+        let terminal = sized_terminal(20, 6);
+        terminal.process_output(b"\x1b[31mred\x1b[0m plain\r\n\r\nlast\r\n\r\n");
+
+        let history = history_to_unwrapped_ansi(&terminal.term.lock(), 100);
+
+        assert_eq!(
+            String::from_utf8_lossy(&history),
+            "\x1b[0;31mred\x1b[0m plain\r\n\r\nlast"
         );
+    }
 
-        terminal.process_output(b"previous output\r\n$ nvim Cargo.toml\r\n");
-        terminal.send_input("nvim Cargo.toml");
-        terminal.send_bytes(b"\r");
+    #[test]
+    fn history_snapshot_limits_rows_and_reaches_into_scrollback() {
+        let terminal = sized_terminal(20, 3);
+        terminal.process_output(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+
+        let all = history_to_unwrapped_ansi(&terminal.term.lock(), 100);
+        let tail = history_to_unwrapped_ansi(&terminal.term.lock(), 2);
+
+        assert_eq!(String::from_utf8_lossy(&all), "one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        assert_eq!(String::from_utf8_lossy(&tail), "four\r\nfive");
+    }
+
+    /// herdr persists the alternate screen's rows, not the hidden primary.
+    #[test]
+    fn alt_screen_snapshot_persists_the_alt_screen_rows() {
+        let terminal = sized_terminal(40, 5);
+        terminal.process_output(b"previous output\r\n");
         terminal.process_output(b"\x1b[?1049h\x1b[?1000h\x1b[?1006hTUI screen contents");
-
         assert!(terminal.is_alt_screen());
 
         let (snapshot, _stats) =
-            terminal.capture_scrollback_snapshot(&dir, "term", 100, None, SnapshotReason::AppQuit);
-        let body = &snapshot[10..];
+            terminal.capture_scrollback_snapshot(100, None, SnapshotReason::AppQuit);
+        let body = String::from_utf8_lossy(&snapshot[10..]).into_owned();
 
-        assert!(
-            body.windows(b"nvim Cargo.toml".len())
-                .any(|w| w == b"nvim Cargo.toml"),
-            "launch command should be persisted: {:?}",
-            String::from_utf8_lossy(body)
-        );
-        assert!(
-            body.windows(b"previous output".len())
-                .any(|w| w == b"previous output"),
-            "normal-buffer output before alt-screen should be persisted: {:?}",
-            String::from_utf8_lossy(body)
-        );
-        assert!(
-            !body
-                .windows(b"TUI screen contents".len())
-                .any(|w| w == b"TUI screen contents"),
-            "alt-screen output must not be persisted: {:?}",
-            String::from_utf8_lossy(body)
-        );
-        assert!(
-            !body.windows(b"\x1b[?1000h".len())
-                .any(|w| w == b"\x1b[?1000h"),
-            "mouse mode must not be persisted: {:?}",
-            String::from_utf8_lossy(body)
-        );
+        // The alt screen keeps the cursor row, so the text sits on row 2;
+        // blank rows before text stay newlines, as in ghostty's formatter.
+        assert_eq!(body, "\r\nTUI screen contents");
+    }
 
-        let _ = std::fs::remove_dir(dir);
+    /// Seeded history reflows with the grid instead of being pinned to the
+    /// capture width.
+    #[test]
+    fn seeded_history_survives_a_narrower_terminal() {
+        let wide = sized_terminal(30, 5);
+        wide.process_output(b"a long line of twenty-six c\r\ndev@Max ~ % ");
+        let history = history_to_unwrapped_ansi(&wide.term.lock(), 100);
+
+        let narrow = sized_terminal(8, 5);
+        narrow.restore_scrollback_with_initial_text(&history, b"");
+        let reseeded = history_to_unwrapped_ansi(&narrow.term.lock(), 100);
+
+        assert_eq!(reseeded, history);
     }
 
     #[test]
     fn restored_scrollback_without_user_input_discards_spawned_prompt_on_capture() {
-        let dir =
-            std::env::temp_dir().join(format!("notmux-terminal-replay-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-
         let transport = Arc::new(NullTransport);
         let terminal = Terminal::new(
             "t".into(),
@@ -3295,7 +3393,7 @@ mod tests {
         terminal.process_output(b"fresh prompt % ");
 
         let (snapshot, stats) =
-            terminal.capture_scrollback_snapshot(&dir, "term", 100, None, SnapshotReason::AppQuit);
+            terminal.capture_scrollback_snapshot(100, None, SnapshotReason::AppQuit);
         let body = &snapshot[10..];
 
         assert!(stats.restored_from_snapshot);
@@ -3318,18 +3416,10 @@ mod tests {
             "spawned prompt should not be persisted before user input: {:?}",
             String::from_utf8_lossy(body)
         );
-
-        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]
     fn restored_scrollback_after_user_input_persists_visible_session_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "notmux-terminal-replay-interaction-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
         let transport = Arc::new(NullTransport);
         let terminal = Terminal::new(
             "t".into(),
@@ -3347,7 +3437,7 @@ mod tests {
         terminal.process_output(b"ls\r\n");
 
         let (snapshot, stats) =
-            terminal.capture_scrollback_snapshot(&dir, "term", 100, None, SnapshotReason::AppQuit);
+            terminal.capture_scrollback_snapshot(100, None, SnapshotReason::AppQuit);
         let body = &snapshot[10..];
 
         assert!(!stats.restored_from_snapshot);
@@ -3364,18 +3454,10 @@ mod tests {
                 String::from_utf8_lossy(body)
             );
         }
-
-        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]
     fn empty_restore_without_user_input_does_not_persist_marker() {
-        let dir = std::env::temp_dir().join(format!(
-            "notmux-terminal-empty-restore-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
         let transport = Arc::new(NullTransport);
         let terminal = Terminal::new(
             "t".into(),
@@ -3391,23 +3473,15 @@ mod tests {
         terminal.process_output(b"fresh prompt % ");
 
         let (snapshot, stats) =
-            terminal.capture_scrollback_snapshot(&dir, "term", 100, None, SnapshotReason::AppQuit);
+            terminal.capture_scrollback_snapshot(100, None, SnapshotReason::AppQuit);
 
         assert!(snapshot.is_empty());
         assert!(stats.restored_from_snapshot);
         assert!(!stats.had_user_input);
-
-        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]
     fn restored_scrollback_initial_text_appends_marker_after_raw_output() {
-        let dir = std::env::temp_dir().join(format!(
-            "notmux-terminal-replay-order-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
         let transport = Arc::new(NullTransport);
         let terminal = Terminal::new(
             "t".into(),
@@ -3423,7 +3497,7 @@ mod tests {
         terminal.send_input("x");
         terminal.process_output(b"new output");
 
-        let snapshot = terminal.capture_scrollback_merged(&dir, "term", 100, None);
+        let snapshot = terminal.capture_scrollback(100, None);
         let body = &snapshot[10..];
         let history = body
             .windows(b"history output".len())
@@ -3440,8 +3514,6 @@ mod tests {
 
         assert!(history < marker);
         assert!(marker < new_output);
-
-        let _ = std::fs::remove_dir(dir);
     }
 
     #[test]

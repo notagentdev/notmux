@@ -10,13 +10,11 @@ use crate::render;
 use crate::theme::AgentStatus;
 use crate::tokens::{self, Value};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout as Split, Position, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout as Split, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-/// Share of the sidebar height for the Spaces panel.
-const SPACES_SHARE: f32 = 0.5;
 
 fn truncate(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
@@ -33,7 +31,7 @@ fn truncate(text: &str, width: usize) -> String {
 fn status_span(app: &App, status: Option<AgentStatus>) -> Option<Span<'static>> {
     status.map(|s| {
         Span::styled(
-            s.icon(app.config.ui.symbol_indicators),
+            s.indicator(&app.palette, app.config.ui.symbol_indicators),
             Style::new().fg(s.color(&app.palette)),
         )
     })
@@ -54,7 +52,14 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     app.screen = area;
     app.view.hits.clear();
-    let width = app.config.ui.sidebar_width;
+    app.view.sidebar_divider = Rect::default();
+    app.view.section_divider = Rect::default();
+    app.view.sidebar_body = Rect::default();
+    app.view.menu_launcher = Rect::default();
+    app.view.new_launcher = Rect::default();
+    // No page background of our own: as in herdr, the terminal the TUI runs
+    // in shows through (its theme, its padding).
+    let width = app.sidebar_width();
     let (side, main) = if app.sidebar && area.width > width + 20 {
         let [side, main] =
             Split::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(area);
@@ -62,26 +67,55 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     } else {
         (None, area)
     };
-    let single = app.layout.workspace().is_none_or(|w| w.tabs.len() <= 1);
-    let tab_bar_shown = !(app.config.ui.hide_tab_bar_when_single_tab && single) && main.height > 2;
-    let (tab_bar, panes_area) = if !tab_bar_shown {
-        (None, main)
-    } else if app.config.ui.tab_bar_bottom {
-        let [panes, bar] = Split::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(main);
-        (Some(bar), panes)
+    // notherdr's Git changes panel at the right of the panes (over them when
+    // the screen is narrow).
+    let git = app.git_panel.place(main);
+    let main = match git {
+        Some((_, rest, false)) => rest,
+        _ => main,
+    };
+    // No tab bar above the panes (NotMux has none): every pane carries its
+    // own tab strip. Below them notherdr's resource bar, one row, when the
+    // screen has more than two.
+    let (panes_area, resource_bar) = if main.height > 2 {
+        let [panes, bar] =
+            Split::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(main);
+        (panes, Some(bar))
     } else {
-        let [bar, panes] = Split::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(main);
-        (Some(bar), panes)
+        (main, None)
     };
     app.view.panes_area = panes_area;
     if let Some(side) = side {
         draw_sidebar(app, frame, side);
     }
-    if let Some(tab_bar) = tab_bar {
-        draw_tab_bar(app, frame, tab_bar);
+    if let Some(bar) = resource_bar {
+        draw_resource_bar(app, frame, bar);
     }
     let cursor = draw_panes(app, frame, panes_area);
-    let mut cursor = cursor.filter(|_| matches!(app.mode, Mode::Terminal) && app.popup.is_none());
+    draw_drop_zone(app, frame);
+    let git_focused = app.git_panel.open && app.git_panel.focus != crate::app::git_panel::Focus::Terminal;
+    let mut cursor = cursor.filter(|_| matches!(app.mode, Mode::Terminal) && app.popup.is_none() && !git_focused);
+    match git {
+        Some((panel, _, overlay)) => {
+            if let Some(c) = crate::app::git_panel::draw(app, frame.buffer_mut(), panel, overlay)
+                .filter(|_| matches!(app.mode, Mode::Terminal) && app.popup.is_none())
+            {
+                cursor = Some(c);
+            }
+        }
+        None => app.git_panel.hits = crate::app::git_panel::Hits::default(),
+    }
+    // notherdr: the mode bar on the resource bar's row, else on the panes'
+    // last row.
+    let mode_area = resource_bar.unwrap_or(Rect::new(
+        panes_area.x,
+        panes_area.bottom().saturating_sub(1),
+        panes_area.width,
+        u16::from(panes_area.height > 0),
+    ));
+    if let Some(c) = draw_mode_bar(app, frame, mode_area) {
+        cursor = Some(c);
+    }
     if let Some(c) = draw_overlays(app, frame, panes_area) {
         cursor = Some(c);
     }
@@ -93,6 +127,34 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
+}
+
+/// CPU, memory and disk of the focused terminal's machine, centered, the
+/// compact form when the full one does not fit (notherdr's resource bar).
+fn draw_resource_bar(app: &App, frame: &mut Frame, area: Rect) {
+    let p = app.palette;
+    // No band of its own: on the terminal's background the bar meets the
+    // window's bottom padding instead of floating above it (herdr with
+    // `panel_bg = "reset"`).
+    // herdr: overlay0 on panel_bg (the user's theme sets panel_bg = reset).
+    let style = Style::new().fg(p.overlay0).bg(p.panel_bg);
+    frame.render_widget(Block::new().style(style), area);
+    let (full, compact) = app
+        .current_resources()
+        .map(notmux_terminal::resources::format_usage)
+        .unwrap_or_default();
+    let text = if full.is_empty() {
+        notmux_terminal::resources::UNAVAILABLE
+    } else if full.chars().count() <= area.width as usize {
+        &full
+    } else {
+        &compact
+    };
+    // The texts are ASCII: one column per character.
+    let shown = truncate(text, area.width as usize);
+    let width = (shown.chars().count() as u16).min(area.width);
+    let at = Rect::new(area.x + (area.width - width) / 2, area.y, width, 1);
+    frame.render_widget(Paragraph::new(shown).style(style), at);
 }
 
 /// The notification toast (`ui.toast.delivery = "herdr"`), in the
@@ -145,23 +207,61 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
         .style(Style::new().bg(p.sidebar_bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height < 4 {
+    // The right border is the edge to drag (notherdr's sidebar divider).
+    if area.width > 0 {
+        app.view.sidebar_divider = Rect::new(area.right() - 1, area.y, 1, area.height);
+    }
+    if inner.height < 8 {
         return;
     }
-    // Last row: the help hint.
-    let hint_area = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
-    let body = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
-    let spaces_height = ((f32::from(body.height) * SPACES_SHARE).round() as u16)
-        .clamp(3.min(body.height), body.height.saturating_sub(3).max(1));
-    let spaces = Rect::new(body.x, body.y, body.width, spaces_height);
+    // Last row, only when there is something to say: a disconnected
+    // machine, the session (the mode shows in the mode bar, as in notherdr).
+    let mut notes: Vec<Span<'static>> = Vec::new();
+    for (i, machine) in app.machines.iter().enumerate() {
+        if app.down.get(i).copied().unwrap_or(false) {
+            notes.push(Span::styled(
+                format!(" {} disconnected ", machine.name),
+                Style::new().fg(p.panel_bg).bg(p.red),
+            ));
+        }
+    }
+    if let Some(session) = &app.session {
+        notes.push(Span::styled(format!(" session {session}"), Style::new().fg(p.mauve)));
+    }
+    let note_rows = u16::from(!notes.is_empty());
+    let body = Rect::new(inner.x, inner.y, inner.width, inner.height - note_rows);
+    let spaces_height = ((f32::from(body.height) * app.sidebar_split()).round() as u16)
+        .clamp(4.min(body.height), body.height.saturating_sub(3).max(1));
+    let spaces_area = Rect::new(body.x, body.y, body.width, spaces_height);
     let divider = Rect::new(body.x, body.y + spaces_height, body.width, 1);
-    let agents = Rect::new(
+    app.view.sidebar_body = body;
+    app.view.section_divider = divider;
+    let agents_area = Rect::new(
         body.x,
         divider.bottom(),
         body.width,
         body.bottom().saturating_sub(divider.bottom()),
     );
     let width = usize::from(body.width);
+    let heading = Style::new().fg(p.overlay0).add_modifier(Modifier::BOLD);
+
+    // notherdr's section heads (its `spaces` are our projects): `projects`
+    // above the list, `new` and `menu` below it; `agents` above theirs.
+    frame.render_widget(Paragraph::new(" projects").style(heading), Rect::new(spaces_area.x, spaces_area.y, spaces_area.width, 1));
+    let footer = Rect::new(spaces_area.x, spaces_area.bottom() - 1, spaces_area.width, 1);
+    let new_width = 5.min(footer.width);
+    let new_button = Rect::new(footer.x, footer.y, new_width, 1);
+    frame.render_widget(Paragraph::new(" new").style(Style::new().fg(p.overlay0)), new_button);
+    app.view.new_launcher = new_button;
+    let launcher_width = 6.min(footer.width);
+    let launcher = Rect::new(footer.right() - launcher_width, footer.y, launcher_width, 1);
+    let open = matches!(&app.mode, Mode::Menu(menu) if menu.title == crate::app::GLOBAL_MENU);
+    let style = if open { Style::new().fg(p.accent) } else { Style::new().fg(p.overlay0) };
+    frame.render_widget(Paragraph::new("menu ").alignment(Alignment::Right).style(style), launcher);
+    app.view.menu_launcher = launcher;
+    let spaces = Rect::new(spaces_area.x, spaces_area.y + 1, spaces_area.width, spaces_area.height.saturating_sub(2));
+    frame.render_widget(Paragraph::new(" agents").style(heading), Rect::new(agents_area.x, agents_area.y, agents_area.width, 1));
+    let agents = Rect::new(agents_area.x, agents_area.y + 1, agents_area.width, agents_area.height.saturating_sub(1));
 
     // Spaces.
     let navigate_cursor = match app.mode {
@@ -170,14 +270,26 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
     };
     let separator = Style::new().fg(p.overlay0);
     let space_rows = app.config.ui.sidebar_spaces.clone();
-    let mut y = spaces.y;
-    for w in 0..app.layout.workspaces.len() {
+    let items = app.space_items();
+    let navigate_item = navigate_cursor.and_then(|c| items.get(c).cloned());
+    let mut y = draw_projects(app, frame, spaces, navigate_item.as_ref());
+    let own: Vec<usize> = (0..app.layout.workspaces.len())
+        .filter(|w| app.layout.workspaces[*w].project.is_none())
+        .collect();
+    if !own.is_empty() && !app.projects.rows.is_empty() && y < spaces.bottom() {
+        frame.render_widget(
+            Paragraph::new(" this terminal").style(Style::new().fg(p.overlay0)),
+            Rect::new(spaces.x, y, spaces.width, 1),
+        );
+        y += 1;
+    }
+    for w in own {
         if y + 1 > spaces.bottom() {
             break;
         }
         let name = app.layout.workspaces[w].name.clone();
         let active = w == app.layout.active;
-        let bg = if navigate_cursor == Some(w) {
+        let bg = if navigate_item == Some(crate::app::SpaceItem::Workspace(w)) {
             p.selection_bg
         } else if active {
             p.active_row_bg
@@ -190,7 +302,7 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
         let resolve = |token: &str| -> Option<Value> {
             match token {
                 "state_icon" => status.map(|s| {
-                    Value::Icon(s.icon(app.config.ui.symbol_indicators).into(), Style::new().fg(s.color(&p)))
+                    Value::Icon(s.indicator(&p, app.config.ui.symbol_indicators).into(), Style::new().fg(s.color(&p)))
                 }),
                 "state_text" => status.map(|s| Value::Text(s.text().into(), Style::new().fg(s.color(&p)))),
                 "workspace" => Some(Value::Text(
@@ -249,35 +361,41 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
         }
         let status = entry.status;
         let (workspace, tab) = match entry.place {
-            Some((w, t)) => (app.layout.workspaces[w].name.clone(), app.tab_label(w, t)),
+            Some((w, t)) => (app.layout.workspaces[w].name.clone(), app.agent_tab_label(w, t).unwrap_or_default()),
             None => ("not open".to_string(), String::new()),
         };
+        let focused = focus.as_ref() == Some(&entry.pane);
+        // notherdr's agent rows: the workspace in bold, the rest dim.
+        let name_style = Style::new().fg(if focused { p.text } else { p.subtext0 }).add_modifier(Modifier::BOLD);
+        let secondary = Style::new().fg(p.overlay0);
+        let badge = app.badge(&entry.pane);
+        let label = badge
+            .and_then(|s| badge_label(s, (width as u16).saturating_sub(5)))
+            .map(str::trim);
+        let text_width = width.saturating_sub(label.map_or(0, |l| l.len() + 1));
         let title = app.panes.get(&entry.pane).and_then(|pane| pane.term.title());
         let pane_name = app.layout.pane_name(&entry.pane).map(str::to_string);
         let resolve = |token: &str| -> Option<Value> {
             let text = |s: String, style: Style| (!s.is_empty()).then_some(Value::Text(s, style));
             match token {
                 "state_icon" => status.map(|s| {
-                    Value::Icon(s.icon(app.config.ui.symbol_indicators).into(), Style::new().fg(s.color(&p)))
+                    Value::Icon(s.indicator(&p, app.config.ui.symbol_indicators).into(), Style::new().fg(s.color(&p)))
                 }),
                 "state_text" => status.map(|s| Value::Text(s.text().into(), Style::new().fg(s.color(&p)))),
-                "machine" => many.then(|| Value::Text(entry.pane.host.clone(), Style::new().fg(p.overlay1))),
-                "workspace" => text(workspace.clone(), Style::new().fg(p.subtext0)),
-                "tab" => text(tab.clone(), Style::new().fg(p.subtext0)),
-                "pane" => pane_name.clone().and_then(|n| text(n, Style::new().fg(p.subtext0))),
-                "agent" => text(
-                    crate::app::label(&entry.info),
-                    Style::new().fg(p.text).add_modifier(Modifier::BOLD),
-                ),
-                "terminal_title" => title.clone().and_then(|t| text(t, Style::new().fg(p.overlay1))),
+                "machine" => many.then(|| Value::Text(entry.pane.host.clone(), secondary)),
+                "workspace" => text(workspace.clone(), name_style),
+                "tab" => text(tab.clone(), secondary),
+                "pane" => pane_name.clone().and_then(|n| text(n, secondary)),
+                "agent" => text(crate::app::label(&entry.info), secondary),
+                "terminal_title" => title.clone().and_then(|t| text(t, secondary)),
                 "terminal_title_stripped" => title
                     .as_deref()
                     .map(strip_activity)
-                    .and_then(|t| text(t, Style::new().fg(p.overlay1))),
+                    .and_then(|t| text(t, secondary)),
                 other => other
                     .strip_prefix('$')
                     .and_then(|k| entry.info.metadata.get(k))
-                    .and_then(|v| text(v.clone(), Style::new().fg(p.overlay1))),
+                    .and_then(|v| text(v.clone(), secondary)),
             }
         };
         let rows = entry
@@ -286,32 +404,150 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
             .as_ref()
             .and_then(|k| agent_rows.rows_by_agent.get(k))
             .unwrap_or(&agent_rows.rows);
-        let lines = sidebar_lines(rows, &resolve, separator, width);
+        let lines = sidebar_lines(rows, &resolve, separator, text_width);
         if lines.is_empty() {
             continue;
         }
-        let bg = if focus.as_ref() == Some(&entry.pane) {
-            p.active_row_bg
-        } else {
-            p.sidebar_bg
-        };
+        let bg = if focused { p.active_row_bg } else { p.sidebar_bg };
         let height = (lines.len() as u16).min(agents.bottom() - y);
         let rect = Rect::new(agents.x, y, agents.width, height);
         frame.render_widget(Paragraph::new(lines).style(Style::new().bg(bg)), rect);
+        // The pane's badge, short, at the right end of the first row.
+        if let Some((label, status)) = label.zip(badge) {
+            let w = label.len() as u16;
+            frame.render_widget(
+                Paragraph::new(label).style(Style::new().bg(bg).fg(badge_color(status, &p)).add_modifier(Modifier::BOLD)),
+                Rect::new(rect.right() - w, y, w, 1),
+            );
+        }
         app.view.hits.push((rect, Hit::Agent(entry.pane.clone())));
         y += height + agent_rows.row_gap;
     }
 
-    let help = app.keymap.keys_for(crate::keymap::Action::Help).into_iter().next().unwrap_or_default();
-    let hint = help.replace("prefix+", &format!("{} ", app.keymap.prefix_label()));
-    frame.render_widget(
-        Paragraph::new(format!(" {hint} help")).style(Style::new().fg(p.overlay0)),
-        hint_area,
-    );
+    if !notes.is_empty() {
+        let hint_area = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+        frame.render_widget(Paragraph::new(Line::from(notes)), hint_area);
+    }
 }
 
-/// The lines of one sidebar entry: each configured row that has a value,
-/// the first after one space, the rest indented under its text.
+/// The app's folder color for a project or folder icon.
+fn folder_color(app: &App, color: notmux_core::theme::FolderColor) -> ratatui::style::Color {
+    let p = &app.palette;
+    if color == notmux_core::theme::FolderColor::Default {
+        return p.subtext0;
+    }
+    let light = matches!(p.terminal.map(|t| t.background), Some(ratatui::style::Color::Rgb(r, g, b)) if (u16::from(r) + u16::from(g) + u16::from(b)) / 3 > 128);
+    let base = if light { notmux_core::theme::LIGHT_THEME } else { notmux_core::theme::DARK_THEME };
+    let value = base.get_folder_color(color);
+    ratatui::style::Color::Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+/// The NotMux projects, as the app's sidebar lists them: folders with
+/// their projects, worktrees under their main project, the project's
+/// colored folder icon, its name, its terminal count, the worktree count
+/// and the rolled-up agent state. Nothing expands: the agents are listed
+/// below. Returns the next free row.
+fn draw_projects(app: &mut App, frame: &mut Frame, area: Rect, navigate: Option<&crate::app::SpaceItem>) -> u16 {
+    use crate::projects::Row;
+    let p = app.palette;
+    let width = usize::from(area.width);
+    let rows = app.projects.rows.clone();
+    let active_project = app.layout.workspace().and_then(|w| w.project.clone());
+    let local = app
+        .machines
+        .iter()
+        .find(|m| m.origin == crate::app::Origin::Local)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| "local".into());
+    let mut y = area.y;
+    for row in &rows {
+        if y >= area.bottom() {
+            break;
+        }
+        match row {
+            Row::Folder { name, color, collapsed, .. } => {
+                let line = Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(if *collapsed { "▸ " } else { "▾ " }, Style::new().fg(p.subtext0)),
+                    Span::styled("■ ", Style::new().fg(folder_color(app, *color))),
+                    Span::styled(
+                        truncate(name, width.saturating_sub(6)),
+                        Style::new().fg(p.subtext0).add_modifier(Modifier::BOLD),
+                    ),
+                ]);
+                frame.render_widget(Paragraph::new(line), Rect::new(area.x, y, area.width, 1));
+                y += 1;
+            }
+            Row::Project(project) => {
+                let panes: Vec<PaneRef> = project
+                    .terminals
+                    .iter()
+                    .map(|id| PaneRef {
+                        host: local.clone(),
+                        id: id.clone(),
+                    })
+                    .collect();
+                let status = panes
+                    .iter()
+                    .filter_map(|pane| app.info(pane).and_then(|i| app.status_of(pane, i)))
+                    .max();
+                let active = active_project.as_deref() == Some(project.id.as_str());
+                let bg = if navigate == Some(&crate::app::SpaceItem::Project(project.id.clone())) {
+                    p.selection_bg
+                } else if active {
+                    p.active_row_bg
+                } else {
+                    p.sidebar_bg
+                };
+                // notherdr's space rows: the state dot (`·` without agents)
+                // and the name; below, always, the branch with ahead/behind.
+                let indent = "  ".repeat(usize::from(project.depth));
+                let (icon, icon_style) = match status {
+                    Some(s) => {
+                        let icon = s.indicator(&p, app.config.ui.symbol_indicators);
+                        (if icon.is_empty() { "○" } else { icon }, Style::new().fg(s.color(&p)))
+                    }
+                    None => ("·", Style::new().fg(p.overlay0)),
+                };
+                let name_style = if active {
+                    Style::new().fg(p.text).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(p.subtext0)
+                };
+                let lead = 1 + indent.chars().count() + 2;
+                let first = Line::from(vec![
+                    Span::raw(format!(" {indent}")),
+                    Span::styled(format!("{icon} "), icon_style),
+                    Span::styled(truncate(&project.name, width.saturating_sub(lead)), name_style),
+                ]);
+                // notherdr's secondary style: mauve on the focused space.
+                let secondary = Style::new().fg(if active { p.mauve } else { p.overlay0 });
+                let mut second = vec![Span::raw(format!("   {indent}"))];
+                if let Some(git) = app.git.get(&project.path) {
+                    second.push(Span::styled(git.branch.clone(), secondary));
+                    if git.ahead > 0 {
+                        second.push(Span::styled(format!(" ↑{}", git.ahead), Style::new().fg(p.green)));
+                    }
+                    if git.behind > 0 {
+                        second.push(Span::styled(format!(" ↓{}", git.behind), Style::new().fg(p.red)));
+                    }
+                }
+                let second = crate::tokens::fit(second, width);
+                let height = 2.min(area.bottom() - y);
+                let rect = Rect::new(area.x, y, area.width, height);
+                frame.render_widget(Paragraph::new(vec![first, second]).style(Style::new().bg(bg)), rect);
+                app.view.hits.push((rect, Hit::Project(project.id.clone())));
+                y += height + app.config.ui.sidebar_spaces.row_gap;
+            }
+        }
+    }
+    y
+}
+
+/// The lines of one sidebar entry: every configured row, the first after
+/// one space, the rest indented under its text. A row without a value stays
+/// as an empty line, so every entry keeps its height (the second line is
+/// always there).
 fn sidebar_lines(
     rows: &[Vec<crate::config::TokenSpec>],
     resolve: &dyn Fn(&str) -> Option<Value>,
@@ -320,154 +556,265 @@ fn sidebar_lines(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for row in rows {
-        let Some(spans) = tokens::row(row, resolve, separator) else {
-            continue;
-        };
         let indent = if lines.is_empty() { " " } else { "   " };
         let mut all = vec![Span::raw(indent)];
-        all.extend(spans);
+        all.extend(tokens::row(row, resolve, separator).unwrap_or_default());
         lines.push(tokens::fit(all, width));
     }
     lines
 }
 
-fn mode_badge(app: &App) -> Option<(String, ratatui::style::Color)> {
+/// notherdr's mode bar: in the prefix, navigate, resize and copy modes it
+/// covers the bottom row (the resource bar) with the mode and its keys; the
+/// copy search is typed here. Returns the cursor of the search field.
+fn draw_mode_bar(app: &App, frame: &mut Frame, bar: Rect) -> Option<Position> {
+    use crate::keymap::Action;
+    if bar.is_empty() {
+        return None;
+    }
     let p = &app.palette;
-    Some(match &app.mode {
-        Mode::Prefix => (" PREFIX ".into(), p.yellow),
-        Mode::Navigate { .. } => (" NAVIGATE ".into(), p.accent),
-        Mode::Resize => (" RESIZE ".into(), p.peach),
+    let base = Style::new().fg(p.overlay0).bg(p.panel_bg);
+    let key = Style::new().fg(p.accent).bg(p.panel_bg).add_modifier(Modifier::BOLD);
+    let mode_fg = match p.panel_bg {
+        ratatui::style::Color::Reset => p.surface_dim,
+        color => color,
+    };
+    let mode_style = |bg| Style::new().fg(mode_fg).bg(bg).add_modifier(Modifier::BOLD);
+    let help = app.keymap.prefix_rhs(Action::Help);
+    let segments: Vec<(String, Style)> = match &app.mode {
+        Mode::Prefix => vec![
+            (" PREFIX ".into(), mode_style(p.accent)),
+            (" ".into(), base),
+            ("esc".into(), key),
+            (" cancel  ".into(), base),
+            (app.keymap.prefix_label(), key),
+            (" send prefix  ".into(), base),
+            (app.keymap.prefix_rhs(Action::WorkspacePicker), key),
+            (" workspace nav  ".into(), base),
+            (help, key),
+            (" keybinds".into(), base),
+        ],
+        // Our navigate keys: ↑/↓ and 1-9 pick a workspace, h/j/k/l a pane.
+        Mode::Navigate { .. } => vec![
+            (" NAVIGATE ".into(), mode_style(p.accent)),
+            (" esc back  ".into(), base),
+            ("↑/↓".into(), key),
+            (" workspace  ".into(), base),
+            ("h/j/k/l".into(), key),
+            (" pane  ".into(), base),
+            (help, key),
+            (" keybinds".into(), base),
+        ],
+        Mode::Resize => vec![
+            (" RESIZE ".into(), mode_style(p.mauve)),
+            ("  ".into(), base),
+            ("h/l".into(), key),
+            (" width  ".into(), base),
+            ("j/k".into(), key),
+            (" height  ".into(), base),
+            ("esc".into(), key),
+            (" done".into(), base),
+        ],
         Mode::Copy(state) => {
-            let text = if state.selecting() { " COPY · SELECT " } else { " COPY " };
-            (text.into(), p.teal)
+            if let Some((field, forward)) = &state.search {
+                frame.render_widget(Block::new().style(base), bar);
+                frame.render_widget(Paragraph::new(" COPY ").style(mode_style(p.accent)), Rect::new(bar.x, bar.y, 6.min(bar.width), 1));
+                if bar.width >= 8 {
+                    frame.render_widget(
+                        Paragraph::new(if *forward { "/" } else { "?" }).style(key),
+                        Rect::new(bar.x + 7, bar.y, 1, 1),
+                    );
+                }
+                let footer = "  enter search  esc cancel";
+                let footer_width = if bar.width >= 50 { footer.len() as u16 } else { 0 };
+                let start = 8.min(bar.width);
+                let field_rect = Rect::new(bar.x + start, bar.y, bar.width.saturating_sub(start + footer_width), 1);
+                let (text, col) = field.view(usize::from(field_rect.width.saturating_sub(1)));
+                frame.render_widget(Paragraph::new(text).style(Style::new().fg(p.text).bg(p.panel_bg)), field_rect);
+                if footer_width > 0 {
+                    frame.render_widget(
+                        Paragraph::new(footer).style(base),
+                        Rect::new(bar.right() - footer_width, bar.y, footer_width, 1),
+                    );
+                }
+                return (field_rect.width > 0).then(|| Position::new(field_rect.x + col as u16, bar.y));
+            }
+            let select = if state.selecting() { "selecting" } else { "select" };
+            let (exit_keys, exit_label) = if !state.searched() && !state.selecting() {
+                ("q/esc", " exit")
+            } else {
+                ("esc", " clear  q exit")
+            };
+            vec![
+                (" COPY ".into(), mode_style(p.accent)),
+                (" ".into(), base),
+                ("h/j/k/l w/b/e { }".into(), key),
+                (" move  ".into(), base),
+                ("/ ?".into(), key),
+                (" search  ".into(), base),
+                ("n/N".into(), key),
+                (" repeat  ".into(), base),
+                ("v/space".into(), key),
+                (format!(" {select}  "), base),
+                ("y/enter".into(), key),
+                (" copy  ".into(), base),
+                (exit_keys.into(), key),
+                (exit_label.into(), base),
+            ]
         }
         _ => return None,
-    })
+    };
+    frame.render_widget(Block::new().style(base), bar);
+    let spans: Vec<Span<'static>> = segments.into_iter().map(|(text, style)| Span::styled(text, style)).collect();
+    // Cut at the edge like herdr, without an ellipsis.
+    frame.render_widget(Paragraph::new(Line::from(spans)), bar);
+    None
 }
 
-fn draw_tab_bar(app: &mut App, frame: &mut Frame, area: Rect) {
+/// The smallest tab and the `+` after the tabs (herdr's `MIN_TAB_WIDTH`,
+/// `NEW_TAB_WIDTH`).
+const MIN_TAB_WIDTH: u16 = 8;
+const NEW_TAB_WIDTH: u16 = 3;
+
+/// A pane's tab strip, drawn like herdr's tab bar (`tabs.rs`): one filled
+/// tab per stacked terminal, its name centered with two cells either side,
+/// a cell between tabs, `+` right behind the last. The shown tab of the
+/// focused pane is in the accent color with the panel's color as text
+/// (herdr's `panel_contrast_fg`); a shown tab elsewhere is raised, the
+/// rest are on `surface0`. Closing: the context menu or the key.
+fn draw_strip(app: &mut App, frame: &mut Frame, area: Rect, leaf: &crate::layout::Leaf, focused: bool) {
     let p = app.palette;
-    frame.render_widget(Block::new().style(Style::new().bg(p.panel_bg)), area);
-    let w = app.layout.active;
+    // On the terminal's background, like the resource bar.
+    frame.render_widget(Block::new().style(Style::new().bg(ratatui::style::Color::Reset)), area);
+    let contrast = match p.panel_bg {
+        ratatui::style::Color::Reset => p.surface_dim,
+        color => color,
+    };
     let mut x = area.x;
-    let tabs = app.layout.workspace().map(|ws| (ws.tabs.len(), ws.active)).unwrap_or((0, 0));
-    for t in 0..tabs.0 {
-        let active = t == tabs.1;
-        let zoom = app
-            .layout
-            .workspace()
-            .and_then(|ws| ws.tabs.get(t))
-            .is_some_and(|tab| tab.zoom);
-        let label = truncate(&app.tab_label(w, t), 24);
-        let mut spans = vec![Span::raw(format!(" {} {label}", t + 1))];
-        if zoom {
-            spans.push(Span::raw(" ⤢"));
-        }
-        if let Some(icon) = status_span(app, app.tab_status(w, t)) {
-            spans.push(Span::raw(" "));
-            spans.push(icon);
-        }
-        spans.push(Span::raw(" "));
-        let style = if active {
-            Style::new().fg(p.text).bg(p.surface0).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(p.overlay1).bg(p.panel_bg)
-        };
-        let width: u16 = spans.iter().map(|s| s.content.chars().count() as u16).sum();
-        let width = width.min(area.right().saturating_sub(x));
-        if width == 0 {
+    let right = area.right().saturating_sub(NEW_TAB_WIDTH);
+    for (i, pane) in leaf.panes.iter().enumerate() {
+        if x >= right {
             break;
         }
-        let rect = Rect::new(x, area.y, width, 1);
-        frame.render_widget(Paragraph::new(Line::from(spans)).style(style), rect);
-        app.view.hits.push((rect, Hit::Tab(t)));
-        x += width;
-    }
-    if x + 3 <= area.right() {
-        let rect = Rect::new(x, area.y, 3, 1);
-        frame.render_widget(
-            Paragraph::new(" + ").style(Style::new().fg(p.overlay0).bg(p.panel_bg)),
-            rect,
+        let shown = i == leaf.active;
+        let mut label = app.border_label(pane);
+        if app.machines.len() > 1 {
+            label = format!("{label} @{}", pane.host);
+        }
+        // An agent's state leads its name.
+        let icon = app
+            .info(pane)
+            .and_then(|info| app.status_of(pane, info))
+            .map(|s| s.indicator(&p, app.config.ui.symbol_indicators))
+            .filter(|icon| !icon.is_empty());
+        let name = match icon {
+            Some(icon) => format!("{icon} {}", truncate(&label, 24)),
+            None => truncate(&label, 24),
+        };
+        let desired = (name.chars().count() as u16 + 4).max(MIN_TAB_WIDTH);
+        let width = desired.min(right - x);
+        let style = match (shown, focused) {
+            (true, true) => Style::new().fg(contrast).bg(p.accent),
+            (true, false) => Style::new().fg(p.text).bg(p.surface1),
+            _ => Style::new().fg(p.overlay0).bg(p.surface0),
+        };
+        let padding = width.saturating_sub(name.chars().count() as u16);
+        let left = padding / 2;
+        let text = format!(
+            "{:left$}{}{:right$}",
+            "",
+            truncate(&name, usize::from(width)),
+            "",
+            left = usize::from(left),
+            right = usize::from(padding - left)
         );
-        app.view.hits.push((rect, Hit::NewTab));
-    }
-    // Right side: mode, disconnected machines, workspace.
-    let mut right: Vec<Span<'static>> = Vec::new();
-    for (i, machine) in app.machines.iter().enumerate() {
-        if app.down.get(i).copied().unwrap_or(false) {
-            right.push(Span::styled(
-                format!(" {} disconnected ", machine.name),
-                Style::new().fg(p.panel_bg).bg(p.red),
-            ));
+        let rect = Rect::new(x, area.y, width, 1);
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        app.view.hits.push((rect, Hit::StackTab(pane.clone())));
+        x = x.saturating_add(width + 1);
+        if width < desired {
+            break;
         }
     }
-    if let Some(session) = &app.session {
-        right.push(Span::styled(format!(" session {session} "), Style::new().fg(p.mauve).bg(p.panel_bg)));
-    }
-    if let Some(ws) = app.layout.workspace() {
-        right.push(Span::styled(format!(" {} ", ws.name), Style::new().fg(p.subtext0).bg(p.panel_bg)));
-    }
-    if let Some((text, color)) = mode_badge(app) {
-        right.push(Span::styled(text, Style::new().fg(p.panel_bg).bg(color).add_modifier(Modifier::BOLD)));
-    }
-    let width: u16 = right.iter().map(|s| s.content.chars().count() as u16).sum();
-    if width > 0 && area.width > width && area.right() - width >= x {
-        frame.render_widget(
-            Paragraph::new(Line::from(right)),
-            Rect::new(area.right() - width, area.y, width, 1),
-        );
+    if let Some(shown) = leaf.panes.get(leaf.active) {
+        let plus = Rect::new(x.min(area.right()), area.y, area.right().saturating_sub(x).min(NEW_TAB_WIDTH), 1);
+        frame.render_widget(Paragraph::new(" + ").style(Style::new().fg(p.overlay1)), plus);
+        app.view.hits.push((plus, Hit::StackNew(shown.clone())));
     }
 }
 
-/// Draw the active tab's panes; returns the focused terminal's cursor.
+/// The drop zone under a dragged tab, highlighted like the app's.
+fn draw_drop_zone(app: &App, frame: &mut Frame) {
+    let Some(drag) = &app.tab_drag else {
+        return;
+    };
+    if !drag.moved {
+        return;
+    }
+    let at = drag.at;
+    let Some((_, outer, _)) = app.view.panes.iter().find(|(_, outer, _)| outer.contains(at)) else {
+        return;
+    };
+    let zone = crate::layout::Zone::at(*outer, at.x, at.y).rect(*outer);
+    let color = app.palette.selection_bg;
+    for y in zone.top()..zone.bottom() {
+        for x in zone.left()..zone.right() {
+            if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                cell.set_bg(color);
+            }
+        }
+    }
+}
+
+/// Draw the workspace's panes (each with its tab strip, separators between
+/// them); returns the focused terminal's cursor.
 fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> {
     let p = app.palette;
     let mut placement = Placement::default();
-    let mut bordered = false;
     if let Some(tab) = app.layout.active_tab() {
-        let multi = tab.root.panes().len() > 1;
-        bordered = match app.config.ui.pane_borders {
-            crate::config::PaneBorders::Auto => multi,
-            crate::config::PaneBorders::Always => true,
-            crate::config::PaneBorders::Never => false,
-        };
         if tab.zoom {
-            placement.panes.push((tab.focus.clone(), area));
+            if let Some((panes, active)) = tab.root.leaf_of(&tab.focus) {
+                placement.panes.push((tab.focus.clone(), area));
+                placement.leaves.push(crate::layout::Leaf { area, panes, active });
+            }
         } else {
-            tab.root.place(area, if bordered { 0 } else { 1 }, &mut placement);
+            tab.root.place(area, 1, &mut placement);
         }
     }
-    app.view.bordered = bordered;
+    app.view.bordered = false;
     app.view.splits = placement.splits.clone();
+    // Separators between leaves.
+    for split in &placement.splits {
+        let line = if split.vertical { "│" } else { "─" };
+        let sep = if split.vertical {
+            Rect::new(split.separator.x, split.separator.y, 1, split.separator.height)
+        } else {
+            Rect::new(split.separator.x, split.separator.y, split.separator.width, 1)
+        };
+        for y in sep.top()..sep.bottom() {
+            for x in sep.left()..sep.right() {
+                if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                    cell.set_symbol(line).set_style(Style::new().fg(p.surface1));
+                }
+            }
+        }
+    }
     let focus = app.focused();
     let mut panes: Vec<(PaneRef, Rect, Rect)> = Vec::new();
-    for (pane_ref, outer) in &placement.panes {
-        let focused = focus.as_ref() == Some(pane_ref);
-        let mut content = if bordered && outer.width > 2 && outer.height > 2 {
-            let color = if focused { p.accent } else { p.overlay0 };
-            let label = app.border_label(pane_ref);
-            let host = if app.machines.len() > 1 {
-                format!(" @{}", pane_ref.host)
-            } else {
-                String::new()
-            };
-            let max = usize::from(outer.width.saturating_sub(4));
-            let title = format!(" {} ", truncate(&format!("{label}{host}"), max.saturating_sub(2)));
-            let mut title_style = Style::new().fg(color);
-            if focused {
-                title_style = title_style.add_modifier(Modifier::BOLD);
-            }
-            let block = Block::new()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Plain)
-                .border_style(Style::new().fg(color))
-                .title(Span::styled(title, title_style));
-            let inner = block.inner(*outer);
-            frame.render_widget(block, *outer);
-            inner
-        } else {
-            *outer
+    for leaf in placement.leaves.clone() {
+        let Some(pane_ref) = leaf.panes.get(leaf.active).cloned() else {
+            continue;
         };
+        let outer = leaf.area;
+        let focused = focus.as_ref().is_some_and(|f| leaf.panes.contains(f));
+        let mut content = if outer.height >= 3 {
+            draw_strip(app, frame, Rect::new(outer.x, outer.y, outer.width, 1), &leaf, focused);
+            Rect::new(outer.x, outer.y + 1, outer.width, outer.height - 1)
+        } else {
+            outer
+        };
+        let pane_ref = &pane_ref;
+        let outer = &outer;
         // herdr's pane scrollbars: a one-column gutter outside the
         // alternate screen.
         let alt = app.panes.get(pane_ref).is_some_and(|pane| pane.term.is_alt_screen());
@@ -485,6 +832,11 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
     }
     let mut cursor = None;
     for (pane_ref, _, content) in &panes {
+        if app.is_board(pane_ref) {
+            let focused = focus.as_ref() == Some(pane_ref);
+            draw_board(app, frame, *content, pane_ref, focused);
+            continue;
+        }
         let Some(pane) = app.panes.get(pane_ref) else {
             frame.render_widget(
                 Paragraph::new(" starting…").style(Style::new().fg(p.overlay0)),
@@ -492,7 +844,8 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
             );
             continue;
         };
-        let c = render::draw_terminal(&pane.term, *content, frame.buffer_mut(), p.surface1);
+        // The program's own colors in the outer terminal's theme (herdr).
+        let c = render::draw_terminal(&pane.term, *content, frame.buffer_mut(), p.surface1, None);
         if pane.lost {
             frame.render_widget(
                 Paragraph::new(" connection lost; the terminal keeps running on its machine ")
@@ -534,22 +887,61 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
                 {
                     cell.set_style(Style::new().fg(p.panel_bg).bg(p.teal));
                 }
-                if let Some((field, forward)) = &state.search {
-                    let prompt = if *forward { "/" } else { "?" };
-                    let width = usize::from(content.width.saturating_sub(2));
-                    let (text, col) = field.view(width);
-                    let rect = Rect::new(content.x, content.bottom().saturating_sub(1), content.width, 1);
-                    frame.render_widget(
-                        Paragraph::new(format!("{prompt}{text}")).style(Style::new().fg(p.text).bg(p.panel_bg)),
-                        rect,
-                    );
-                    cursor = Some(Position::new(rect.x + 1 + col as u16, rect.y));
-                }
             }
+        }
+    }
+    // notherdr's attention badges: right on the pane's top border (inside
+    // the content without one); the cursor never shows through them.
+    for (pane_ref, outer, content) in &panes {
+        let Some(status) = app.badge(pane_ref) else {
+            continue;
+        };
+        let area = if content.y > outer.y {
+            Rect::new(content.x, outer.y, outer.right().saturating_sub(1).saturating_sub(content.x), 1)
+        } else {
+            Rect::new(content.x, content.y, content.width, 1)
+        };
+        let Some(text) = badge_label(status, area.width) else {
+            continue;
+        };
+        let width = text.len() as u16;
+        let rect = Rect::new(area.right() - width, area.y, width, 1);
+        frame.render_widget(Paragraph::new(text).style(badge_style(status, &p)), rect);
+        if cursor.is_some_and(|c| rect.contains(c)) {
+            cursor = None;
         }
     }
     app.view.panes = panes;
     cursor
+}
+
+/// notherdr's badge text: full when it fits, else short, else nothing (never
+/// a misleading fragment).
+fn badge_label(status: crate::theme::AgentStatus, width: u16) -> Option<&'static str> {
+    let (full, short) = match status {
+        crate::theme::AgentStatus::Done => (" Turn Complete ", "Complete"),
+        crate::theme::AgentStatus::Blocked => (" Needs input ", "Input"),
+        _ => return None,
+    };
+    let text = if usize::from(width) >= full.len() { full } else { short };
+    (usize::from(width) >= text.len()).then_some(text)
+}
+
+/// notherdr's badge colors: a blocked agent red like its status dot, a
+/// completed turn yellow.
+fn badge_color(status: crate::theme::AgentStatus, p: &crate::theme::Palette) -> ratatui::style::Color {
+    match status {
+        crate::theme::AgentStatus::Blocked => p.red,
+        _ => p.yellow,
+    }
+}
+
+fn badge_style(status: crate::theme::AgentStatus, p: &crate::theme::Palette) -> Style {
+    let fg = match p.panel_bg {
+        ratatui::style::Color::Reset => p.surface_dim,
+        color => color,
+    };
+    Style::new().fg(fg).bg(badge_color(status, p)).add_modifier(Modifier::BOLD)
 }
 
 /// A scrollbar for a terminal's history: nothing without history, else a
@@ -736,9 +1128,11 @@ fn draw_overlays(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Positio
         Mode::Prompt { purpose, field } => {
             let title = match purpose {
                 crate::app::Prompt::RenameWorkspace(_) => "rename workspace",
-                crate::app::Prompt::RenameTab(..) => "rename tab",
                 crate::app::Prompt::RenamePane(_) => "rename pane",
                 crate::app::Prompt::NewWorktree => "new worktree: branch",
+                crate::app::Prompt::BoardAdd(_) => "new ticket: title",
+                crate::app::Prompt::BoardRename(..) => "rename ticket",
+                crate::app::Prompt::BoardBody(..) => "ticket description (empty: the title is the task)",
             };
             let inner = panel(app, frame, area, 48, 4, title);
             let (text, col) = field.view(usize::from(inner.width.saturating_sub(1)));
@@ -819,7 +1213,7 @@ fn draw_popup(app: &mut App, frame: &mut Frame) -> Option<Position> {
     frame.render_widget(block, rect);
     app.sync_size(&popup.pane, inner);
     let pane = app.panes.get(&popup.pane)?;
-    render::draw_terminal(&pane.term, inner, frame.buffer_mut(), p.surface1)
+    render::draw_terminal(&pane.term, inner, frame.buffer_mut(), p.surface1, None)
 }
 
 fn draw_toast(app: &App, frame: &mut Frame, area: Rect) {
@@ -857,9 +1251,324 @@ fn draw_toast(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
+/// Columns the board shows side by side when each gets this many cells.
+const BOARD_COLUMN_MIN_WIDTH: u16 = 16;
+
+/// The color of a board column (its frame, title and card edges).
+fn board_column_color(p: &crate::theme::Palette, column: notmux_core::board::Column) -> ratatui::style::Color {
+    use notmux_core::board::Column;
+    match column {
+        Column::Planned => p.subtext0,
+        Column::Queued => p.yellow,
+        Column::Running => p.blue,
+        Column::Done => p.green,
+        Column::Failed => p.red,
+        Column::Cancelled => p.overlay0,
+    }
+}
+
+/// The second line of a board card: worker or planner, and the time.
+fn board_card_sub(card: &notmux_core::board::BoardCard) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let who = match (&card.worker_name, &card.created_by) {
+        (Some(w), _) => w.clone(),
+        (None, Some(_)) => "by orchestrator".into(),
+        (None, None) => "by you".into(),
+    };
+    format!("{who} · {}", card.time_label(now))
+}
+
+/// The keys a board card offers, for the detail panel.
+fn board_card_keys(card: &notmux_core::board::BoardCard, board: &notmux_core::board::Board) -> String {
+    use notmux_core::board::Column;
+    let pause = if board.queue_paused(card) { "p resume queue" } else { "p pause queue" };
+    let live = card
+        .worker_id
+        .as_deref()
+        .and_then(|w| board.run(w))
+        .is_some_and(|r| r.process_state.is_live());
+    let mut keys: Vec<&str> = match card.column {
+        Column::Planned => vec![
+            "e title",
+            "b description",
+            if card.on_hold { "H release" } else { "H hold" },
+            "J/K move",
+            "d delete",
+        ],
+        Column::Queued => vec!["c cancel", pause],
+        Column::Running => vec!["s stop worker", pause],
+        Column::Done => vec![],
+        Column::Failed | Column::Cancelled => vec!["R retry"],
+    };
+    if live {
+        keys.insert(0, "g go to pane");
+    }
+    keys.join(" · ")
+}
+
+/// A board pane: the project's columns, the selected card's details below.
+fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focused: bool) {
+    use crate::app::board::visible_cards;
+    use notmux_core::board::Column;
+    use notmux_core::orchestration::{Outcome, RunRole};
+    let p = app.palette;
+    frame.render_widget(Block::new().style(Style::new().bg(p.panel_bg)), area);
+    if area.width < 8 || area.height < 3 {
+        return;
+    }
+    let Some((project, board)) = app.board_of(pane) else {
+        frame.render_widget(Paragraph::new(" no project").style(Style::new().fg(p.overlay0)), area);
+        return;
+    };
+    let error = app.boards.errors.get(&project).cloned();
+    let Some(board) = board else {
+        let text = error.unwrap_or_else(|| "loading the board…".into());
+        frame.render_widget(Paragraph::new(format!(" {text}")).style(Style::new().fg(p.overlay0)), area);
+        return;
+    };
+    let (sel_column, sel_row) = app.boards.cursor.get(pane).copied().unwrap_or((0, 0));
+    let width = usize::from(area.width);
+
+    // Header: the orchestrator, its workers as a bar, its starts left.
+    let root = board
+        .runs
+        .iter()
+        .rev()
+        .find(|r| r.role == RunRole::Root && r.process_state.is_live());
+    let header_line = match (&error, root) {
+        (Some(e), _) => Line::from(Span::styled(truncate(&format!(" {e}"), width), Style::new().fg(p.red))),
+        (None, Some(root)) => {
+            let budget = root.budget.clone().unwrap_or_default();
+            let max = budget.max_live_workers.max(1);
+            let filled = (budget.live_workers.min(max) * 8).div_ceil(max) as usize;
+            Line::from(vec![
+                Span::styled(" ● ", Style::new().fg(p.green)),
+                Span::styled(root.name.clone(), Style::new().fg(p.text).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  {}/{} workers ", budget.live_workers, budget.max_live_workers),
+                    Style::new().fg(p.subtext0),
+                ),
+                Span::styled("▰".repeat(filled), Style::new().fg(p.blue)),
+                Span::styled("▱".repeat(8 - filled.min(8)), Style::new().fg(p.surface1)),
+                Span::styled(format!("  {} starts left", budget.remaining_starts), Style::new().fg(p.subtext0)),
+            ])
+        }
+        (None, None) => Line::from(vec![
+            Span::styled(" ○ ", Style::new().fg(p.overlay0)),
+            Span::styled("no orchestrator running", Style::new().fg(p.overlay0)),
+        ]),
+    };
+    frame.render_widget(Paragraph::new(header_line), Rect::new(area.x, area.y, area.width, 1));
+
+    // Below the columns: the selected card in detail (a third of the
+    // height), or the whole pane once Enter opened it.
+    let full_detail = app.boards.detail_open.contains(pane);
+    let body_height = area.height.saturating_sub(1);
+    let detail_height = if full_detail {
+        body_height
+    } else if area.height >= 16 {
+        (area.height / 3).min(11)
+    } else {
+        0
+    };
+    let columns_area = Rect::new(area.x, area.y + 1, area.width, body_height.saturating_sub(detail_height));
+    let all = Column::ALL.len() as u16;
+    let shown: Vec<usize> = if columns_area.width >= all * BOARD_COLUMN_MIN_WIDTH {
+        (0..Column::ALL.len()).collect()
+    } else {
+        vec![sel_column]
+    };
+    let col_width = columns_area.width / shown.len().max(1) as u16;
+    if columns_area.height >= 4 {
+        for (slot, &column) in shown.iter().enumerate() {
+            let x = columns_area.x + slot as u16 * col_width;
+            let w = if slot + 1 == shown.len() {
+                columns_area.right() - x
+            } else {
+                col_width
+            };
+            let Some(kind) = Column::ALL.get(column).copied() else {
+                continue;
+            };
+            let color = board_column_color(&p, kind);
+            let total = board.column(kind).count();
+            let (cards, hidden) = visible_cards(&board, column, app.boards.is_expanded(&project, column));
+            let active = column == sel_column && focused;
+            let title = if shown.len() == 1 {
+                format!(" ‹ {} {total} › ", kind.title())
+            } else {
+                format!(" {} {total} ", kind.title())
+            };
+            let block = Block::new()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(if active { color } else { p.surface1 }))
+                .title(Span::styled(
+                    truncate(&title, usize::from(w.saturating_sub(2))),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                ));
+            let rect = Rect::new(x, columns_area.y, w, columns_area.height);
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            if cards.is_empty() {
+                let empty = match kind {
+                    Column::Planned => "n plans a ticket",
+                    Column::Queued => "no queued work",
+                    Column::Running => "no worker busy",
+                    Column::Done => "nothing done",
+                    Column::Failed => "nothing failed",
+                    Column::Cancelled => "nothing cancelled",
+                };
+                frame.render_widget(
+                    Paragraph::new(truncate(empty, usize::from(inner.width))).style(Style::new().fg(p.overlay0)),
+                    Rect::new(inner.x, inner.y, inner.width, 1.min(inner.height)),
+                );
+                continue;
+            }
+            // Cards: two lines each, scrolled so the selected one is
+            // visible; the last line tells how many cards are folded away.
+            let more_line = u16::from(hidden > 0);
+            let rows_room = usize::from(inner.height.saturating_sub(more_line) / 2).max(1);
+            let first = if column == sel_column && sel_row >= rows_room {
+                sel_row + 1 - rows_room
+            } else {
+                0
+            };
+            let text_width = usize::from(inner.width.saturating_sub(2));
+            for (i, card) in cards.iter().enumerate().skip(first).take(rows_room) {
+                let y = inner.y + ((i - first) * 2) as u16;
+                if y >= inner.bottom() {
+                    break;
+                }
+                let selected = column == sel_column && i == sel_row;
+                let bg = match (selected, focused) {
+                    (true, true) => p.selection_bg,
+                    (true, false) => p.surface0,
+                    _ => p.panel_bg,
+                };
+                let edge = Span::styled("▌ ", Style::new().fg(color));
+                let mut title = vec![edge.clone()];
+                if card.on_hold {
+                    title.push(Span::styled("‖ ", Style::new().fg(p.overlay1)));
+                }
+                title.push(Span::styled(
+                    truncate(&card.title, text_width.saturating_sub(if card.on_hold { 2 } else { 0 })),
+                    Style::new()
+                        .fg(if card.on_hold { p.overlay1 } else { p.text })
+                        .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
+                ));
+                let mut sub = vec![edge];
+                if board.queue_paused(card) && matches!(kind, Column::Queued | Column::Running) {
+                    sub.push(Span::styled("paused ", Style::new().fg(p.yellow)));
+                }
+                if card.on_hold {
+                    sub.push(Span::styled("on hold ", Style::new().fg(p.overlay1)));
+                }
+                let used: usize = sub.iter().skip(1).map(|s| s.content.chars().count()).sum();
+                sub.push(Span::styled(
+                    truncate(&board_card_sub(card), text_width.saturating_sub(used)),
+                    Style::new().fg(p.overlay0),
+                ));
+                let card_rect = Rect::new(inner.x, y, inner.width, 2.min(inner.bottom() - y));
+                frame.render_widget(
+                    Paragraph::new(vec![Line::from(title), Line::from(sub)]).style(Style::new().bg(bg)),
+                    card_rect,
+                );
+                app.view.hits.push((card_rect, Hit::BoardCard(pane.clone(), column, i)));
+            }
+            if hidden > 0 && inner.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(truncate(&format!(" +{hidden} more · a shows all"), usize::from(inner.width)))
+                        .style(Style::new().fg(p.overlay0)),
+                    Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+                );
+            }
+        }
+    }
+    if detail_height == 0 {
+        return;
+    }
+
+    // The detail of the selected card, or the keys when nothing is selected.
+    let detail = Rect::new(area.x, area.bottom() - detail_height, area.width, detail_height);
+    let (cards, _) = visible_cards(&board, sel_column, app.boards.is_expanded(&project, sel_column));
+    let card = cards.get(sel_row).copied();
+    let color = card.map_or(p.surface1, |c| board_column_color(&p, c.column));
+    let block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(color))
+        .title(Span::styled(
+            card.map_or(String::from(" keys "), |c| format!(" {} ", c.column.title())),
+            Style::new().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(detail);
+    frame.render_widget(block, detail);
+    let iw = usize::from(inner.width);
+    let mut lines: Vec<Line> = Vec::new();
+    match card {
+        Some(card) => {
+            lines.push(Line::from(Span::styled(
+                truncate(&format!(" {}", card.title), iw),
+                Style::new().fg(p.text).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                truncate(&format!(" {}", board_card_sub(card)), iw),
+                Style::new().fg(p.overlay0),
+            )));
+            let keys = board_card_keys(card, &board);
+            if !keys.is_empty() {
+                lines.push(Line::from(Span::styled(truncate(&format!(" {keys}"), iw), Style::new().fg(p.accent))));
+            }
+            if !card.body.is_empty() && card.body != card.title {
+                lines.push(Line::from(Span::styled(" TASK", Style::new().fg(p.overlay1).add_modifier(Modifier::BOLD))));
+                for line in card.body.lines() {
+                    lines.push(Line::from(Span::styled(truncate(&format!(" {line}"), iw), Style::new().fg(p.subtext0))));
+                }
+            }
+            if let Some(result) = &card.result {
+                let (label, label_color) = match card.column {
+                    Column::Cancelled => (" CANCELLED", p.overlay1),
+                    _ if result.outcome == Outcome::Succeeded => (" RESULT", p.green),
+                    _ => (" FAILED", p.red),
+                };
+                lines.push(Line::from(Span::styled(label, Style::new().fg(label_color).add_modifier(Modifier::BOLD))));
+                for line in result.body.lines() {
+                    lines.push(Line::from(Span::styled(truncate(&format!(" {line}"), iw), Style::new().fg(p.subtext0))));
+                }
+            }
+            if !full_detail && lines.len() > usize::from(inner.height) {
+                lines.truncate(usize::from(inner.height).saturating_sub(1));
+                lines.push(Line::from(Span::styled(" … Enter shows all", Style::new().fg(p.overlay0))));
+            }
+        }
+        None => lines.push(Line::from(Span::styled(
+            truncate(" n new ticket · ←→↑↓ select · Enter details · r reload", iw),
+            Style::new().fg(p.overlay0),
+        ))),
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badges_shorten_and_never_show_a_fragment() {
+        use crate::theme::AgentStatus;
+        assert_eq!(badge_label(AgentStatus::Done, 20), Some(" Turn Complete "));
+        assert_eq!(badge_label(AgentStatus::Done, 10), Some("Complete"));
+        assert_eq!(badge_label(AgentStatus::Done, 7), None);
+        assert_eq!(badge_label(AgentStatus::Blocked, 13), Some(" Needs input "));
+        assert_eq!(badge_label(AgentStatus::Blocked, 5), Some("Input"));
+        assert_eq!(badge_label(AgentStatus::Working, 40), None);
+        let p = crate::theme::Palette::default();
+        assert_eq!(badge_style(AgentStatus::Blocked, &p).bg, Some(p.red));
+        assert_eq!(badge_style(AgentStatus::Done, &p).bg, Some(p.yellow));
+    }
 
     #[test]
     fn truncation_marks_cut_text() {

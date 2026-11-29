@@ -164,6 +164,7 @@ pub fn display_name(kind: &str) -> String {
         "opencode" => "OpenCode".to_string(),
         "cursor" => "Cursor".to_string(),
         "notagent" => "notagent".to_string(),
+        "notagent-lite" => "notagent-lite".to_string(),
         "pi" => "Pi".to_string(),
         "antigravity" => "Antigravity".to_string(),
         "kimi" => "Kimi Code".to_string(),
@@ -203,9 +204,23 @@ pub fn kind_from_command_line(cmdline: &str) -> Option<&'static str> {
             "opencode" => return Some("opencode"),
             "cursor-agent" | "cursor" => return Some("cursor"),
             "notagent" => return Some("notagent"),
+            // A node script (`node …/notagent-lite`), as notherdr detects it.
+            "notagent-lite" => return Some("notagent-lite"),
             "pi" => return Some("pi"),
-            "agy" | "antigravity" => return Some("antigravity"),
-            "kimi" => return Some("kimi"),
+            "agy" | "antigravity" | "antigravity-cli" => return Some("antigravity"),
+            "kimi" | "kimi-code" => return Some("kimi"),
+            // The other agents notherdr resumes, with its process names.
+            "copilot" | "github-copilot" | "ghcs" => return Some("copilot"),
+            "devin" | "devin-cli" => return Some("devin"),
+            "droid" => return Some("droid"),
+            "mastracode" | "mastra-code" => return Some("mastracode"),
+            "omp" => return Some("omp"),
+            "hermes" | "hermes-agent" => return Some("hermes"),
+            "qodercli" | "qoderclicn" | "qoder" | "qodercn" => return Some("qodercli"),
+            "qwen" | "qwen-code" => return Some("qwen"),
+            "kilo" | "kilo-code" => return Some("kilo"),
+            "grok" | "grok-build" => return Some("grok"),
+            "letta" | "letta-code" => return Some("letta"),
             _ => {}
         }
     }
@@ -600,5 +615,49 @@ mod tests {
         assert_eq!(kind_from_command_line("C:\\tools\\gemini.exe"), Some("gemini"));
         assert_eq!(kind_from_command_line("vim main.rs"), None);
         assert_eq!(kind_from_command_line("cargo build"), None);
+    }
+
+    /// Every agent a session can be resumed for is recognized by its
+    /// process names (notherdr's aliases).
+    #[test]
+    fn resumable_agents_are_detected() {
+        for (cmdline, kind) in [
+            ("copilot --resume=abc", "copilot"),
+            ("/usr/local/bin/ghcs", "copilot"),
+            ("devin-cli", "devin"),
+            ("droid --resume x", "droid"),
+            ("kimi --session x", "kimi"),
+            ("node /opt/bin/mastracode --thread t", "mastracode"),
+            ("bun /opt/bin/omp", "omp"),
+            ("hermes-agent", "hermes"),
+            ("qodercn", "qodercli"),
+            ("node /opt/bin/qwen", "qwen"),
+            ("kilo --session x", "kilo"),
+            ("grok-build", "grok"),
+            ("letta --conversation c", "letta"),
+            ("antigravity-cli", "antigravity"),
+        ] {
+            assert_eq!(kind_from_command_line(cmdline), Some(kind), "{cmdline}");
+            assert!(
+                crate::agent_sessions::resume_argv(kind, "id").is_some(),
+                "{kind} has no resume command"
+            );
+        }
+    }
+
+    /// As notherdr: a node-launched notagent-lite is told apart from
+    /// notagent and from look-alike helper scripts.
+    #[test]
+    fn notagent_lite_node_scripts_are_told_apart() {
+        for cmdline in [
+            "node /opt/homebrew/bin/notagent-lite --session id",
+            "notagent-lite",
+            "notagent-lite.exe",
+        ] {
+            assert_eq!(kind_from_command_line(cmdline), Some("notagent-lite"), "{cmdline}");
+        }
+        assert_eq!(kind_from_command_line("node /opt/homebrew/bin/notagent"), Some("notagent"));
+        assert_eq!(kind_from_command_line("node /opt/homebrew/bin/notagent-lite-helper"), None);
+        assert_eq!(kind_from_command_line("node /opt/homebrew/bin/notagent-helper"), None);
     }
 }

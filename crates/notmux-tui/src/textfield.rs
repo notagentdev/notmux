@@ -1,5 +1,7 @@
-//! A one-line text field with herdr's editing keys (Emacs style): naming
-//! dialogs, filters and searches.
+//! A text field with herdr's editing keys (Emacs style): naming dialogs,
+//! filters and searches on one line, and the Git panel's commit message on
+//! several (notherdr's multiline `TextEditor`: Enter breaks the line, Up and
+//! Down move between lines, Home and End stay on the line).
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -10,6 +12,8 @@ pub struct TextField {
     cursor: usize,
     /// The last cut text, for Ctrl+Y (stays within this field).
     cut: String,
+    /// Line breaks are part of the text.
+    multiline: bool,
 }
 
 /// What a key did to the field.
@@ -28,6 +32,15 @@ impl TextField {
             cursor: chars.len(),
             chars,
             cut: String::new(),
+            multiline: false,
+        }
+    }
+
+    /// An empty field that keeps line breaks.
+    pub fn multiline() -> Self {
+        Self {
+            multiline: true,
+            ..Self::default()
         }
     }
 
@@ -50,10 +63,43 @@ impl TextField {
     }
 
     pub fn insert_str(&mut self, text: &str) {
-        for c in text.chars().filter(|c| !c.is_control()) {
+        let multiline = self.multiline;
+        // A pasted CRLF is one break; a single-line field drops breaks.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        for c in text.chars().filter(|c| !c.is_control() || (multiline && *c == '\n')) {
             self.chars.insert(self.cursor, c);
             self.cursor += 1;
         }
+    }
+
+    /// The start of the cursor's line.
+    fn line_start(&self, at: usize) -> usize {
+        self.chars[..at].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1)
+    }
+
+    /// The end of the line at `at` (its break, or the text's end).
+    fn line_end(&self, at: usize) -> usize {
+        self.chars[at..].iter().position(|c| *c == '\n').map_or(self.chars.len(), |i| at + i)
+    }
+
+    /// Up or down a line, keeping the column where the line is long enough
+    /// (herdr's `move_line`).
+    fn move_line(&mut self, up: bool) {
+        let start = self.line_start(self.cursor);
+        let column = self.cursor - start;
+        let target = if up {
+            if start == 0 {
+                return;
+            }
+            self.line_start(start - 1)
+        } else {
+            let end = self.line_end(self.cursor);
+            if end >= self.chars.len() {
+                return;
+            }
+            end + 1
+        };
+        self.cursor = (target + column).min(self.line_end(target));
     }
 
     fn word_left(&self) -> usize {
@@ -92,6 +138,28 @@ impl TextField {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let n = self.chars.len();
+        if self.multiline && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Enter => {
+                    self.chars.insert(self.cursor, '\n');
+                    self.cursor += 1;
+                    return Edit::Changed;
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    self.move_line(key.code == KeyCode::Up);
+                    return Edit::Moved;
+                }
+                KeyCode::Home => {
+                    self.cursor = self.line_start(self.cursor);
+                    return Edit::Moved;
+                }
+                KeyCode::End => {
+                    self.cursor = self.line_end(self.cursor);
+                    return Edit::Moved;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Left => {
                 self.cursor = self.cursor.saturating_sub(1);
@@ -185,6 +253,32 @@ impl TextField {
         let text: String = self.chars.iter().skip(start).take(width).collect();
         (text, self.cursor - start)
     }
+
+    /// The visible lines for `width` × `height` cells and the cursor's
+    /// (column, row) in them: the rows end at the cursor's line, which
+    /// scrolls sideways to the cursor; the others start at their beginning
+    /// (herdr's `render_multiline`).
+    pub fn lines_view(&self, width: usize, height: usize) -> (Vec<String>, (usize, usize)) {
+        if width == 0 || height == 0 {
+            return (Vec::new(), (0, 0));
+        }
+        let text: String = self.chars.iter().collect();
+        let line = self.chars[..self.cursor].iter().filter(|c| **c == '\n').count();
+        let first = line.saturating_sub(height - 1);
+        let column = self.cursor - self.line_start(self.cursor);
+        let mut rows = Vec::new();
+        let mut cursor = (0, 0);
+        for (index, row) in text.split('\n').enumerate().skip(first).take(height) {
+            if index == line {
+                let start = column.saturating_sub(width.saturating_sub(1));
+                rows.push(row.chars().skip(start).take(width).collect());
+                cursor = (column - start, index - first);
+            } else {
+                rows.push(row.chars().take(width).collect());
+            }
+        }
+        (rows, cursor)
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +314,34 @@ mod tests {
         press(&mut f, KeyCode::End, KeyModifiers::NONE);
         press(&mut f, KeyCode::Char('u'), KeyModifiers::CONTROL);
         assert!(f.is_empty());
+    }
+
+    /// herdr's multiline editor: Enter breaks, Up/Down keep the column,
+    /// Home/End stay on the line, the view ends at the cursor's line.
+    #[test]
+    fn multiline_breaks_and_moves_by_lines() {
+        let mut f = TextField::multiline();
+        f.insert_str("first line\r\nsecond");
+        assert_eq!(f.text(), "first line\nsecond");
+        press(&mut f, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(f.cursor(), 11);
+        press(&mut f, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut f, KeyCode::Right, KeyModifiers::NONE);
+        press(&mut f, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(f.cursor(), 2, "column 2 of the first line");
+        press(&mut f, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(f.cursor(), 10);
+        press(&mut f, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(f.cursor(), 17, "the second line is shorter: its end");
+        press(&mut f, KeyCode::Enter, KeyModifiers::NONE);
+        f.insert_str("third");
+        assert_eq!(f.text(), "first line\nsecond\nthird");
+        let (rows, cursor) = f.lines_view(20, 2);
+        assert_eq!(rows, vec!["second".to_string(), "third".to_string()]);
+        assert_eq!(cursor, (5, 1));
+        let mut one = TextField::default();
+        one.insert_str("a\nb");
+        assert_eq!(one.text(), "ab", "a single-line field drops breaks");
     }
 
     #[test]

@@ -14,6 +14,34 @@ use notmux_workspace::state::Workspace;
 use super::scrollbar::Scrollbar;
 use super::url_detector::UrlDetector;
 
+/// The GPUI cursor for a CSS cursor name (OSC 22), by the CSS values GPUI
+/// documents for each `CursorStyle`; unknown names give the arrow.
+fn css_cursor(name: &str) -> CursorStyle {
+    match name {
+        "text" => CursorStyle::IBeam,
+        "vertical-text" => CursorStyle::IBeamCursorForVerticalLayout,
+        "crosshair" => CursorStyle::Crosshair,
+        "grabbing" => CursorStyle::ClosedHand,
+        "grab" => CursorStyle::OpenHand,
+        "pointer" => CursorStyle::PointingHand,
+        "w-resize" => CursorStyle::ResizeLeft,
+        "e-resize" => CursorStyle::ResizeRight,
+        "ew-resize" => CursorStyle::ResizeLeftRight,
+        "n-resize" => CursorStyle::ResizeUp,
+        "s-resize" => CursorStyle::ResizeDown,
+        "ns-resize" => CursorStyle::ResizeUpDown,
+        "nesw-resize" => CursorStyle::ResizeUpLeftDownRight,
+        "nwse-resize" => CursorStyle::ResizeUpRightDownLeft,
+        "col-resize" => CursorStyle::ResizeColumn,
+        "row-resize" => CursorStyle::ResizeRow,
+        "not-allowed" => CursorStyle::OperationNotAllowed,
+        "alias" => CursorStyle::DragLink,
+        "copy" => CursorStyle::DragCopy,
+        "context-menu" => CursorStyle::ContextualMenu,
+        _ => CursorStyle::Arrow,
+    }
+}
+
 /// Events emitted by terminal content.
 pub enum TerminalContentEvent {
     RequestContextMenu {
@@ -44,6 +72,8 @@ pub struct TerminalContent {
     scroll_accumulator: f32,
     mouse_down_cell: Option<(usize, i32)>,
     forwarded_button: Option<(u8, u8)>,
+    /// The cell of the last motion sent in mode 1003 (one report per cell).
+    last_motion_cell: Option<(usize, i32)>,
 }
 
 impl TerminalContent {
@@ -76,6 +106,7 @@ impl TerminalContent {
             scroll_accumulator: 0.0,
             mouse_down_cell: None,
             forwarded_button: None,
+            last_motion_cell: None,
         }
     }
 
@@ -447,6 +478,22 @@ impl TerminalContent {
             return;
         }
 
+        // Mode 1003: the program sees the pointer move without a button too
+        // (a TUI shows hover and asks for pointer shapes with OSC 22).
+        if !self.is_selecting
+            && event.pressed_button.is_none()
+            && let Some(ref terminal) = self.terminal
+            && terminal.supports_mouse_motion()
+            && let Some((col, row, _side)) = self.pixel_to_cell(event.position)
+            && row >= 0
+            && self.last_motion_cell != Some((col, row))
+        {
+            self.last_motion_cell = Some((col, row));
+            let m = &event.modifiers;
+            let mods = (if m.shift { 4 } else { 0 }) | (if m.alt { 8 } else { 0 }) | (if m.control { 16 } else { 0 });
+            terminal.send_mouse_motion(col, row as usize, mods);
+        }
+
         if self.is_selecting {
             if event.pressed_button != Some(MouseButton::Left) {
                 if let Some(ref terminal) = self.terminal {
@@ -638,7 +685,8 @@ impl Render for TerminalContent {
             .min_h_0()
             .relative()
             .bg(rgb(t.bg_primary))
-            .cursor(CursorStyle::Arrow)
+            // The shape the program asked for (OSC 22), else the arrow.
+            .cursor(terminal.mouse_pointer().as_deref().map_or(CursorStyle::Arrow, css_cursor))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {

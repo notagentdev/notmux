@@ -8,7 +8,7 @@ use gpui::*;
 use std::path::PathBuf;
 
 use crate::remote::GlobalRemoteInfo;
-use crate::remote_client::manager::RemoteConnectionManager;
+use crate::remote_hosts::RemoteHosts;
 use crate::terminal::shell_config::ShellType;
 use crate::views::overlays::add_project_dialog::{AddProjectDialog, AddProjectDialogEvent};
 use crate::views::overlays::close_worktree_dialog::{
@@ -34,7 +34,6 @@ use crate::views::overlays::remote_connect_dialog::{
     RemoteConnectDialog, RemoteConnectDialogEvent,
 };
 use crate::views::overlays::remote_context_menu::{RemoteContextMenu, RemoteContextMenuEvent};
-use crate::views::overlays::remote_pair_dialog::{RemotePairDialog, RemotePairDialogEvent};
 use crate::views::overlays::rename_directory_dialog::{
     RenameDirectoryDialog, RenameDirectoryDialogEvent,
 };
@@ -54,7 +53,6 @@ use crate::workspace::requests::{
     ContextMenuRequest, FolderContextMenuRequest, OverlayRequest, SidebarRequest,
 };
 use crate::workspace::state::{Workspace, WorkspaceData};
-use notmux_core::client::RemoteConnectionConfig;
 use notmux_views_sidebar::{ColorPickerPopover, ColorPickerPopoverEvent, ColorPickerTarget};
 use notmux_views_sidebar::{WorktreeListPopover, WorktreeListPopoverEvent};
 
@@ -166,20 +164,11 @@ pub enum OverlayManagerEvent {
     /// Project switcher: Focus a specific project
     FocusProject(String),
 
-    /// Remote connect dialog: connection paired and ready
-    RemoteConnected { config: RemoteConnectionConfig },
+    /// Remote dialog: add this SSH host (and connect)
+    RemoteConnected { host: String, remote_command: String },
 
     /// Remote context menu: reconnect to a connection
     RemoteReconnect { connection_id: String },
-
-    /// Remote context menu: open pair dialog
-    RemotePair {
-        connection_id: String,
-        connection_name: String,
-    },
-
-    /// Remote pair dialog: user submitted a code
-    RemotePaired { connection_id: String, code: String },
 
     /// Remote context menu: remove a connection
     RemoteRemoveConnection { connection_id: String },
@@ -476,7 +465,7 @@ impl OverlayManager {
     /// Toggle add project dialog overlay.
     pub fn toggle_add_project_dialog(
         &mut self,
-        remote_manager: Option<Entity<RemoteConnectionManager>>,
+        remote_manager: Option<Entity<RemoteHosts>>,
         cx: &mut Context<Self>,
     ) {
         if self.is_modal::<AddProjectDialog>() {
@@ -1035,17 +1024,13 @@ impl OverlayManager {
         &mut self,
         connection_id: String,
         connection_name: String,
-        is_pairing: bool,
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.close_modal(cx);
         self.close_all_context_menus();
 
-        let conn_name = connection_name.clone();
-        let menu = cx.new(|cx| {
-            RemoteContextMenu::new(connection_id, connection_name, is_pairing, position, cx)
-        });
+        let menu = cx.new(|cx| RemoteContextMenu::new(connection_id, connection_name, position, cx));
 
         cx.subscribe(
             &menu,
@@ -1057,13 +1042,6 @@ impl OverlayManager {
                     this.hide_remote_context_menu(cx);
                     cx.emit(OverlayManagerEvent::RemoteReconnect {
                         connection_id: connection_id.clone(),
-                    });
-                }
-                RemoteContextMenuEvent::Pair { connection_id } => {
-                    this.hide_remote_context_menu(cx);
-                    cx.emit(OverlayManagerEvent::RemotePair {
-                        connection_id: connection_id.clone(),
-                        connection_name: conn_name.clone(),
                     });
                 }
                 RemoteContextMenuEvent::RemoveConnection { connection_id } => {
@@ -2162,25 +2140,22 @@ impl OverlayManager {
     // Remote connect dialog (parametric)
     // ========================================================================
 
-    /// Toggle remote connect dialog overlay.
-    pub fn toggle_remote_connect(
-        &mut self,
-        remote_manager: Entity<RemoteConnectionManager>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Toggle the SSH machine dialog overlay.
+    pub fn toggle_remote_connect(&mut self, cx: &mut Context<Self>) {
         if self.is_modal::<RemoteConnectDialog>() {
             self.close_modal(cx);
         } else {
-            let entity = cx.new(|cx| RemoteConnectDialog::new(remote_manager, cx));
+            let entity = cx.new(RemoteConnectDialog::new);
             cx.subscribe(
                 &entity,
                 |this, _, event: &RemoteConnectDialogEvent, cx| match event {
                     RemoteConnectDialogEvent::Close => {
                         this.close_modal(cx);
                     }
-                    RemoteConnectDialogEvent::Connected { config } => {
+                    RemoteConnectDialogEvent::Add { host, remote_command } => {
                         cx.emit(OverlayManagerEvent::RemoteConnected {
-                            config: config.clone(),
+                            host: host.clone(),
+                            remote_command: remote_command.clone(),
                         });
                         this.close_modal(cx);
                     }
@@ -2189,41 +2164,6 @@ impl OverlayManager {
             .detach();
             self.open_modal(entity, cx);
         }
-        cx.notify();
-    }
-
-    // ========================================================================
-    // Remote pair dialog (re-pair existing connection)
-    // ========================================================================
-
-    /// Show remote pair dialog for an existing connection.
-    pub fn show_remote_pair_dialog(
-        &mut self,
-        connection_id: String,
-        connection_name: String,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.new(|cx| RemotePairDialog::new(connection_id, connection_name, cx));
-        cx.subscribe(
-            &entity,
-            |this, _, event: &RemotePairDialogEvent, cx| match event {
-                RemotePairDialogEvent::Close => {
-                    this.close_modal(cx);
-                }
-                RemotePairDialogEvent::Pair {
-                    connection_id,
-                    code,
-                } => {
-                    cx.emit(OverlayManagerEvent::RemotePaired {
-                        connection_id: connection_id.clone(),
-                        code: code.clone(),
-                    });
-                    this.close_modal(cx);
-                }
-            },
-        )
-        .detach();
-        self.open_modal(entity, cx);
         cx.notify();
     }
 

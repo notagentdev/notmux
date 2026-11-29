@@ -10,7 +10,6 @@ use notmux_ui::theme::theme;
 pub enum RemoteContextMenuEvent {
     Close,
     Reconnect { connection_id: String },
-    Pair { connection_id: String },
     RemoveConnection { connection_id: String },
 }
 
@@ -24,7 +23,6 @@ impl notmux_ui::overlay::CloseEvent for RemoteContextMenuEvent {
 pub struct RemoteContextMenu {
     connection_id: String,
     connection_name: String,
-    is_pairing: bool,
     position: Point<Pixels>,
     focus_handle: FocusHandle,
 }
@@ -33,7 +31,6 @@ impl RemoteContextMenu {
     pub fn new(
         connection_id: String,
         connection_name: String,
-        is_pairing: bool,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -41,7 +38,6 @@ impl RemoteContextMenu {
         Self {
             connection_id,
             connection_name,
-            is_pairing,
             position,
             focus_handle,
         }
@@ -53,12 +49,6 @@ impl RemoteContextMenu {
 
     fn reconnect(&self, cx: &mut Context<Self>) {
         cx.emit(RemoteContextMenuEvent::Reconnect {
-            connection_id: self.connection_id.clone(),
-        });
-    }
-
-    fn pair(&self, cx: &mut Context<Self>) {
-        cx.emit(RemoteContextMenuEvent::Pair {
             connection_id: self.connection_id.clone(),
         });
     }
@@ -106,14 +96,6 @@ impl Render for RemoteContextMenu {
             .child(deferred(
                 anchored().position(position).snap_to_window().child(
                     context_menu_panel("remote-context-menu", &t)
-                        .when(self.is_pairing, |el| {
-                            el.child(
-                                menu_item("remote-ctx-pair", "icons/keyboard.svg", "Pair", &t)
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.pair(cx);
-                                    })),
-                            )
-                        })
                         .child(
                             menu_item(
                                 "remote-ctx-reconnect",

@@ -176,6 +176,9 @@ fn run_from(v: &Value) -> Option<RunRecord> {
             .get("cleanup_error")
             .and_then(Value::as_str)
             .map(str::to_string),
+        agent_args: Vec::new(),
+        pane_adopted: false,
+        queue_paused: false,
     })
 }
 

@@ -25,7 +25,7 @@ pub use sidebar::{BuildProjectFsFn, DispatchActionFn, GetSettingsFn, SidebarSett
 
 // Re-export remote manager callback types
 pub use sidebar::{
-    GetRemoteConnectionsFn, GetRemoteFolderFn, RemoteConnectionSnapshot, SendRemoteActionFn,
+    GetRemoteConnectionsFn, GetRemoteFolderFn, RemoteHostSnapshot, RemoteHostStatus, SendRemoteActionFn,
 };
 
 // Re-export context menu types

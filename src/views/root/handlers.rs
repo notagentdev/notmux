@@ -59,20 +59,17 @@ impl RootView {
         })
     }
 
-    /// Resolve remote connection parameters for a remote project.
-    /// Returns (host, port, token, actual_project_id) or None if unavailable.
+    /// How a remote project is reached: its host's transport and the
+    /// project's id on the host.
     fn remote_params(
         &self,
         project_id: &str,
         connection_id: &str,
         cx: &Context<Self>,
-    ) -> Option<(String, u16, String, String)> {
-        let rm = self.remote_manager.as_ref()?.read(cx);
-        let connections = rm.connections();
-        let (config, _, _) = connections.iter().find(|(c, _, _)| c.id == connection_id)?;
-        let token = config.saved_token.as_ref()?.clone();
-        let actual_id = notmux_core::client::strip_prefix(project_id, connection_id);
-        Some((config.host.clone(), config.port, token, actual_id))
+    ) -> Option<(std::sync::Arc<dyn notmux_core::remote_project::ActionTransport>, String)> {
+        let transport = self.remote_manager.as_ref()?.read(cx).transport_for(connection_id)?;
+        let actual_id = crate::remote_hosts::view::strip(connection_id, project_id)?.to_string();
+        Some((transport, actual_id))
     }
 
     /// Build a GitProvider for the given project (local or remote).
@@ -87,10 +84,8 @@ impl RootView {
         let project = ws.project(project_id)?;
         if project.is_remote {
             let conn_id = project.connection_id.as_ref()?;
-            let (host, port, token, actual_id) = self.remote_params(project_id, conn_id, cx)?;
-            Some(std::sync::Arc::new(RemoteGitProvider::new(
-                host, port, token, actual_id,
-            )))
+            let (transport, actual_id) = self.remote_params(project_id, conn_id, cx)?;
+            Some(std::sync::Arc::new(RemoteGitProvider::new(transport, actual_id)))
         } else {
             Some(std::sync::Arc::new(LocalGitProvider::new(
                 project.path.clone(),
@@ -108,15 +103,9 @@ impl RootView {
         let project = ws.project(project_id)?;
         if project.is_remote {
             let conn_id = project.connection_id.as_ref()?;
-            let (host, port, token, actual_id) = self.remote_params(project_id, conn_id, cx)?;
+            let (transport, actual_id) = self.remote_params(project_id, conn_id, cx)?;
             Some(std::sync::Arc::new(
-                notmux_files::project_fs::RemoteProjectFs::new(
-                    host,
-                    port,
-                    token,
-                    actual_id,
-                    project.name.clone(),
-                ),
+                notmux_files::project_fs::RemoteProjectFs::new(transport, actual_id, project.name.clone()),
             ))
         } else {
             Some(std::sync::Arc::new(
@@ -258,28 +247,10 @@ impl RootView {
                     });
                 }
             }
-            OverlayManagerEvent::RemotePair {
-                connection_id,
-                connection_name,
-            } => {
-                self.overlay_manager.update(cx, |om, cx| {
-                    om.show_remote_pair_dialog(connection_id.clone(), connection_name.clone(), cx);
-                });
-            }
-            OverlayManagerEvent::RemotePaired {
-                connection_id,
-                code,
-            } => {
-                if let Some(ref rm) = self.remote_manager {
-                    rm.update(cx, |rm, cx| {
-                        rm.pair(connection_id, code, cx);
-                    });
-                }
-            }
             OverlayManagerEvent::RemoteRemoveConnection { connection_id } => {
                 if let Some(ref rm) = self.remote_manager {
                     rm.update(cx, |rm, cx| {
-                        rm.remove_connection(connection_id, cx);
+                        rm.remove(connection_id, cx);
                     });
                 }
             }
@@ -437,20 +408,15 @@ impl RootView {
                     );
                 }
             }
-            OverlayManagerEvent::RemoteConnected { config } => {
+            OverlayManagerEvent::RemoteConnected {
+                host,
+                remote_command,
+            } => {
                 if let Some(ref rm) = self.remote_manager {
-                    let config_clone = config.clone();
-                    let result = rm.update(cx, |rm, cx| rm.add_connection(config.clone(), cx));
+                    let result = rm.update(cx, |rm, cx| rm.add(host, remote_command, cx));
                     if let Err(msg) = result {
                         crate::views::panels::toast::ToastManager::warning(msg, cx);
-                        return;
                     }
-                    // Save connection config (with token) to settings (atomic update)
-                    let _ = crate::workspace::settings::update_remote_connections(|conns| {
-                        if !conns.iter().any(|c| c.id == config_clone.id) {
-                            conns.push(config_clone);
-                        }
-                    });
                 }
             }
             OverlayManagerEvent::GitFileStage {
@@ -999,28 +965,18 @@ impl RootView {
                     self.open_editor_tab(project_id, file, diff, cx);
                 }
                 OverlayRequest::RemoteConnect => {
-                    if let Some(ref rm) = self.remote_manager {
-                        let rm = rm.clone();
-                        self.overlay_manager.update(cx, |om, cx| {
-                            om.toggle_remote_connect(rm, cx);
-                        });
-                    }
+                    self.overlay_manager.update(cx, |om, cx| {
+                        om.toggle_remote_connect(cx);
+                    });
                 }
                 OverlayRequest::RemoteConnectionContextMenu {
                     connection_id,
                     connection_name,
-                    is_pairing,
                     position,
                 } => {
                     if !self.overlay_manager.read(cx).has_remote_context_menu() {
                         self.overlay_manager.update(cx, |om, cx| {
-                            om.show_remote_context_menu(
-                                connection_id,
-                                connection_name,
-                                is_pairing,
-                                position,
-                                cx,
-                            );
+                            om.show_remote_context_menu(connection_id, connection_name, position, cx);
                         });
                     }
                 }

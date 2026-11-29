@@ -253,20 +253,20 @@ impl GitProvider for LocalGitProvider {
     }
 }
 
-/// Remote git provider — fetches git data via HTTP from a remote server.
+/// Remote git provider — a project on another machine, reached through
+/// that machine's session server (`ssh <host> notmux server bridge`).
 pub struct RemoteGitProvider {
-    host: String,
-    port: u16,
-    token: String,
+    transport: std::sync::Arc<dyn notmux_core::remote_project::ActionTransport>,
     project_id: String,
 }
 
 impl RemoteGitProvider {
-    pub fn new(host: String, port: u16, token: String, project_id: String) -> Self {
+    pub fn new(
+        transport: std::sync::Arc<dyn notmux_core::remote_project::ActionTransport>,
+        project_id: String,
+    ) -> Self {
         Self {
-            host,
-            port,
-            token,
+            transport,
             project_id,
         }
     }
@@ -275,7 +275,7 @@ impl RemoteGitProvider {
         &self,
         action: notmux_core::api::ActionRequest,
     ) -> Result<Option<serde_json::Value>, String> {
-        notmux_core::remote_action::post_action(&self.host, self.port, &self.token, action)
+        self.transport.post_action(action)
     }
 }
 

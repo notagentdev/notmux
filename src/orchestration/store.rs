@@ -275,6 +275,8 @@ mod tests {
             completion: CompletionMode::Reported,
             files: RunFiles::default(),
             trust_writes: vec![],
+            agent_args: vec![],
+            pane_adopted: false,
         }
     }
 
@@ -560,6 +562,9 @@ mod tests {
             trust_writes: vec![],
             files: RunFiles::default(),
             cleanup_error: None,
+            agent_args: Vec::new(),
+            pane_adopted: false,
+            queue_paused: false,
         }
     }
 }

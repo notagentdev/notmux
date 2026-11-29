@@ -44,8 +44,9 @@ pub fn system_prompt(role: AgentRole, facts: &RunFacts<'_>) -> String {
                 out.push_str(&format!("Worker start budget: {budget}\n"));
             }
             out.push_str(
-                "\nYou direct up to four workers through `notmux agent`; you never do their work \
-                 in their panes and they never spawn workers. The full protocol follows.\n\n",
+                "\nYou direct up to sixteen workers through `notmux orchestrate`; you never do \
+                 their work in their panes and they never spawn workers. The full protocol \
+                 follows.\n\n",
             );
         }
         AgentRole::Worker => {
@@ -64,9 +65,9 @@ pub fn system_prompt(role: AgentRole, facts: &RunFacts<'_>) -> String {
                 out.push_str(&format!("Assignment file: {task_file}\n"));
             }
             out.push_str(
-                "\nYou work on one assignment at a time, report it with `notmux agent finish`, \
-                 then wait with `notmux agent next`. You never start other agents. The full \
-                 protocol follows.\n\n",
+                "\nYou work on one assignment at a time, report it with `notmux orchestrate \
+                 finish`, then wait with `notmux orchestrate next`. You never start other \
+                 agents. The full protocol follows.\n\n",
             );
         }
     }
@@ -83,7 +84,7 @@ mod tests {
         let body = skill_body();
         assert!(body.starts_with("# NotMux agent orchestration"));
         for verb in ["spawn", "assign", "next", "finish", "wait", "inbox", "message", "stop"] {
-            assert!(body.contains(&format!("notmux agent {verb}")), "{verb}");
+            assert!(body.contains(&format!("notmux orchestrate {verb}")), "{verb}");
         }
     }
 

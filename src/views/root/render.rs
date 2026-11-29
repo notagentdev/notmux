@@ -1,6 +1,6 @@
 use crate::keybindings::{
     CheckForUpdates, CreateWorktree, EqualizeLayout,
-    FocusNextNotification, FocusSidebar, InstallUpdate, NewProject, OpenBrowser, OpenSettingsFile,
+    FocusNextNotification, FocusSidebar, InstallUpdate, NewProject, OpenBoard, OpenBrowser, OpenSettingsFile,
     ShowCommandPalette, ShowContentSearch, ShowDiffViewer, ShowFileSearch, ShowHookLog,
     ShowKeybindings, ShowPairingDialog, ShowProjectSwitcher, ShowSessionManager, ShowSettings,
     ShowThemeSelector, StartAllServices, StopAllServices, ToggleFileExplorer, ToggleGitPanel,
@@ -1470,6 +1470,23 @@ impl Render for RootView {
                     });
                 }
             }))
+            // Switch the active project's column to its kanban board tab.
+            .on_action(cx.listener(|this, _: &OpenBoard, _window, cx| {
+                let ws = this.workspace.read(cx);
+                let project_id = ws
+                    .focus_manager
+                    .focused_terminal_state()
+                    .map(|state| state.project_id)
+                    .or_else(|| ws.focus_manager.focused_project_id().cloned())
+                    .or_else(|| ws.data.projects.first().map(|p| p.id.clone()));
+                if let Some(project_id) = project_id
+                    && let Some(boards) = cx
+                        .try_global::<notmux_views_terminal::layout::board_pane::GlobalBoards>()
+                        .map(|g| g.0.clone())
+                {
+                    boards.update(cx, |b, cx| b.set_tab_open(&project_id, true, cx));
+                }
+            }))
             // Handle equalize layout action
             .on_action(cx.listener(|this, _: &FocusNextNotification, _window, cx| {
     let terminals = this.terminals.lock();
@@ -2023,7 +2040,10 @@ impl Render for RootView {
                                     } else {
                                         self.render_projects_grid(cx).into_any_element()
                                     }),
-                            ),
+                            )
+                            // CPU / RAM / SSD below the terminals, beside
+                            // the git panel (notherdr's resource bar).
+                            .child(self.resource_bar.clone()),
                     )
                     // Git panel (right side)
                     .child(self.render_git_panel(window, cx)),

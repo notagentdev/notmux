@@ -6,7 +6,8 @@
 //! bounded replay buffer per terminal so a client that attaches later sees
 //! the recent output, runs its own emulator per terminal (screen text and
 //! agent state for every client, over SSH too), saves what is needed to
-//! restore terminals after a restart, hands its terminals to a newer server
+//! restore terminals after a restart or a stop (and resumes their agents
+//! when it restores them), hands its terminals to a newer server
 //! on upgrade without stopping them, and exits on its own once it has
 //! neither terminals nor clients.
 
@@ -74,6 +75,119 @@ pub struct HostOptions {
     /// Called once the server listens, then with the terminal listing every
     /// second (plugin startup and event hooks run from here).
     pub observer: Option<Observer>,
+    /// Serves `Extension` requests (agent orchestration) inside the server.
+    pub extension: Option<Arc<dyn ServerExtension>>,
+    /// Resume the recorded agent session when a restorable terminal is
+    /// started again (notherdr's `session.resume_agents_on_restore`).
+    pub resume_agents: bool,
+}
+
+/// Policy the server itself does not hold, plugged in by the binary: agent
+/// orchestration. Each request runs on its own thread, so a long poll does
+/// not hold up other clients.
+pub trait ServerExtension: Send + Sync {
+    /// The server listens; `context` stays valid for the server's lifetime.
+    fn started(&self, context: ServerContext);
+    /// Answer one request (JSON in, JSON out).
+    fn handle(&self, body: &str) -> String;
+    /// A terminal's process ended (`exit_code` `None`: killed or unknown).
+    fn terminal_exited(&self, terminal_id: &str, exit_code: Option<u32>);
+}
+
+/// What an extension may do with the server's terminals.
+#[derive(Clone)]
+pub struct ServerContext {
+    host: std::sync::Weak<Host>,
+}
+
+impl ServerContext {
+    /// A context without a server: every call does nothing (for tests of
+    /// extensions).
+    pub fn detached() -> Self {
+        Self {
+            host: std::sync::Weak::new(),
+        }
+    }
+
+    fn host(&self) -> Result<Arc<Host>> {
+        self.host.upgrade().context("the server is gone")
+    }
+
+    /// Start a terminal running exactly `command`, with no client attached.
+    pub fn spawn(
+        &self,
+        terminal_id: &str,
+        command: super::protocol::ExactCommand,
+        managed: bool,
+        size: TermSize,
+    ) -> Result<TerminalInfo> {
+        let host = self.host()?;
+        spawn(&host, None, terminal_id, SpawnSpec::Exact { command }, managed, size)
+    }
+
+    /// Kill a terminal and drop it, telling its clients it exited.
+    pub fn kill(&self, terminal_id: &str) {
+        if let Ok(host) = self.host() {
+            kill(&host, terminal_id, None);
+        }
+    }
+
+    pub fn list(&self) -> Vec<TerminalInfo> {
+        self.host().map(|host| list_terminals(&host)).unwrap_or_default()
+    }
+
+    /// The visible screen as text; `None` for an unknown terminal.
+    pub fn screen(&self, terminal_id: &str) -> Option<Vec<String>> {
+        let host = self.host().ok()?;
+        let state = host.state.lock();
+        state.terminals.get(terminal_id).map(Entry::screen_lines)
+    }
+
+    /// The last `rows` rendered rows with scrollback, each with whether it
+    /// wraps into the next; `None` for an unknown terminal.
+    pub fn recent_lines(&self, terminal_id: &str, rows: usize) -> Option<Vec<(String, bool)>> {
+        let host = self.host().ok()?;
+        let state = host.state.lock();
+        state.terminals.get(terminal_id).map(|e| e.screen.recent_text_lines(rows))
+    }
+
+    /// Whether the terminal's program enabled bracketed paste.
+    pub fn bracketed_paste(&self, terminal_id: &str) -> bool {
+        self.host().is_ok_and(|host| {
+            host.state
+                .lock()
+                .terminals
+                .get(terminal_id)
+                .is_some_and(|e| e.screen.bracketed_paste())
+        })
+    }
+
+    /// The terminal's window title, as its program set it.
+    pub fn title(&self, terminal_id: &str) -> Option<String> {
+        let host = self.host().ok()?;
+        let state = host.state.lock();
+        state.terminals.get(terminal_id).and_then(|e| e.screen.title())
+    }
+
+    /// Write bytes to a terminal as if typed.
+    pub fn send_input(&self, terminal_id: &str, bytes: &[u8]) -> Result<()> {
+        let host = self.host()?;
+        let state = host.state.lock();
+        let pty = state
+            .terminals
+            .get(terminal_id)
+            .and_then(|e| e.pty.as_ref())
+            .with_context(|| format!("terminal {terminal_id} is not running"))?;
+        pty.write(bytes);
+        Ok(())
+    }
+
+    /// Send an event to every connected client.
+    pub fn broadcast(&self, body: String) {
+        if let Ok(host) = self.host() {
+            host.state.lock().send_to_all(&ServerMessage::Event { body });
+        }
+    }
 }
 
 /// Watches a running server from inside it, without being a client (so
@@ -242,6 +356,7 @@ impl Entry {
             command: self.command.clone(),
             cwd: self.cwd.clone(),
             foreground: None,
+            foreground_pid: None,
             argv: self.argv.clone(),
             dormant: self.dormant,
             agent_kind: None,
@@ -320,7 +435,6 @@ impl HostState {
         }
     }
 
-    #[cfg(unix)]
     fn send_to_all(&mut self, message: &ServerMessage) {
         let clients: Vec<u64> = self.clients.keys().copied().collect();
         for client in clients {
@@ -407,6 +521,28 @@ struct Host {
     files: StateFiles,
     next_client: AtomicU64,
     upgrading: AtomicBool,
+    /// Stopped on purpose: the saved state is final, terminals that end now
+    /// stay restorable.
+    stopping: AtomicBool,
+    extension: Option<Arc<dyn ServerExtension>>,
+    resume_agents: bool,
+    /// Unix seconds this server started; agent sessions recorded since then
+    /// ran during this server's lifetime.
+    started_at: u64,
+}
+
+impl Host {
+    /// Tell the extension a terminal ended, off the caller's thread (which
+    /// may hold the state lock).
+    fn report_exit(&self, terminal_id: &str, exit_code: Option<u32>) {
+        let Some(extension) = self.extension.clone() else {
+            return;
+        };
+        let terminal_id = terminal_id.to_string();
+        let _ = std::thread::Builder::new()
+            .name("server-extension-exit".into())
+            .spawn(move || extension.terminal_exited(&terminal_id, exit_code));
+    }
 }
 
 /// Run the server in the current process until it is stopped, idle, or
@@ -460,10 +596,21 @@ pub fn run(options: HostOptions) -> Result<()> {
     let listener = Listener::bind(&options.socket)
         .with_context(|| format!("bind {}", options.socket.display()))?;
 
-    let host = start_host(options.socket.clone(), options.version.clone())?;
+    let host = start_host(
+        options.socket.clone(),
+        options.version.clone(),
+        options.extension.clone(),
+        options.resume_agents,
+    )?;
     #[cfg(unix)]
     if let Some((header, replays, fds)) = adopted {
         adopt_terminals(&host, header, replays, fds);
+    }
+    // After adoption: the extension sees the terminals that kept running.
+    if let Some(extension) = &options.extension {
+        extension.started(ServerContext {
+            host: Arc::downgrade(&host),
+        });
     }
     log::info!(
         "notmux server {} (protocol {PROTOCOL_VERSION}) listening on {}",
@@ -503,7 +650,12 @@ pub fn run(options: HostOptions) -> Result<()> {
 
 /// Create the host, restore saved terminals as dormant, and start
 /// processing PTY events.
-fn start_host(socket: PathBuf, version: String) -> Result<Arc<Host>> {
+fn start_host(
+    socket: PathBuf,
+    version: String,
+    extension: Option<Arc<dyn ServerExtension>>,
+    resume_agents: bool,
+) -> Result<Arc<Host>> {
     let files = StateFiles::beside(&socket);
     let saved = files.load();
     let mut state = HostState {
@@ -542,6 +694,13 @@ fn start_host(socket: PathBuf, version: String) -> Result<Arc<Host>> {
         files,
         next_client: AtomicU64::new(1),
         upgrading: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
+        extension,
+        resume_agents,
+        started_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
     });
     let pump_host = host.clone();
     std::thread::Builder::new()
@@ -622,6 +781,19 @@ fn pump_pty_events(host: Arc<Host>, events: Receiver<PtyEvent>) {
                 entry.pty = None;
                 entry.exited = true;
                 entry.exit_code = exit_code;
+                if host.stopping.load(Ordering::SeqCst) {
+                    // Ended while stopping (killed PTYs report nothing; this
+                    // is a program ending on its own meanwhile): saved
+                    // already and restored on the next start, so clients do
+                    // not hear an exit (they see
+                    // the server go, as after a crash) and nothing is
+                    // removed from disk. Dormant keeps it in any manifest
+                    // still written.
+                    entry.dormant = true;
+                    drop(state);
+                    host.report_exit(&terminal_id, exit_code);
+                    continue;
+                }
                 let message = ServerMessage::Exited {
                     terminal_id: terminal_id.clone(),
                     exit_code,
@@ -633,6 +805,8 @@ fn pump_pty_events(host: Arc<Host>, events: Receiver<PtyEvent>) {
                 // A program that ended is not restored after a restart.
                 state.dirty = true;
                 host.files.remove_replay(&terminal_id);
+                drop(state);
+                host.report_exit(&terminal_id, exit_code);
             }
             PtyEvent::Barrier(done) => {
                 let _ = done.send(());
@@ -648,7 +822,7 @@ fn persist_loop(host: Arc<Host>) {
     let mut last_replays = Instant::now();
     loop {
         std::thread::sleep(PERSIST_INTERVAL);
-        if host.upgrading.load(Ordering::SeqCst) {
+        if host.upgrading.load(Ordering::SeqCst) || host.stopping.load(Ordering::SeqCst) {
             continue;
         }
         let replays_due = last_replays.elapsed() >= REPLAY_PERSIST_INTERVAL;
@@ -855,7 +1029,7 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
         } => {
             // On success `spawn` queues the reply itself, under the state
             // lock, so it precedes the first output frame.
-            if let Err(e) = spawn(host, client, request, &terminal_id, spec, managed, size) {
+            if let Err(e) = spawn(host, Some((client, request)), &terminal_id, spec, managed, size) {
                 reply(
                     host,
                     client,
@@ -943,21 +1117,29 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
                 state.broadcast(&terminal_id, &[frame], Some(client));
             }
         }
-        ClientMessage::Kill { terminal_id } => {
-            let mut state = host.state.lock();
-            if let Some(pty) = state.terminals.get(&terminal_id).and_then(|e| e.pty.as_ref()) {
-                pty.kill();
-            }
-            let message = ServerMessage::Exited {
-                terminal_id: terminal_id.clone(),
-                exit_code: None,
+        ClientMessage::Kill { terminal_id } => kill(host, &terminal_id, Some(client)),
+        ClientMessage::Extension { request, body } => {
+            let Some(extension) = host.extension.clone() else {
+                reply(
+                    host,
+                    client,
+                    request,
+                    Reply::Failed {
+                        message: "this server has no agent orchestration".into(),
+                    },
+                );
+                return;
             };
-            if let Ok(frame) = encode_control(&message) {
-                state.broadcast(&terminal_id, &[frame], Some(client));
+            let host = host.clone();
+            let spawned = std::thread::Builder::new()
+                .name("server-extension".into())
+                .spawn(move || {
+                    let body = extension.handle(&body);
+                    reply(&host, client, request, Reply::Extension { body });
+                });
+            if let Err(e) = spawned {
+                log::error!("server: cannot start extension thread: {e}");
             }
-            state.terminals.remove(&terminal_id);
-            state.dirty = true;
-            host.files.remove_replay(&terminal_id);
         }
         ClientMessage::Forget { terminal_id } => {
             let mut state = host.state.lock();
@@ -1001,6 +1183,10 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
         ClientMessage::GetLayout { request, key } => {
             let value = host.state.lock().layouts.get(&key).cloned();
             reply(host, client, request, Reply::Layout { value });
+        }
+        ClientMessage::Resources { request } => {
+            let usage = crate::resources::cached_usage();
+            reply(host, client, request, Reply::Resources { usage });
         }
         ClientMessage::SetMetadata {
             request,
@@ -1072,14 +1258,7 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
         ClientMessage::Stop { request } => {
             reply(host, client, request, Reply::Stopping);
             log::info!("server: stop requested by client {client}");
-            {
-                let state = host.state.lock();
-                for pty in state.terminals.values().filter_map(|e| e.pty.as_ref()) {
-                    pty.kill();
-                }
-            }
-            // Stopped on purpose: nothing to restore.
-            host.files.clear();
+            stop_saving_state(host);
             let socket = host.socket.clone();
             let _ = std::thread::Builder::new()
                 .name("server-stop".into())
@@ -1090,6 +1269,49 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
                     std::process::exit(0);
                 });
         }
+    }
+}
+
+/// End every terminal for a stop, keeping them restorable: as notherdr saves
+/// its session on shutdown, the manifest and every replay buffer are written
+/// first, and the next start restores the terminals as after a crash. Agents
+/// the user exited while this server ran are marked first, while the running
+/// ones are still alive, so only those stay closed.
+fn stop_saving_state(host: &Host) {
+    host.stopping.store(true, Ordering::SeqCst);
+    host.state.lock().dirty = true;
+    persist(host, true);
+    if let Err(e) = crate::agent_sessions::mark_quit_states(host.started_at) {
+        log::warn!("server: cannot mark exited agent sessions: {e}");
+    }
+    let state = host.state.lock();
+    for pty in state.terminals.values().filter_map(|e| e.pty.as_ref()) {
+        pty.kill();
+    }
+}
+
+/// Kill a terminal and drop it; its clients (except `by`, who asked) hear
+/// that it exited, and so does the extension.
+fn kill(host: &Host, terminal_id: &str, by: Option<u64>) {
+    let mut state = host.state.lock();
+    let was_live = state.terminals.get(terminal_id).is_some_and(Entry::is_live);
+    if let Some(pty) = state.terminals.get(terminal_id).and_then(|e| e.pty.as_ref()) {
+        pty.kill();
+    }
+    let message = ServerMessage::Exited {
+        terminal_id: terminal_id.to_string(),
+        exit_code: None,
+    };
+    if let Ok(frame) = encode_control(&message) {
+        state.broadcast(terminal_id, &[frame], by);
+    }
+    state.terminals.remove(terminal_id);
+    state.dirty = true;
+    host.files.remove_replay(terminal_id);
+    drop(state);
+    // The PTY's own exit event finds no entry any more: report it here.
+    if was_live {
+        host.report_exit(terminal_id, None);
     }
 }
 
@@ -1117,6 +1339,7 @@ fn list_terminals(host: &Host) -> Vec<TerminalInfo> {
     let mut moved: Vec<(String, String)> = Vec::new();
     for (index, pid) in leaders {
         terminals[index].foreground = commands.get(&pid).cloned();
+        terminals[index].foreground_pid = Some(pid);
         // Where the program in front is now (after `cd`), not where the
         // terminal started.
         if let Some(cwd) = process_cwd(pid)
@@ -1172,16 +1395,17 @@ fn list_terminals(host: &Host) -> Vec<TerminalInfo> {
     terminals
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Start a terminal. `by`: the client that asked and its request; it is
+/// subscribed and gets the reply before the first output. Without one (the
+/// extension) nobody is subscribed yet.
 fn spawn(
     host: &Arc<Host>,
-    client: u64,
-    request: u64,
+    by: Option<(u64, u64)>,
     terminal_id: &str,
     spec: SpawnSpec,
     managed: bool,
     size: TermSize,
-) -> Result<()> {
+) -> Result<TerminalInfo> {
     if terminal_id.is_empty()
         || terminal_id.len() > u8::MAX as usize
         || !terminal_id
@@ -1207,6 +1431,7 @@ fn spawn(
         .cloned()
         .unwrap_or_else(|| "login shell".to_string());
     let cwd = command.get_cwd().map(|c| c.to_string_lossy().into_owned());
+    let slot = session_slot(&command, terminal_id);
     let size = TermSize {
         cols: size.cols.max(1),
         rows: size.rows.max(1),
@@ -1216,6 +1441,7 @@ fn spawn(
     // thread can emit, and the reply is queued before the first output.
     let mut state = host.state.lock();
     let previous = state.terminals.remove(terminal_id);
+    let restoring = previous.as_ref().is_some_and(|e| e.dormant && !e.is_live());
     let mut entry = match previous {
         Some(existing) if existing.is_live() => {
             state.terminals.insert(terminal_id.to_string(), existing);
@@ -1254,18 +1480,55 @@ fn spawn(
     entry.command = label;
     entry.cwd = cwd;
     entry.argv = argv;
-    entry.subscribers.insert(client);
+    if let Some((client, _)) = by {
+        entry.subscribers.insert(client);
+    }
     let info = entry.info(terminal_id);
     state.terminals.insert(terminal_id.to_string(), entry);
     state.dirty = true;
-    state.send_message(
-        client,
-        &ServerMessage::Reply {
-            request,
-            reply: Reply::Spawned { info },
-        },
-    );
-    Ok(())
+    if let Some((client, request)) = by {
+        state.send_message(
+            client,
+            &ServerMessage::Reply {
+                request,
+                reply: Reply::Spawned { info: info.clone() },
+            },
+        );
+    }
+    drop(state);
+    if restoring && !managed && host.resume_agents {
+        resume_agent(host, terminal_id, &slot);
+    }
+    Ok(info)
+}
+
+/// The key the agent hooks record a terminal's sessions under: its layout
+/// slot, as `notmux agent-session` resolves it from the pane's environment,
+/// else the terminal id.
+fn session_slot(command: &CommandBuilder, terminal_id: &str) -> String {
+    ["NOTMUX_SLOT_ID", "NOTMUX_SURFACE_ID", "NOTMUX_TERMINAL_ID"]
+        .iter()
+        .filter_map(|key| command.get_env(key))
+        .map(|value| value.to_string_lossy().into_owned())
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| terminal_id.to_string())
+}
+
+/// Type the recorded agent's resume command into a restored terminal's new
+/// shell, as notherdr's server does when it restores a pane. The evidence
+/// model decides (`agent_sessions::take_resume_input`): only a session with
+/// a completed turn whose agent was not exited on purpose, once per slot for
+/// this server's lifetime, and never into a still-running agent. Clients do
+/// not resume terminals of the server, so nothing is typed twice.
+fn resume_agent(host: &Host, terminal_id: &str, slot: &str) {
+    let Some(input) = crate::agent_sessions::take_resume_input(slot) else {
+        return;
+    };
+    let state = host.state.lock();
+    if let Some(pty) = state.terminals.get(terminal_id).and_then(|e| e.pty.as_ref()) {
+        log::info!("server: resuming the agent session of {terminal_id}");
+        pty.write(input.as_bytes());
+    }
 }
 
 /// The current working directory of a process.
@@ -1888,7 +2151,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let socket = dir.join(endpoint);
         let listener = Listener::bind(&socket)?;
-        let host = start_host(socket.clone(), "test".into())?;
+        let host = start_host(socket.clone(), "test".into(), None, false)?;
         std::thread::spawn(move || accept_loop(host, listener));
         let server = LocalServer {
             socket,
@@ -1900,6 +2163,89 @@ mod tests {
 
     fn test_host(name: &str) -> Result<(PathBuf, LocalServer)> {
         test_host_at(name, "s.sock")
+    }
+
+    /// Echoes requests, spawns a terminal on `spawn:<id>`, broadcasts on
+    /// `event:<text>`, and reports exits to a channel.
+    struct EchoExtension {
+        context: Mutex<Option<ServerContext>>,
+        exits: Mutex<mpsc::Sender<(String, Option<u32>)>>,
+    }
+
+    impl ServerExtension for EchoExtension {
+        fn started(&self, context: ServerContext) {
+            *self.context.lock() = Some(context);
+        }
+
+        fn handle(&self, body: &str) -> String {
+            let Some(context) = self.context.lock().clone() else {
+                return "no context".into();
+            };
+            if let Some(id) = body.strip_prefix("spawn:") {
+                let command = super::super::protocol::ExactCommand {
+                    argv: vec!["/bin/sh".into(), "-c".into(), "exit 3".into()],
+                    env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                    cwd: None,
+                };
+                return match context.spawn(id, command, true, TermSize::default()) {
+                    Ok(info) => format!("spawned {}", info.terminal_id),
+                    Err(e) => format!("failed {e:#}"),
+                };
+            }
+            if let Some(text) = body.strip_prefix("event:") {
+                context.broadcast(text.to_string());
+                return "sent".into();
+            }
+            format!("echo {body}")
+        }
+
+        fn terminal_exited(&self, terminal_id: &str, exit_code: Option<u32>) {
+            let _ = self.exits.lock().send((terminal_id.to_string(), exit_code));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_extension_answers_broadcasts_spawns_and_hears_exits() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("nmx-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let socket = dir.join("s.sock");
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let extension = Arc::new(EchoExtension {
+            context: Mutex::new(None),
+            exits: Mutex::new(exit_tx),
+        });
+        let listener = Listener::bind(&socket)?;
+        let host = start_host(socket.clone(), "test".into(), Some(extension.clone()), false)?;
+        extension.started(ServerContext {
+            host: Arc::downgrade(&host),
+        });
+        std::thread::spawn(move || accept_loop(host, listener));
+        let server = LocalServer {
+            socket,
+            executable: PathBuf::from("/nonexistent"),
+            version: "test".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = server.connect("ext", Box::new(move |e| {
+            let _ = tx.send(e);
+        }))?;
+        assert_eq!(client.extension("hi", Duration::from_secs(5))?, "echo hi");
+        assert_eq!(client.extension("event:placed", Duration::from_secs(5))?, "sent");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while Instant::now() < deadline && !seen {
+            if let Ok(ClientEvent::Extension { body }) = rx.recv_timeout(Duration::from_millis(100)) {
+                seen = body == "placed";
+            }
+        }
+        assert!(seen, "the event reached the client");
+        assert_eq!(client.extension("spawn:x1", Duration::from_secs(5))?, "spawned x1");
+        let (id, code) = exit_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!((id.as_str(), code), ("x1", Some(3)));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -1983,6 +2329,13 @@ mod tests {
         second.set_layout("tui", "{\"tabs\":1}");
         assert_eq!(second.layout("tui")?.as_deref(), Some("{\"tabs\":1}"));
 
+        // Every client can ask for the machine's resource usage (the values
+        // may still be unknown right after the server started).
+        let usage = second.resources()?;
+        if let (Some(used), Some(total)) = (usage.memory_used_bytes, usage.memory_total_bytes) {
+            assert!(used <= total);
+        }
+
         // A kill by one client is reported to the other.
         first.kill("term-1");
         wait_for(&rx2, |event, _| {
@@ -2017,7 +2370,7 @@ mod tests {
         files.save_replay("old-1", b"before\n")?;
 
         let listener = Listener::bind(&socket)?;
-        let host = start_host(socket.clone(), "test".into())?;
+        let host = start_host(socket.clone(), "test".into(), None, false)?;
         std::thread::spawn(move || accept_loop(host, listener));
         let server = LocalServer {
             socket,
@@ -2046,6 +2399,206 @@ mod tests {
         wait_for(&rx2, |_, out| contains(out, "before") && contains(out, "after"))?;
         drop(rx);
         client.kill("old-1");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A shell command whose pane carries an agent-session slot.
+    fn slot_shell(slot: &str, script: &str) -> SpawnSpec {
+        SpawnSpec::Exact {
+            command: ExactCommand {
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                env: vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("NOTMUX_SLOT_ID".into(), slot.into()),
+                ],
+                cwd: Some("/".into()),
+            },
+        }
+    }
+
+    fn replay_of(host: &Host, terminal_id: &str) -> Vec<u8> {
+        host.state
+            .lock()
+            .terminals
+            .get(terminal_id)
+            .map(|e| e.replay.raw().1)
+            .unwrap_or_default()
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            if Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for {what}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    fn confirmed(slot: &str, session_id: &str, updated_at: u64, pid: Option<u32>) -> Result<()> {
+        crate::agent_sessions::confirm(
+            slot,
+            crate::agent_sessions::AgentSessionRecord {
+                kind: "codex".into(),
+                session_id: session_id.into(),
+                cwd: None,
+                transcript_path: None,
+                pid,
+                ended: false,
+                exited_this_run: false,
+                launch_args: Vec::new(),
+                updated_at,
+            },
+        )
+        .map_err(anyhow::Error::msg)
+    }
+
+    /// Restores the previous `NOTMUX_CONFIG_DIR` when dropped.
+    struct ConfigDir(Option<String>);
+
+    impl ConfigDir {
+        fn set(dir: &Path) -> Self {
+            let previous = std::env::var("NOTMUX_CONFIG_DIR").ok();
+            // SAFETY: tests that read or write NOTMUX_CONFIG_DIR hold
+            // `test_env_lock`.
+            unsafe { std::env::set_var("NOTMUX_CONFIG_DIR", dir) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for ConfigDir {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("NOTMUX_CONFIG_DIR", v) },
+                None => unsafe { std::env::remove_var("NOTMUX_CONFIG_DIR") },
+            }
+        }
+    }
+
+    /// `notmux server stop` keeps the state, as notherdr saves its session on
+    /// shutdown: the next start has the terminals, layouts and output, and
+    /// restarting a terminal resumes its agent from the server, once per
+    /// session, never an agent exited on purpose.
+    #[test]
+    fn a_stop_keeps_the_state_and_the_next_start_resumes_agents() -> Result<()> {
+        let _env = crate::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("nmx-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let _config = ConfigDir::set(&dir.join("config"));
+        let socket = dir.join("s.sock");
+        let size = TermSize::default();
+
+        let first = start_host(socket.clone(), "test".into(), None, true)?;
+        first.state.lock().layouts.insert("tui".into(), "L".into());
+        for (id, slot) in [
+            ("keep", "slot-keep"),
+            ("twin", "slot-keep"),
+            ("gone", "slot-gone"),
+            ("ended", "slot-ended"),
+        ] {
+            let script = format!("printf 'history-{id}\\n'; exec sleep 30");
+            spawn(&first, None, id, slot_shell(slot, &script), false, size)?;
+        }
+        wait_until("output", || {
+            contains(&replay_of(&first, "keep"), "history-keep")
+                && contains(&replay_of(&first, "gone"), "history-gone")
+        })?;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        // Recorded before this server started, agent not running: restorable.
+        confirmed("slot-keep", "k1", now - 100, None)?;
+        // Ran during this server's lifetime and its process is gone: the
+        // user exited it.
+        confirmed("slot-gone", "g1", now, Some(0))?;
+        // Ended on purpose (the agent's session-end hook).
+        confirmed("slot-ended", "e1", now - 100, None)?;
+        crate::agent_sessions::mark_ended("slot-ended", "codex").map_err(anyhow::Error::msg)?;
+
+        // Saves, then ends the programs (a killed PTY reports no exit).
+        stop_saving_state(&first);
+
+        let second = start_host(socket.clone(), "test".into(), None, true)?;
+        {
+            let state = second.state.lock();
+            assert_eq!(state.layouts.get("tui").map(String::as_str), Some("L"));
+            for id in ["keep", "twin", "gone", "ended"] {
+                assert!(state.terminals.get(id).is_some_and(|e| e.dormant), "{id} not restorable");
+            }
+        }
+        assert!(contains(&replay_of(&second, "keep"), "history-keep"));
+
+        // `cat` echoes what is typed into the restarted terminal.
+        for id in ["keep", "gone", "ended"] {
+            let slot = format!("slot-{id}");
+            spawn(&second, None, id, slot_shell(&slot, "exec cat"), false, size)?;
+        }
+        wait_until("the resume", || {
+            contains(&replay_of(&second, "keep"), "'codex' 'resume' 'k1'")
+        })?;
+        // The same session in a second terminal is not resumed again.
+        spawn(&second, None, "twin", slot_shell("slot-keep", "exec cat"), false, size)?;
+        std::thread::sleep(Duration::from_millis(300));
+        for id in ["twin", "gone", "ended"] {
+            assert!(!contains(&replay_of(&second, id), "'resume'"), "{id} was resumed");
+        }
+
+        for id in ["keep", "twin", "gone", "ended"] {
+            kill(&second, id, None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A terminal that is started fresh (not restored) never gets a resume,
+    /// and neither does any terminal when resuming is turned off.
+    #[test]
+    fn only_restored_terminals_are_resumed() -> Result<()> {
+        let _env = crate::test_env_lock();
+        let dir = std::env::temp_dir().join(format!("nmx-noresume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let _config = ConfigDir::set(&dir.join("config"));
+        let socket = dir.join("s.sock");
+        let size = TermSize::default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        confirmed("slot-fresh", "f1", now - 100, None)?;
+        confirmed("slot-off", "o1", now - 100, None)?;
+
+        let host = start_host(socket.clone(), "test".into(), None, true)?;
+        spawn(&host, None, "fresh", slot_shell("slot-fresh", "exec cat"), false, size)?;
+
+        let saved = SavedState {
+            version: 0,
+            layouts: BTreeMap::new(),
+            terminals: vec![SavedTerminal {
+                terminal_id: "off".into(),
+                seq: 1,
+                cwd: Some("/".into()),
+                argv: Vec::new(),
+                command: "login shell".into(),
+                cols: 80,
+                rows: 24,
+                offset: 0,
+            }],
+        };
+        let off_socket = dir.join("off.sock");
+        StateFiles::beside(&off_socket).save(&saved)?;
+        let off = start_host(off_socket, "test".into(), None, false)?;
+        spawn(&off, None, "off", slot_shell("slot-off", "exec cat"), false, size)?;
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!contains(&replay_of(&host, "fresh"), "'resume'"));
+        assert!(!contains(&replay_of(&off, "off"), "'resume'"));
+        kill(&host, "fresh", None);
+        kill(&off, "off", None);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -38,6 +38,7 @@ impl Harness for Codex {
             req.cwd.to_string_lossy().into_owned(),
             "--dangerously-bypass-approvals-and-sandbox".to_string(),
         ];
+        args.extend(req.agent_args.iter().cloned());
         match &task_file {
             Some(task_file) => args.push(pointer_prompt(task_file)),
             None => {
@@ -95,6 +96,7 @@ mod tests {
             bootstrap: "BOOT",
             executable: None,
             argv: &[],
+            agent_args: &[],
             search_path: bin.to_str().unwrap(),
             vendor: &vendor,
             cancel: &NEVER_CANCELLED,
@@ -116,6 +118,43 @@ mod tests {
         assert!(launch.trust_writes.iter().any(|w| w.key.ends_with("trust_level")));
     }
 
+    /// notherdr: model and effort for Codex go after the adapter's flags,
+    /// before the pointer prompt.
+    #[test]
+    fn agent_args_follow_the_adapter_flags_and_precede_the_prompt() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).map_err(|e| e.to_string())?;
+        fake_exe(&bin, "codex");
+        let vendor = vendor_paths(dir.path());
+        let run_dir = dir.path().join("run");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).map_err(|e| e.to_string())?;
+        let extra: Vec<String> =
+            ["-m", "gpt-6.1-sol", "-c", "model_reasoning_effort=medium", "--search"].map(String::from).to_vec();
+        let req = LaunchRequest {
+            run_id: "r",
+            parent_run_id: Some("root"),
+            role: AgentRole::Worker,
+            name: "w",
+            cwd: &cwd,
+            run_dir: &run_dir,
+            task: Some("work"),
+            bootstrap: "BOOT",
+            executable: None,
+            argv: &[],
+            agent_args: &extra,
+            search_path: bin.to_str().ok_or("path")?,
+            vendor: &vendor,
+            cancel: &NEVER_CANCELLED,
+        };
+        let launch = Codex.prepare(&req).map_err(|e| e.message)?;
+        assert_eq!(launch.args[3], "--dangerously-bypass-approvals-and-sandbox");
+        assert_eq!(&launch.args[4..9], extra.as_slice());
+        assert!(launch.args[9].contains("task.md"));
+        Ok(())
+    }
+
     #[test]
     fn root_gets_bootstrap_file_as_first_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -135,6 +174,7 @@ mod tests {
             bootstrap: "ROLE",
             executable: None,
             argv: &[],
+            agent_args: &[],
             search_path: bin.to_str().unwrap(),
             vendor: &vendor,
             cancel: &NEVER_CANCELLED,

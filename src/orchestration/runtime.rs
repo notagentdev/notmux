@@ -60,6 +60,19 @@ pub trait Host {
         focus: bool,
     ) -> Result<(), String>;
     fn remove_pane(&mut self, project_id: &str, slot_id: &str);
+    /// `spawn --pane`: the terminal can take a worker (it exists, hosts no
+    /// agent, and its shell waits at the prompt); returns its working
+    /// directory. Errors are `pane_not_found` / `pane_busy`.
+    fn adoptable_pane(&self, terminal_id: &str) -> Result<Option<String>, AgentError>;
+    /// `spawn --pane`: type the launch into the terminal's shell. The
+    /// layout stays as it is.
+    fn launch_in_pane(
+        &mut self,
+        terminal_id: &str,
+        cwd: &str,
+        launch: &PreparedLaunch,
+        env: &HashMap<String, String>,
+    ) -> Result<(), String>;
     fn kill_terminal(&mut self, terminal_id: &str);
     /// The run's state changed: show it on its pane (header, sidebar, API).
     /// `task_state` is the state of the worker's newest assignment, so the
@@ -95,6 +108,10 @@ pub enum PlanKind {
         task: String,
         argv: Vec<String>,
         completion: Option<CompletionMode>,
+        /// Claude/Codex: extra launch arguments after the adapter's own.
+        agent_args: Vec<String>,
+        /// Start in this idle shell terminal instead of a new pane.
+        pane_id: Option<String>,
     },
 }
 
@@ -136,8 +153,6 @@ pub struct FinishOutcome {
     pub remove_pane: Option<(String, String)>,
 }
 
-type ProcessKiller = Arc<dyn Fn(&str) + Send + Sync>;
-
 struct Inner {
     store: Store,
     dir: PathBuf,
@@ -145,11 +160,6 @@ struct Inner {
     search_path: String,
     changes: watch::Sender<u64>,
     generation: AtomicU64,
-    /// Kills a terminal's process at shutdown, installed by the app.
-    killer: std::sync::Mutex<Option<ProcessKiller>>,
-    /// The terminals live in the session server: launched processes keep
-    /// running when the app quits and are picked up again on the next start.
-    outlive_app: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -186,39 +196,9 @@ impl Runtime {
                 search_path,
                 changes,
                 generation: AtomicU64::new(0),
-                killer: std::sync::Mutex::new(None),
-                outlive_app: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         Ok((runtime, opened))
-    }
-
-    /// Launched processes run in the session server and outlive the app:
-    /// [`Runtime::shutdown`] leaves them running.
-    pub fn set_processes_outlive_app(&self, outlive: bool) {
-        self.inner.outlive_app.store(outlive, Ordering::SeqCst);
-    }
-
-    /// Install the function that kills a managed terminal's process; used
-    /// by [`Runtime::shutdown`] where no host is available.
-    pub fn set_process_killer(&self, killer: ProcessKiller) {
-        *self.inner.killer.lock().unwrap_or_else(|p| p.into_inner()) = Some(killer);
-    }
-
-    /// Kill every launched process before the application exits. The
-    /// records are settled on the next open.
-    pub fn shutdown(&self) {
-        if self.inner.outlive_app.load(Ordering::SeqCst) {
-            log::info!("orchestration: agents keep running in the session server");
-            return;
-        }
-        let killer = self.inner.killer.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let Some(killer) = killer else {
-            return;
-        };
-        for terminal_id in self.live_terminal_ids() {
-            killer(&terminal_id);
-        }
     }
 
     pub fn store(&self) -> &Store {
@@ -228,6 +208,11 @@ impl Runtime {
     /// Changes since open; waiters compare against the value they saw.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
+    }
+
+    /// Wake waiters after a change made directly in the store (the boards).
+    pub fn notify_changed(&self) {
+        self.bump();
     }
 
     fn bump(&self) {
@@ -243,21 +228,7 @@ impl Runtime {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|run| {
-                    // The assignment being worked on, if any; otherwise the
-                    // newest one, whose outcome is what the worker last did.
-                    let current = run
-                        .current_task_id
-                        .as_ref()
-                        .and_then(|id| m.assignments.get(id))
-                        .filter(|a| !a.state.is_terminal())
-                        .map(|a| a.state);
-                    let shown = current.or_else(|| {
-                        m.assignments
-                            .values()
-                            .filter(|a| a.worker_id == run.id)
-                            .max_by_key(|a| a.sequence)
-                            .map(|a| a.state)
-                    });
+                    let shown = shown_task_state(m, &run);
                     (run, shown)
                 })
                 .collect()
@@ -580,7 +551,7 @@ impl Runtime {
         let _ = self.inner.store.mutate(move |m| m.mark_worker_idle(&run_id));
     }
 
-    fn kill_runs(&self, kill_run_ids: &[String], host: &mut dyn Host) {
+    pub(super) fn kill_runs(&self, kill_run_ids: &[String], host: &mut dyn Host) {
         for run_id in kill_run_ids {
             let run = self.inner.store.read(|m| m.run(run_id).ok().cloned());
             match run {
@@ -616,6 +587,8 @@ impl Runtime {
                 executable,
                 argv,
                 completion,
+                agent_args,
+                pane_id,
             } => {
                 let root = self.resolve_caller(caller)?;
                 if !root.role.is_root() {
@@ -647,7 +620,24 @@ impl Runtime {
                     }
                     Ok(())
                 })?;
-                let cwd = resolve_cwd(cwd.as_deref(), &root.cwd)?;
+                // A borrowed pane is checked before anything is charged; a
+                // retried request was answered by the replay above.
+                let base_cwd = match pane_id {
+                    Some(pane) => {
+                        let hosting = self.inner.store.read(|m| {
+                            m.runs
+                                .values()
+                                .find(|r| r.terminal_id == *pane && r.process_state.is_live())
+                                .map(|r| r.id.clone())
+                        });
+                        if let Some(run) = hosting {
+                            return Err(err(AgentErrorCode::PaneBusy, format!("pane {pane} already hosts run {run}")));
+                        }
+                        host.adoptable_pane(pane)?.unwrap_or_else(|| root.cwd.clone())
+                    }
+                    None => root.cwd.clone(),
+                };
+                let cwd = resolve_cwd(cwd.as_deref(), &base_cwd)?;
                 let run_id = new_id();
                 Ok(Plan::Launch(LaunchPlan {
                     kind: PlanKind::Worker {
@@ -657,6 +647,8 @@ impl Runtime {
                         task: task.clone(),
                         argv: argv.clone(),
                         completion: *completion,
+                        agent_args: agent_args.clone(),
+                        pane_id: pane_id.clone(),
                     },
                     harness: *harness,
                     project_id: root.project_id.clone(),
@@ -741,17 +733,18 @@ impl Runtime {
 
     /// Phase 2 with a cancel flag the adapters check before every write.
     fn prepare_with(&self, plan: LaunchPlan, cancel: &std::sync::atomic::AtomicBool) -> Result<Prepared, AgentError> {
-        let (role, parent, task, task_id, budget, argv): (AgentRole, Option<&str>, Option<&str>, Option<&str>, Option<u32>, &[String]) =
-            match &plan.kind {
-                PlanKind::Root { total_start_budget } => (AgentRole::Root, None, None, None, Some(*total_start_budget), &[]),
-                PlanKind::Worker {
-                    root_id,
-                    task,
-                    task_id,
-                    argv,
-                    ..
-                } => (AgentRole::Worker, Some(root_id), Some(task), Some(task_id), None, argv),
-            };
+        type Parts<'p> = (AgentRole, Option<&'p str>, Option<&'p str>, Option<&'p str>, Option<u32>, &'p [String], &'p [String]);
+        let (role, parent, task, task_id, budget, argv, agent_args): Parts<'_> = match &plan.kind {
+            PlanKind::Root { total_start_budget } => (AgentRole::Root, None, None, None, Some(*total_start_budget), &[], &[]),
+            PlanKind::Worker {
+                root_id,
+                task,
+                task_id,
+                argv,
+                agent_args,
+                ..
+            } => (AgentRole::Worker, Some(root_id), Some(task), Some(task_id), None, argv, agent_args),
+        };
         let task_file_path = plan.run_dir.join(harness::TASK_FILE);
         let task_file_str = task_file_path.to_string_lossy().into_owned();
         let facts = RunFacts {
@@ -776,6 +769,7 @@ impl Runtime {
             bootstrap: &prompt,
             executable: plan.executable.as_deref(),
             argv,
+            agent_args,
             search_path: &self.inner.search_path,
             vendor: &self.inner.vendor,
             cancel,
@@ -879,15 +873,23 @@ impl Runtime {
             },
             files: launch.files.clone(),
             trust_writes: launch.trust_writes.clone(),
+            agent_args: match &plan.kind {
+                PlanKind::Worker { agent_args, .. } => agent_args.clone(),
+                PlanKind::Root { .. } => Vec::new(),
+            },
+            pane_adopted: matches!(&plan.kind, PlanKind::Worker { pane_id: Some(_), .. }),
         };
 
         let run_id = plan.run_id.clone();
         let key = plan.request_key.clone();
         let digest = plan.digest.clone();
         // Allocated now and stored with the intent, so the run is found by
-        // its terminal from the first moment the process can exit.
-        let terminal_id = new_id();
-        let slot_id = new_id();
+        // its terminal from the first moment the process can exit. A
+        // borrowed pane keeps its terminal and gets no slot of ours.
+        let (terminal_id, slot_id) = match &plan.kind {
+            PlanKind::Worker { pane_id: Some(pane), .. } => (pane.clone(), String::new()),
+            _ => (new_id(), new_id()),
+        };
         let replay = match &plan.kind {
             PlanKind::Worker {
                 root_id,
@@ -985,6 +987,16 @@ impl Runtime {
         // or is seen by the second check (the process is killed here). No
         // store write happens on this thread; these are reads.
         self.may_start(intent, false)?;
+        let adopted = matches!(&intent.plan.kind, PlanKind::Worker { pane_id: Some(_), .. });
+        if adopted {
+            // Typed into the borrowed pane's shell; the layout stays.
+            host.launch_in_pane(&intent.terminal_id, &intent.plan.cwd, &intent.launch, &HashMap::new())?;
+            if let Err(e) = self.may_start(intent, true) {
+                host.kill_terminal(&intent.terminal_id);
+                return Err(e);
+            }
+            return Ok(());
+        }
         let mut env = host.terminal_env();
         env.insert("NOTMUX_SLOT_ID".to_string(), intent.slot_id.clone());
         host.launch(&intent.terminal_id, &intent.plan.cwd, &intent.launch, &env)?;
@@ -1133,16 +1145,76 @@ impl Runtime {
         true
     }
 
-    /// Terminal IDs of every live managed run, for shutdown.
-    pub fn live_terminal_ids(&self) -> Vec<String> {
+    /// Live runs started in a borrowed pane (`spawn --pane`) for longer than
+    /// `grace_ms`: `(run id, terminal id)`.
+    pub fn adopted_runs(&self, grace_ms: i64) -> Vec<(String, String)> {
+        let now = now_ms();
+        self.inner.store.read(|m| {
+            m.runs
+                .values()
+                .filter(|r| r.pane_adopted && r.process_state == ProcessState::Running)
+                .filter(|r| now - r.created_at_ms >= grace_ms)
+                .map(|r| (r.id.clone(), r.terminal_id.clone()))
+                .collect()
+        })
+    }
+
+    /// Every live launched run's pane, oldest first, with the root's
+    /// terminal for workers: what a (re)connecting client must show.
+    pub fn placements(&self) -> Vec<PanePlacement> {
+        self.inner.store.read(|m| {
+            let mut runs: Vec<&RunRecord> = m
+                .runs
+                .values()
+                .filter(|r| r.process_state.is_live() && !r.terminal_id.is_empty() && !r.slot_id.is_empty())
+                .collect();
+            runs.sort_by_key(|r| r.created_at_ms);
+            runs.into_iter()
+                .map(|r| PanePlacement {
+                    project_id: r.project_id.clone(),
+                    slot_id: r.slot_id.clone(),
+                    terminal_id: r.terminal_id.clone(),
+                    run_id: r.id.clone(),
+                    name: r.name.clone(),
+                    cwd: r.cwd.clone(),
+                    root_terminal_id: root_terminal_of(m, r),
+                    focus: false,
+                })
+                .collect()
+        })
+    }
+
+    /// Complete a placement from the store: the run's working directory and
+    /// its root's terminal (workers).
+    pub fn complete_placement(&self, placement: &mut PanePlacement) {
+        self.inner.store.read(|m| {
+            if let Some(run) = m.runs.get(&placement.run_id) {
+                placement.cwd = run.cwd.clone();
+                placement.root_terminal_id = root_terminal_of(m, run);
+            }
+        });
+    }
+
+    /// The terminal a launched run's pane slot shows.
+    pub fn terminal_of_slot(&self, slot_id: &str) -> Option<String> {
+        self.inner.store.read(|m| {
+            m.runs
+                .values()
+                .find(|r| r.slot_id == slot_id && !r.terminal_id.is_empty())
+                .map(|r| r.terminal_id.clone())
+        })
+    }
+
+    /// Every live run with the state of its shown assignment.
+    pub fn run_views(&self) -> Vec<RunView> {
         self.inner.store.read(|m| {
             m.runs
                 .values()
                 .filter(|r| r.process_state.is_live() && !r.terminal_id.is_empty())
-                // Registered roots are the user's own panes; only launched
-                // runs (workers, lead roots with a slot) are ours to kill.
-                .filter(|r| !r.role.is_root() || !r.slot_id.is_empty())
-                .map(|r| r.terminal_id.clone())
+                .map(|r| RunView {
+                    run: r.clone(),
+                    task_state: shown_task_state(m, r),
+                })
                 .collect()
         })
     }
@@ -1150,6 +1222,36 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn model_snapshot(&self) -> Model {
         self.inner.store.read(|m| m.clone())
+    }
+}
+
+/// The assignment being worked on, if any; otherwise the newest one, whose
+/// outcome is what the worker last did.
+fn shown_task_state(m: &super::model::Model, run: &RunRecord) -> Option<AssignmentState> {
+    let current = run
+        .current_task_id
+        .as_ref()
+        .and_then(|id| m.assignments.get(id))
+        .filter(|a| !a.state.is_terminal())
+        .map(|a| a.state);
+    current.or_else(|| {
+        m.assignments
+            .values()
+            .filter(|a| a.worker_id == run.id)
+            .max_by_key(|a| a.sequence)
+            .map(|a| a.state)
+    })
+}
+
+/// A worker's root terminal; `None` for roots and unknown roots.
+fn root_terminal_of(m: &super::model::Model, run: &RunRecord) -> Option<String> {
+    match &run.role {
+        RunRole::Worker { root_id } => m
+            .runs
+            .get(root_id)
+            .map(|root| root.terminal_id.clone())
+            .filter(|t| !t.is_empty()),
+        _ => None,
     }
 }
 
@@ -1191,9 +1293,24 @@ pub(crate) mod test_support {
         /// Runs inside `launch`, after the process "exists": lets a test
         /// land a stop or an exit exactly while the process is starting.
         pub on_launch: Option<Box<dyn FnMut(&str) + Send>>,
+        /// Terminals `spawn --pane` may borrow: id → (busy reason, cwd).
+        pub spare_panes: HashMap<String, (Option<String>, String)>,
+        /// Launches typed into borrowed panes.
+        pub typed: Vec<(String, PreparedLaunch)>,
     }
 
     impl Host for FakeHost {
+        fn adoptable_pane(&self, terminal_id: &str) -> Result<Option<String>, AgentError> {
+            match self.spare_panes.get(terminal_id) {
+                None => Err(err(AgentErrorCode::PaneNotFound, format!("pane {terminal_id} not found"))),
+                Some((Some(busy), _)) => Err(err(AgentErrorCode::PaneBusy, format!("pane {terminal_id} {busy}"))),
+                Some((None, cwd)) => Ok(Some(cwd.clone())),
+            }
+        }
+        fn launch_in_pane(&mut self, terminal_id: &str, _cwd: &str, launch: &PreparedLaunch, _env: &HashMap<String, String>) -> Result<(), String> {
+            self.typed.push((terminal_id.to_string(), launch.clone()));
+            Ok(())
+        }
         fn project_for_terminal(&self, terminal_id: &str) -> Option<(String, String)> {
             let p = self.terminals.get(terminal_id)?;
             Some((p.clone(), self.projects.get(p)?.clone()))
@@ -1302,6 +1419,8 @@ mod tests {
             executable: None,
             argv: if harness == HarnessKind::Generic { vec!["runner".into(), "--x".into()] } else { vec![] },
             completion: None,
+            agent_args: vec![],
+            pane_id: None,
         }
     }
 
@@ -1377,6 +1496,8 @@ mod tests {
             executable: None,
             argv: vec![],
             completion: None,
+            agent_args: vec![],
+            pane_id: None,
         };
         assert_eq!(
             f.runtime.handle(&root_caller(), conflict, &mut f.host).unwrap_err().code,
@@ -1557,7 +1678,7 @@ mod tests {
         let caller = Caller { run_id: None, terminal_id: Some("t".into()) };
         runtime.handle(&caller, AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: 2 }, &mut host).unwrap();
         runtime.handle(&caller, spawn_req("a", HarnessKind::Notagent), &mut host).unwrap();
-        assert_eq!(runtime.live_terminal_ids().len(), 1);
+        assert_eq!(runtime.placements().len(), 1);
         drop(runtime);
         let (runtime, opened) = Runtime::open(&orch, vendor, bin.to_string_lossy().into_owned()).unwrap();
         assert_eq!(opened, Opened::Loaded);
@@ -1565,7 +1686,7 @@ mod tests {
         assert!(m.runs.values().all(|r| !r.process_state.is_live()));
         assert!(m.runs.values().filter(|r| r.role.is_root()).all(|r| r.root_state == Some(RootState::Interrupted)));
         assert!(m.assignments.values().all(|a| a.state == AssignmentState::Interrupted));
-        assert!(runtime.live_terminal_ids().is_empty());
+        assert!(runtime.placements().is_empty());
     }
 
     // ── Fixes for the review findings ─────────────────────────────────
@@ -2249,5 +2370,70 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!run_dir.join(harness::SYSTEM_PROMPT_FILE).exists());
         lock.unlock().unwrap();
+    }
+
+    fn spawn_in_pane(f: &mut Fixture, pane: &str) -> Result<AgentResponse, AgentError> {
+        let request = AgentRequest::Spawn {
+            request_id: new_id(),
+            name: "borrowed".into(),
+            harness: HarnessKind::Claude,
+            task: "work".into(),
+            cwd: None,
+            executable: None,
+            argv: vec![],
+            completion: None,
+            agent_args: vec!["--model".into(), "claude-opus-5-5".into()],
+            pane_id: Some(pane.into()),
+        };
+        f.runtime.handle(&root_caller(), request, &mut f.host)
+    }
+
+    fn consumed_starts(f: &Fixture, root: &RunRecord) -> u32 {
+        f.runtime
+            .model_snapshot()
+            .runs
+            .get(&root.id)
+            .and_then(|r| r.budget.clone())
+            .map(|b| b.consumed_starts)
+            .unwrap_or(0)
+    }
+
+    /// notherdr: a missing or busy pane is refused before a start is charged.
+    #[test]
+    fn spawn_into_a_missing_or_busy_pane_fails_without_charging_the_budget() -> Result<(), String> {
+        let mut f = fixture();
+        let root = register(&mut f, 4);
+        f.host.spare_panes.insert("busy".into(), (Some("hosts an agent".into()), f.work.clone()));
+        let missing = spawn_in_pane(&mut f, "nope").err().ok_or("spawn into a missing pane succeeded")?;
+        assert_eq!(missing.code, AgentErrorCode::PaneNotFound);
+        let busy = spawn_in_pane(&mut f, "busy").err().ok_or("spawn into a busy pane succeeded")?;
+        assert_eq!(busy.code, AgentErrorCode::PaneBusy);
+        assert_eq!(consumed_starts(&f, &root), 0);
+        assert!(f.host.typed.is_empty() && f.host.launches.is_empty());
+        Ok(())
+    }
+
+    /// notherdr: a spare pane gets the launch typed into its shell, keeps its
+    /// terminal, and the layout does not change; a second worker in the same
+    /// pane is refused while the first lives.
+    #[test]
+    fn spawn_into_a_spare_pane_types_the_launch_and_keeps_the_layout() -> Result<(), String> {
+        let mut f = fixture();
+        let root = register(&mut f, 4);
+        f.host.spare_panes.insert("spare".into(), (None, f.work.clone()));
+        let AgentResponse::Run(worker) = spawn_in_pane(&mut f, "spare").map_err(|e| e.message)? else {
+            return Err("spawn answered something else".into());
+        };
+        assert_eq!(worker.terminal_id, "spare");
+        assert!(worker.pane_adopted);
+        assert_eq!(worker.agent_args, vec!["--model", "claude-opus-5-5"]);
+        assert_eq!(f.host.typed.len(), 1, "the launch was typed into the pane");
+        assert!(f.host.typed[0].1.args.iter().any(|a| a == "claude-opus-5-5"));
+        assert!(f.host.launches.is_empty() && f.host.panes.is_empty(), "no new pane");
+        assert!(f.runtime.placements().is_empty(), "nothing for clients to place");
+        assert_eq!(consumed_starts(&f, &root), 1);
+        let again = spawn_in_pane(&mut f, "spare").err().ok_or("the pane was adopted twice")?;
+        assert_eq!(again.code, AgentErrorCode::PaneBusy);
+        Ok(())
     }
 }

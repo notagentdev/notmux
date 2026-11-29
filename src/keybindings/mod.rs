@@ -46,6 +46,7 @@ actions!(
         ToggleGitPanel,
         ToggleFileExplorer,
         OpenBrowser,
+        OpenBoard,
     ]
 );
 
@@ -197,11 +198,6 @@ pub fn reload_keybindings(cx: &mut App) {
         KeyBinding::new(
             "escape",
             notmux_views_remote::Cancel,
-            Some("RemotePairDialog"),
-        ),
-        KeyBinding::new(
-            "escape",
-            notmux_views_remote::Cancel,
             Some("RemoteContextMenu"),
         ),
     ]);
@@ -331,11 +327,6 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new(
             "escape",
             notmux_views_remote::Cancel,
-            Some("RemotePairDialog"),
-        ),
-        KeyBinding::new(
-            "escape",
-            notmux_views_remote::Cancel,
             Some("RemoteContextMenu"),
         ),
     ]);
@@ -390,6 +381,7 @@ fn create_keybinding(action: &str, keystroke: &str, context: Option<&str>) -> Op
         "ToggleGitPanel" => Some(KeyBinding::new(keystroke, ToggleGitPanel, context)),
         "ToggleFileExplorer" => Some(KeyBinding::new(keystroke, ToggleFileExplorer, context)),
         "OpenBrowser" => Some(KeyBinding::new(keystroke, OpenBrowser, context)),
+        "OpenBoard" => Some(KeyBinding::new(keystroke, OpenBoard, context)),
         "ToggleFullscreen" => Some(KeyBinding::new(keystroke, ToggleFullscreen, context)),
         "FullscreenNextTerminal" => {
             Some(KeyBinding::new(keystroke, FullscreenNextTerminal, context))

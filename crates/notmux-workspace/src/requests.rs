@@ -119,7 +119,6 @@ pub enum OverlayRequest {
     RemoteConnectionContextMenu {
         connection_id: String,
         connection_name: String,
-        is_pairing: bool,
         position: gpui::Point<gpui::Pixels>,
     },
     TerminalContextMenu {

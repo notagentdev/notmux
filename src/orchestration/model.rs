@@ -78,6 +78,10 @@ pub struct LaunchSpec {
     pub completion: CompletionMode,
     pub files: RunFiles,
     pub trust_writes: Vec<TrustWrite>,
+    /// Claude/Codex: extra launch arguments.
+    pub agent_args: Vec<String>,
+    /// Started in a pane the caller created (`spawn --pane`).
+    pub pane_adopted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +96,9 @@ pub struct Model {
     /// Last message sequence handed out per root.
     #[serde(default)]
     pub message_sequences: BTreeMap<String, u64>,
+    /// Tickets planned on the projects' boards (`board.rs`).
+    #[serde(default)]
+    pub tickets: BTreeMap<String, notmux_core::board::TicketRecord>,
 }
 
 impl Default for Model {
@@ -104,6 +111,7 @@ impl Default for Model {
             events: BTreeMap::new(),
             requests: BTreeMap::new(),
             message_sequences: BTreeMap::new(),
+            tickets: BTreeMap::new(),
         }
     }
 }
@@ -112,7 +120,7 @@ fn err(code: AgentErrorCode, message: impl Into<String>) -> AgentError {
     AgentError::new(code, message)
 }
 
-fn runtime_result(outcome: Outcome, body: &str, now: i64) -> TaskResult {
+pub(super) fn runtime_result(outcome: Outcome, body: &str, now: i64) -> TaskResult {
     TaskResult {
         outcome,
         source: ResultSource::Runtime,
@@ -139,7 +147,7 @@ impl Model {
             .ok_or_else(|| err(AgentErrorCode::NotFound, format!("run {run_id} not found")))
     }
 
-    fn run_mut(&mut self, run_id: &str) -> Result<&mut RunRecord, AgentError> {
+    pub(super) fn run_mut(&mut self, run_id: &str) -> Result<&mut RunRecord, AgentError> {
         self.runs
             .get_mut(run_id)
             .ok_or_else(|| err(AgentErrorCode::NotFound, format!("run {run_id} not found")))
@@ -195,7 +203,7 @@ impl Model {
                 .ok_or_else(|| {
                     err(
                         AgentErrorCode::NotRegistered,
-                        "this terminal is not registered; run `notmux agent register` first",
+                        "this terminal is not registered; run `notmux orchestrate register` first",
                     )
                 }),
             (None, None) => Err(err(
@@ -205,7 +213,7 @@ impl Model {
         }
     }
 
-    fn require_active_root(&self, run_id: &str) -> Result<&RunRecord, AgentError> {
+    pub(super) fn require_active_root(&self, run_id: &str) -> Result<&RunRecord, AgentError> {
         let run = self.run(run_id)?;
         if !run.role.is_root() {
             return Err(err(
@@ -254,7 +262,7 @@ impl Model {
         self.runs.values().filter(|r| Self::holds_capacity(r)).count()
     }
 
-    fn refresh_budget(&mut self, root_id: &str) {
+    pub(super) fn refresh_budget(&mut self, root_id: &str) {
         let live = self.live_workers_of(root_id) as u32;
         if let Some(root) = self.runs.get_mut(root_id)
             && let Some(budget) = root.budget.as_mut()
@@ -265,7 +273,7 @@ impl Model {
         }
     }
 
-    fn push_event(&mut self, root_id: &str, kind: EventKind, now: i64) {
+    pub(super) fn push_event(&mut self, root_id: &str, kind: EventKind, now: i64) {
         let stream = self.events.entry(root_id.to_string()).or_default();
         let sequence = stream.last().map(|e| e.sequence + 1).unwrap_or(1);
         stream.push(EventRecord {
@@ -365,6 +373,9 @@ impl Model {
             trust_writes: vec![],
             files: RunFiles::default(),
             cleanup_error: None,
+            agent_args: Vec::new(),
+            pane_adopted: false,
+            queue_paused: false,
         };
         self.runs.insert(id.clone(), run.clone());
         self.push_event(&id, EventKind::RootRegistered, now);
@@ -441,6 +452,9 @@ impl Model {
             trust_writes: spec.trust_writes,
             files: spec.files,
             cleanup_error: None,
+            agent_args: spec.agent_args,
+            pane_adopted: spec.pane_adopted,
+            queue_paused: false,
         };
         let task_id = ids.task_id;
         let assignment = AssignmentRecord {
@@ -808,7 +822,7 @@ impl Model {
     }
 
     /// Returns the worker ID when its process is still live.
-    fn stop_worker(&mut self, worker_id: &str, reason: &str, now: i64) -> Option<String> {
+    pub(super) fn stop_worker(&mut self, worker_id: &str, reason: &str, now: i64) -> Option<String> {
         let (was_stopped, live, root_id) = {
             let w = self.runs.get(worker_id)?;
             (
@@ -927,7 +941,8 @@ impl Model {
             return Ok(NextClaim::Task(current.clone()));
         }
         let busy = open_current.is_some();
-        if !busy {
+        // A paused queue hands out nothing; the worker waits for messages.
+        if !busy && !worker.queue_paused {
             let next = self
                 .worker_assignments(worker_id)
                 .into_iter()
@@ -1469,6 +1484,8 @@ mod tests {
             },
             files: RunFiles::default(),
             trust_writes: vec![],
+            agent_args: vec![],
+            pane_adopted: false,
         }
     }
 
@@ -1522,7 +1539,7 @@ mod tests {
     #[test]
     fn capacity_and_budget_are_enforced_without_eviction() {
         let mut m = Model::default();
-        let r = root(&mut m, 10);
+        let r = root(&mut m, MAX_WORKERS_PER_ROOT as u32 + 6);
         for i in 0..MAX_WORKERS_PER_ROOT {
             started_worker(&mut m, &r, &format!("w{i}"));
         }
@@ -1548,8 +1565,8 @@ mod tests {
             .accept_worker(&r, &super::super::new_id(), WorkerIds::fresh(), "x", "t", spec(HarnessKind::Claude), T0)
             .is_ok());
         let budget = m.run(&r).unwrap().budget.clone().unwrap();
-        assert_eq!(budget.consumed_starts, 5);
-        assert_eq!(budget.live_workers, 4);
+        assert_eq!(budget.consumed_starts, MAX_WORKERS_PER_ROOT as u32 + 1);
+        assert_eq!(budget.live_workers, MAX_WORKERS_PER_ROOT as u32);
 
         let mut m = Model::default();
         let r = root(&mut m, 1);
@@ -1562,18 +1579,21 @@ mod tests {
 
     #[test]
     fn instance_capacity_spans_roots() {
+        // Two roots at their own limit fill the server (16 + 16 = 32).
+        assert_eq!(MAX_WORKERS_PER_INSTANCE, 2 * MAX_WORKERS_PER_ROOT);
+        let budget = MAX_WORKERS_PER_ROOT as u32 + 6;
         let mut m = Model::default();
-        let r1 = root(&mut m, 10);
+        let r1 = root(&mut m, budget);
         let r2 = m
-            .register_root(&super::super::new_id(), "term-2", "p", "/", HarnessKind::Codex, "", "", 10, false, T0)
+            .register_root(&super::super::new_id(), "term-2", "p", "/", HarnessKind::Codex, "", "", budget, false, T0)
             .unwrap()
             .id;
-        for i in 0..4 {
+        for i in 0..MAX_WORKERS_PER_ROOT {
             started_worker(&mut m, &r1, &format!("a{i}"));
             started_worker(&mut m, &r2, &format!("b{i}"));
         }
         let r3 = m
-            .register_root(&super::super::new_id(), "term-3", "p", "/", HarnessKind::Codex, "", "", 10, false, T0)
+            .register_root(&super::super::new_id(), "term-3", "p", "/", HarnessKind::Codex, "", "", budget, false, T0)
             .unwrap()
             .id;
         let e = m

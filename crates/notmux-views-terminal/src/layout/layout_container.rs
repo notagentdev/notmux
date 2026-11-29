@@ -53,6 +53,7 @@ pub struct LayoutContainer<D: ActionDispatch> {
     pub(super) editors: EditorRegistry,
     /// Browser pane entity for a `Browser` leaf (lazily created on first render).
     browser_pane: Option<Entity<crate::layout::browser_pane::BrowserPane>>,
+    board_pane: Option<Entity<crate::layout::board_pane::BoardPane>>,
 }
 
 impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
@@ -111,6 +112,7 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
             title_should_move: false,
             editors,
             browser_pane: None,
+            board_pane: None,
         }
     }
 
@@ -317,6 +319,50 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
                 // target addressed by its slot id.
                 .child(self.render_drop_zones(Some(slot_id), cx, &self.active_drag.clone())),
         )
+    }
+
+    /// Render a `Board` leaf: its tab bar (when standalone) plus the
+    /// project's kanban board, dragging and splitting like a browser pane.
+    fn render_board(&mut self, slot_id: String, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stale = self
+            .board_pane
+            .as_ref()
+            .is_none_or(|pane| pane.read(cx).slot_id() != slot_id);
+        if stale {
+            let workspace = self.workspace.clone();
+            let project_id = self.project_id.clone();
+            let slot = slot_id.clone();
+            self.board_pane = Some(cx.new(move |cx| {
+                crate::layout::board_pane::BoardPane::new(workspace, project_id, slot, cx)
+            }));
+        }
+        let in_tab_group = self.is_in_tab_group(cx);
+        let mut container = div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .relative()
+            .capture_any_mouse_down({
+                let workspace = self.workspace.clone();
+                let project_id = self.project_id.clone();
+                let path = self.layout_path.clone();
+                move |_, _window, cx| {
+                    workspace.update(cx, |ws, cx| {
+                        ws.set_focused_terminal(project_id.clone(), path.clone(), cx);
+                    });
+                }
+            });
+        if !in_tab_group {
+            container = container.child(self.render_standalone_tab_bar(window, cx));
+        }
+        let mut body = div().flex_1().min_h_0().min_w_0().relative().overflow_hidden();
+        if let Some(pane) = self.board_pane.clone() {
+            body = body.child(AnyView::from(pane).cached(StyleRefinement::default().size_full()));
+        }
+        container.child(body.child(self.render_drop_zones(Some(slot_id), cx, &self.active_drag.clone())))
     }
 
     fn ensure_terminal_pane(
@@ -819,6 +865,13 @@ impl<D: ActionDispatch + Send + Sync> Render for LayoutContainer<D> {
                     self.child_containers.clear();
                 }
             }
+            Some(LayoutNode::Board { .. }) => {
+                self.terminal_pane = None;
+                self.browser_pane = None;
+                if !self.child_containers.is_empty() {
+                    self.child_containers.clear();
+                }
+            }
             Some(LayoutNode::Split { .. }) | Some(LayoutNode::Tabs { .. }) => {
                 if self.terminal_pane.is_some() {
                     self.terminal_pane = None;
@@ -830,6 +883,9 @@ impl<D: ActionDispatch + Send + Sync> Render for LayoutContainer<D> {
                 self.browser_pane = None;
                 self.child_containers.clear();
             }
+        }
+        if !matches!(layout, Some(LayoutNode::Board { .. })) {
+            self.board_pane = None;
         }
 
         match layout {
@@ -869,6 +925,8 @@ impl<D: ActionDispatch + Send + Sync> Render for LayoutContainer<D> {
             Some(LayoutNode::Browser { slot_id, url, .. }) => self
                 .render_browser(slot_id, url, window, cx)
                 .into_any_element(),
+
+            Some(LayoutNode::Board { slot_id }) => self.render_board(slot_id, window, cx).into_any_element(),
 
             None => div()
                 .size_full()

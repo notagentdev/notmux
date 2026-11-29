@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 
 /// Bumped on every incompatible change. A client and a server that disagree
 /// refuse each other with a message instead of misreading frames.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Upper bound for one frame, checked before anything is allocated.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -142,6 +142,8 @@ pub enum ClientMessage {
     /// across server restarts and upgrades.
     SetLayout { key: String, value: String },
     GetLayout { request: u64, key: String },
+    /// CPU, memory and disk usage of the server's machine (status bars).
+    Resources { request: u64 },
     /// Set (`Some`) or clear (`None`) named metadata values of a terminal,
     /// for clients' displays (herdr's `report-metadata`).
     SetMetadata {
@@ -149,6 +151,10 @@ pub enum ClientMessage {
         terminal_id: String,
         values: Vec<(String, Option<String>)>,
     },
+    /// A request for the server's extension (agent orchestration), as JSON
+    /// the extension understands; answered with `Reply::Extension`. It may
+    /// take long (`wait`, `next`): other requests are served meanwhile.
+    Extension { request: u64, body: String },
     /// Hand every terminal to a new server started from `executable`,
     /// without stopping them, and exit.
     Upgrade { request: u64, executable: String },
@@ -192,6 +198,11 @@ pub enum ServerMessage {
     UpgradeFailed {
         message: String,
     },
+    /// Something the extension tells every client (a worker pane to show,
+    /// a run's state), as JSON the extension defines.
+    Event {
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +226,13 @@ pub enum Reply {
     },
     Layout {
         value: Option<String>,
+    },
+    Resources {
+        usage: crate::resources::ResourceUsage,
+    },
+    /// The extension's answer to `ClientMessage::Extension`.
+    Extension {
+        body: String,
     },
     Upgrading,
     Stopping,
@@ -242,6 +260,10 @@ pub struct TerminalInfo {
     /// read on the server's machine so it also works over SSH.
     #[serde(default)]
     pub foreground: Option<String>,
+    /// Process group leader in the foreground (filled by `List`); equal to
+    /// `pid` when the shell itself waits at its prompt.
+    #[serde(default)]
+    pub foreground_pid: Option<u32>,
     /// argv the terminal was started with (empty: login shell).
     #[serde(default)]
     pub argv: Vec<String>,

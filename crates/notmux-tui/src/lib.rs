@@ -4,6 +4,7 @@
 //! panes, and detaching (`ctrl+b q`) leaves every terminal running.
 
 mod app;
+mod apptheme;
 mod clipboard;
 pub mod config;
 mod copy;
@@ -13,6 +14,7 @@ pub mod keymap;
 mod kitty;
 mod notify;
 pub mod plugins;
+mod projects;
 mod sound;
 mod tokens;
 
@@ -25,6 +27,7 @@ pub mod layout;
 mod popup;
 pub mod render;
 mod textfield;
+mod signals;
 pub mod theme;
 mod ui;
 
@@ -50,12 +53,14 @@ pub enum Target {
 /// least one must answer. The terminal is restored on every exit path,
 /// panics included (`ratatui::init` installs the hook).
 pub struct Options {
-    /// Resume recorded agent conversations in restored local terminals.
-    pub resume_agents: bool,
     /// Where `tui.toml` lives (the NotMux config directory).
     pub config_dir: std::path::PathBuf,
     /// The named session, shown in the tab bar; `None`: default.
     pub session: Option<String>,
+    /// The theme selected in the NotMux app (used with `theme.name = "notmux"`).
+    pub app_theme: String,
+    /// Open focused and zoomed on this local terminal (`notmux agent attach`).
+    pub attach: Option<String>,
 }
 
 pub fn run(targets: Vec<Target>, version: &str, options: Options) -> Result<Exit> {
@@ -112,6 +117,7 @@ pub fn run(targets: Vec<Target>, version: &str, options: Options) -> Result<Exit
     let note = (!notes.is_empty()).then(|| notes.join(" · "));
 
     let app = app::App::new(machines, rx, note, &options)?;
+    signals::install();
     let mouse = app.mouse_capture();
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
@@ -119,10 +125,23 @@ pub fn run(targets: Vec<Target>, version: &str, options: Options) -> Result<Exit
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
     }
     let result = app.run(&mut terminal);
+    if signals::terminal_hung_up() {
+        // The terminal is gone, so there is nothing to restore — and every
+        // failed write below is reported by ratatui with `eprintln!` (in
+        // `restore` and in `Terminal`'s `Drop`), which panics on the dead
+        // stderr; its panic hook then prints again and the client aborts.
+        std::mem::forget(terminal);
+        return result;
+    }
     if mouse {
+        // The pointer shape this client asked for ends with it.
+        app::set_pointer("default");
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+    // Not `ratatui::restore()`: it reports a failure with `eprintln!`, which
+    // panics when the terminal has hung up — and the panic hook restores (and
+    // prints) again, so the client aborted instead of leaving quietly.
+    let _ = ratatui::try_restore();
     result
 }

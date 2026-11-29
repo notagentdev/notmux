@@ -58,6 +58,8 @@ pub enum ClientEvent {
     Reconnected,
     /// The connection is gone for good; no further events follow.
     Disconnected,
+    /// An event of the server's extension (agent orchestration), as JSON.
+    Extension { body: String },
 }
 
 pub type EventHandler = Box<dyn Fn(ClientEvent) + Send + Sync>;
@@ -221,6 +223,7 @@ impl ServerClient {
                         log::warn!("server client: the server's upgrade failed: {message}");
                         *self.upgrade_failure.lock() = Some(message);
                     }
+                    Ok(ServerMessage::Event { body }) => on_event(ClientEvent::Extension { body }),
                     Ok(other) => log::debug!("server client: ignoring {other:?}"),
                     Err(e) => {
                         log::warn!("server client: invalid message: {e}");
@@ -342,6 +345,21 @@ impl ServerClient {
     }
 
     fn request(&self, build: impl FnOnce(u64) -> ClientMessage) -> Result<Reply> {
+        self.request_within(REQUEST_TIMEOUT, build)
+    }
+
+    /// One request to the server's extension (agent orchestration), waiting
+    /// at most `timeout` for the answer (long polls take long).
+    pub fn extension(&self, body: &str, timeout: Duration) -> Result<String> {
+        let body = body.to_string();
+        match self.request_within(timeout, |request| ClientMessage::Extension { request, body })? {
+            Reply::Extension { body } => Ok(body),
+            Reply::Failed { message } => anyhow::bail!("{message}"),
+            other => anyhow::bail!("unexpected reply {other:?}"),
+        }
+    }
+
+    fn request_within(&self, timeout: Duration, build: impl FnOnce(u64) -> ClientMessage) -> Result<Reply> {
         let request = self.next_request.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending.lock().insert(request, tx);
@@ -349,11 +367,11 @@ impl ServerClient {
             self.pending.lock().remove(&request);
             return Err(e);
         }
-        match rx.recv_timeout(REQUEST_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(reply) => Ok(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.pending.lock().remove(&request);
-                anyhow::bail!("the notmux server did not answer within {REQUEST_TIMEOUT:?}")
+                anyhow::bail!("the notmux server did not answer within {timeout:?}")
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 anyhow::bail!("the connection to the notmux server was lost")
@@ -440,6 +458,14 @@ impl ServerClient {
         })? {
             Reply::Layout { value } => Ok(value),
             other => anyhow::bail!("unexpected reply to layout: {other:?}"),
+        }
+    }
+
+    /// CPU, memory and disk usage of the server's machine.
+    pub fn resources(&self) -> Result<crate::resources::ResourceUsage> {
+        match self.request(|request| ClientMessage::Resources { request })? {
+            Reply::Resources { usage } => Ok(usage),
+            other => anyhow::bail!("unexpected reply to resources: {other:?}"),
         }
     }
 
@@ -566,6 +592,25 @@ impl LocalServer {
     ) -> Result<(Arc<ServerClient>, bool)> {
         let client = match self.connect(client_name, Box::new(on_event.clone())) {
             Ok(client) => client,
+            // A server of an older protocol refuses this client: it hands
+            // its terminals over instead of being stopped.
+            Err(_)
+                if self.upgrade_older_server().unwrap_or_else(|e| {
+                    log::warn!("handing an older notmux server over failed: {e:#}");
+                    false
+                }) =>
+            {
+                let deadline = Instant::now() + UPGRADE_TIMEOUT;
+                loop {
+                    match self.connect(client_name, Box::new(on_event.clone())) {
+                        Ok(client) => break client,
+                        Err(e) if Instant::now() >= deadline => {
+                            return Err(e.context("the upgraded notmux server did not come up"));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    }
+                }
+            }
             Err(_) => {
                 self.start()?;
                 self.connect_with_retry(client_name, Box::new(on_event.clone()))?
@@ -624,6 +669,65 @@ impl LocalServer {
             }),
             Box::new(stream),
         ))
+    }
+
+    /// A running server that speaks an older protocol refuses this client.
+    /// The handoff of terminals is the same in every protocol, so ask it —
+    /// in its own protocol — to hand them to this executable: nothing stops.
+    /// `Ok(false)`: no older server answered.
+    fn upgrade_older_server(&self) -> Result<bool> {
+        let hello = |protocol: u32| {
+            encode_control(&ClientMessage::Hello {
+                protocol,
+                version: self.version.clone(),
+                client: "notmux-upgrade".into(),
+            })
+        };
+        let older = {
+            // No server at all: nothing to hand over.
+            let Ok((mut reader, mut writer)) = Self::open(&self.socket) else {
+                return Ok(false);
+            };
+            write_frames(&mut writer, &[hello(PROTOCOL_VERSION)?])?;
+            match read_frame(&mut reader)? {
+                Some(Frame::Control(payload)) => match decode_control::<ServerMessage>(&payload)? {
+                    ServerMessage::Refused { protocol, .. } if protocol < PROTOCOL_VERSION => protocol,
+                    _ => return Ok(false),
+                },
+                _ => return Ok(false),
+            }
+        };
+        log::info!("notmux server speaks protocol {older}; asking it to hand its terminals to {}", self.executable.display());
+        let (mut reader, mut writer) = Self::open(&self.socket)?;
+        write_frames(&mut writer, &[hello(older)?])?;
+        match read_frame(&mut reader)? {
+            Some(Frame::Control(payload)) if matches!(decode_control::<ServerMessage>(&payload)?, ServerMessage::Welcome { .. }) => {}
+            _ => anyhow::bail!("the older notmux server did not accept its own protocol"),
+        }
+        let upgrade = encode_control(&ClientMessage::Upgrade {
+            request: 1,
+            executable: self.executable.to_string_lossy().into_owned(),
+        })?;
+        write_frames(&mut writer, &[upgrade])?;
+        let deadline = Instant::now() + UPGRADE_TIMEOUT;
+        while Instant::now() < deadline {
+            match read_frame(&mut reader) {
+                Ok(Some(Frame::Control(payload))) => {
+                    if let Ok(ServerMessage::Reply { request: 1, reply }) = decode_control::<ServerMessage>(&payload) {
+                        return match reply {
+                            Reply::Upgrading => Ok(true),
+                            Reply::Failed { message } => anyhow::bail!("the older notmux server refused the upgrade: {message}"),
+                            other => anyhow::bail!("unexpected answer to the upgrade: {other:?}"),
+                        };
+                    }
+                }
+                Ok(Some(Frame::Data { .. })) => {}
+                Ok(None) => anyhow::bail!("the older notmux server closed the connection"),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("the older notmux server did not answer the upgrade")
     }
 
     /// Connect to a running server; never starts one. The connection
@@ -778,8 +882,10 @@ impl Read for HandshakeReader {
         if !self.cleared {
             self.cleared = true;
             // The welcome arrived (or is arriving); later reads may wait as
-            // long as the connection lives.
-            self.stream.set_read_timeout(None)?;
+            // long as the connection lives. A server that refused us has
+            // closed its end already, and macOS then rejects the option
+            // (EINVAL): the frame read is still good, so that is ignored.
+            let _ = self.stream.set_read_timeout(None);
         }
         Ok(n)
     }

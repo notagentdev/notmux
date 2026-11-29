@@ -1,7 +1,7 @@
 //! Add project modal dialog overlay.
 
 use crate::keybindings::Cancel;
-use crate::remote_client::manager::RemoteConnectionManager;
+use crate::remote_hosts::RemoteHosts;
 use crate::settings::settings;
 use crate::theme::theme;
 use crate::ui::tokens::{ui_text_md, ui_text_ms};
@@ -14,7 +14,6 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::v_flex;
 use notmux_core::api::ActionRequest;
-use notmux_core::client::ConnectionStatus;
 use notmux_ui::dialog_actions::dialog_actions;
 
 enum AddProjectTarget {
@@ -27,7 +26,7 @@ enum AddProjectTarget {
 
 pub struct AddProjectDialog {
     workspace: Entity<Workspace>,
-    remote_manager: Option<Entity<RemoteConnectionManager>>,
+    remote_manager: Option<Entity<RemoteHosts>>,
     focus_handle: FocusHandle,
     name_input: Entity<SimpleInputState>,
     path_input: Entity<PathAutoCompleteState>,
@@ -47,24 +46,21 @@ impl EventEmitter<AddProjectDialogEvent> for AddProjectDialog {}
 impl AddProjectDialog {
     pub fn new(
         workspace: Entity<Workspace>,
-        remote_manager: Option<Entity<RemoteConnectionManager>>,
+        remote_manager: Option<Entity<RemoteHosts>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let name_input =
             cx.new(|cx| SimpleInputState::new(cx).placeholder("Enter project name..."));
         let path_input = cx.new(PathAutoCompleteState::new);
 
-        // Build targets list: Local + connected remote connections
+        // Build targets list: Local + connected remote machines
         let mut targets = vec![AddProjectTarget::Local];
         if let Some(ref rm) = remote_manager {
-            let rm = rm.read(cx);
-            for (config, status, _state) in rm.connections() {
-                if matches!(status, ConnectionStatus::Connected) {
-                    targets.push(AddProjectTarget::Remote {
-                        connection_id: config.id.clone(),
-                        connection_name: config.name.clone(),
-                    });
-                }
+            for (connection_id, connection_name) in rm.read(cx).connected_hosts() {
+                targets.push(AddProjectTarget::Remote {
+                    connection_id,
+                    connection_name,
+                });
             }
         }
 

@@ -2,9 +2,12 @@
 //!
 //! Lifecycle hooks installed into each agent's config call
 //! `notmux agent-session record|confirm|end`, which persist session state
-//! keyed by the terminal's layout slot (`NOTMUX_SLOT_ID`). On workspace
-//! restore, a freshly respawned terminal whose slot has a restorable record
-//! gets the agent's resume command typed into its shell.
+//! keyed by the terminal's layout slot (`NOTMUX_SLOT_ID`). On restore, a
+//! freshly respawned terminal whose slot has a restorable record gets the
+//! agent's resume command typed into its shell — by the session server when
+//! it restarts one of its restorable terminals (as notherdr's server does,
+//! so it works for every client and on remote machines), and by the app
+//! only for terminals it runs itself.
 //!
 //! Evidence model — a session *earns* restorability. A
 //! session start writes a `pending` record; the first completed turn
@@ -22,12 +25,16 @@ use std::path::{Path, PathBuf};
 
 /// Records older than this are pruned on every store write.
 const RECORD_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// Longest session id and session file path a resume accepts (notherdr's
+/// limits).
+const MAX_SESSION_ID_LEN: usize = 512;
+const MAX_SESSION_PATH_LEN: usize = 4096;
 
 /// One agent session, stored in a slot's `pending` or `confirmed` place.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AgentSessionRecord {
-    /// Agent kind: "claude", "codex", "notagent", "opencode", "pi",
-    /// "cursor", "antigravity".
+    /// Agent kind: one of the kinds `resume_argv` knows ("claude", "codex",
+    /// "kimi", "antigravity", …).
     pub kind: String,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,22 +319,59 @@ fn shell_single_quoted(value: &str) -> String {
 /// handling or preserved launch args. Executables stay bare names on purpose:
 /// `claude`/`codex` must resolve through the notmux PATH shims so hooks are
 /// re-injected on the resumed session — an absolute path would bypass them.
+///
+/// The commands are notherdr's (`agent_resume::plan`), argument for argument.
+/// A session id is at most 512 bytes without control characters; pi and omp
+/// also take the absolute path of their session file (at most 4096 bytes).
 pub fn resume_argv(kind: &str, session_id: &str) -> Option<Vec<String>> {
     let id = session_id.trim();
-    if id.is_empty() {
+    let valid = !id.is_empty()
+        && !id.chars().any(char::is_control)
+        && match kind {
+            "pi" | "omp" if Path::new(id).is_absolute() => id.len() <= MAX_SESSION_PATH_LEN,
+            _ => id.len() <= MAX_SESSION_ID_LEN,
+        };
+    if !valid {
         return None;
     }
-    let argv: Vec<&str> = match kind {
-        "claude" => vec!["claude", "--resume", id],
-        "codex" => vec!["codex", "resume", id],
-        "notagent" => vec!["notagent", "--session", id],
-        "opencode" => vec!["opencode", "--session", id],
-        "pi" => vec!["pi", "--session", id],
-        "cursor" => vec!["cursor-agent", "--resume", id],
-        "antigravity" => vec!["agy", "--conversation", id],
+    let argv: Vec<String> = match kind {
+        "claude" => vec!["claude".into(), "--resume".into(), id.into()],
+        "codex" => vec!["codex".into(), "resume".into(), id.into()],
+        "copilot" => vec!["copilot".into(), format!("--resume={id}")],
+        "devin" => vec!["devin".into(), "--resume".into(), id.into()],
+        "droid" => vec!["droid".into(), "--resume".into(), id.into()],
+        "notagent" => vec!["notagent".into(), "--session".into(), id.into()],
+        "notagent-lite" => vec!["notagent-lite".into(), "--session".into(), id.into()],
+        "kimi" => vec!["kimi".into(), "--session".into(), id.into()],
+        "mastracode" => vec!["mastracode".into(), "--thread".into(), id.into()],
+        "pi" => vec!["pi".into(), "--session".into(), id.into()],
+        // omp resumes with `--resume=<id prefix or path>`; it has no
+        // `--session` flag, unlike pi.
+        "omp" => vec!["omp".into(), format!("--resume={id}")],
+        "hermes" => vec!["hermes".into(), "--resume".into(), id.into()],
+        "opencode" => vec!["opencode".into(), "--session".into(), id.into()],
+        "qodercli" => vec!["qodercli".into(), "--resume".into(), id.into()],
+        "qwen" => vec!["qwen".into(), "--resume".into(), id.into()],
+        "kilo" => vec!["kilo".into(), "--session".into(), id.into()],
+        "cursor" => vec!["cursor-agent".into(), "--resume".into(), id.into()],
+        "antigravity" => vec!["agy".into(), "--conversation".into(), id.into()],
+        "grok" => vec!["grok".into(), "--resume".into(), id.into()],
+        // Letta's default conversation belongs to an agent: the hook records
+        // it as `default:<agent id>`.
+        "letta" => match id.strip_prefix("default:") {
+            Some("") => return None,
+            Some(agent_id) => vec![
+                "letta".into(),
+                "--conversation".into(),
+                "default".into(),
+                "--agent".into(),
+                agent_id.into(),
+            ],
+            None => vec!["letta".into(), "--conversation".into(), id.into()],
+        },
         _ => return None,
     };
-    Some(argv.into_iter().map(str::to_string).collect())
+    Some(argv)
 }
 
 /// The full resume argv for a record: base command, codex's update-check
@@ -679,6 +723,62 @@ mod tests {
         );
         assert!(resume_argv("unknown", "abc").is_none());
         assert!(resume_argv("claude", "  ").is_none());
+    }
+
+    /// The agents notherdr resumes beyond the original eight, with its argv.
+    #[test]
+    fn resume_argv_for_the_notherdr_agents() {
+        let cases: [(&str, &[&str]); 12] = [
+            ("copilot", &["copilot", "--resume=abc"]),
+            ("devin", &["devin", "--resume", "abc"]),
+            ("droid", &["droid", "--resume", "abc"]),
+            ("kimi", &["kimi", "--session", "abc"]),
+            ("mastracode", &["mastracode", "--thread", "abc"]),
+            ("omp", &["omp", "--resume=abc"]),
+            ("hermes", &["hermes", "--resume", "abc"]),
+            ("qodercli", &["qodercli", "--resume", "abc"]),
+            ("qwen", &["qwen", "--resume", "abc"]),
+            ("kilo", &["kilo", "--session", "abc"]),
+            ("grok", &["grok", "--resume", "abc"]),
+            ("letta", &["letta", "--conversation", "abc"]),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(resume_argv(kind, "abc"), Some(owned(expected)), "{kind}");
+        }
+    }
+
+    fn owned(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn letta_default_conversation_resumes_with_its_agent() {
+        assert_eq!(
+            resume_argv("letta", "default:agent-7"),
+            Some(owned(&["letta", "--conversation", "default", "--agent", "agent-7"]))
+        );
+        assert!(resume_argv("letta", "default:").is_none());
+    }
+
+    #[test]
+    fn session_refs_are_validated_like_notherdr() {
+        // pi and omp take a session file path.
+        assert_eq!(
+            resume_argv("omp", "/home/u/.omp/s.jsonl"),
+            Some(owned(&["omp", "--resume=/home/u/.omp/s.jsonl"]))
+        );
+        assert_eq!(
+            resume_argv("pi", "/home/u/.pi/s.jsonl"),
+            Some(owned(&["pi", "--session", "/home/u/.pi/s.jsonl"]))
+        );
+        // Control characters never reach a shell.
+        assert!(resume_argv("codex", "bad\nid").is_none());
+        // Ids are bounded; paths get the longer limit.
+        let long_id = "a".repeat(MAX_SESSION_ID_LEN + 1);
+        assert!(resume_argv("codex", &long_id).is_none());
+        let long_path = format!("/{}", "a".repeat(MAX_SESSION_ID_LEN + 1));
+        assert!(resume_argv("pi", &long_path).is_some());
+        assert!(resume_argv("claude", &long_path).is_none());
     }
 
     #[test]

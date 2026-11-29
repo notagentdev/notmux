@@ -5,7 +5,7 @@ use super::{
     AddTab, CheckForUpdates, CloseSearch, CloseTerminal, Copy, CreateWorktree,
     EqualizeLayout, FocusDown, FocusLeft, FocusNextNotification,
     FocusNextTerminal, FocusPrevTerminal, FocusRight, FocusSidebar, FocusUp, FullscreenNextTerminal,
-    FullscreenPrevTerminal, InstallUpdate, MinimizeTerminal, NewProject, OpenBrowser,
+    FullscreenPrevTerminal, InstallUpdate, MinimizeTerminal, NewProject, OpenBoard, OpenBrowser,
     OpenSettingsFile, Paste,
     ResetZoom, ResumeAgentSession, ScrollDown, ScrollUp, Search, SearchNext, SearchPrev,
     SendEscape, ShowCommandPalette,
@@ -76,6 +76,15 @@ pub fn get_action_descriptions() -> HashMap<&'static str, ActionDescription> {
             description: "Open the embedded browser pane in the active project",
             category: "Global",
             factory: || Box::new(OpenBrowser),
+        },
+    );
+    map.insert(
+        "OpenBoard",
+        ActionDescription {
+            name: "Open Board",
+            description: "Show the active project's kanban board (orchestration tickets)",
+            category: "Global",
+            factory: || Box::new(OpenBoard),
         },
     );
 

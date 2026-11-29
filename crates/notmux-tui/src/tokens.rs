@@ -42,6 +42,7 @@ pub fn row(specs: &[TokenSpec], resolve: &dyn Fn(&str) -> Option<Value>, separat
             continue;
         };
         match value {
+            Value::Icon(text, _) if text.is_empty() => {}
             Value::Icon(text, style) => {
                 items.push((true, vec![Span::styled(text, styled(style, spec.fg, spec.bold, spec.dim))]));
             }

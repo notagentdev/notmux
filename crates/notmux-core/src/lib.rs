@@ -1,12 +1,13 @@
 pub mod agent_state;
 pub mod api;
+pub mod automation;
+pub mod board;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod keys;
 pub mod orchestration;
 pub mod process;
-#[cfg(feature = "blocking-http")]
-pub mod remote_action;
+pub mod remote_project;
 pub mod selection;
 pub mod theme;
 pub mod types;

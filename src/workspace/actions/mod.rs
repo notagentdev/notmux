@@ -5,3 +5,4 @@
 pub use notmux_workspace::actions::{focus, folder, layout, project, terminal};
 
 pub mod execute;
+pub mod path_actions;

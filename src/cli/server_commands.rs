@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 /// Seconds without terminals and clients after which the server exits.
 const DEFAULT_IDLE_EXIT_SECS: u64 = 30;
 /// Machines `notmux tui` connects to besides this one, one per line:
-/// `host [notmux path on host]`.
-const MACHINES_FILE: &str = "tui-machines";
+/// `host [notmux path on host]` (shared with the app's REMOTE section).
+use crate::remote_hosts::machines::{MACHINES_FILE, parse_machines};
 
 /// The named session CLI commands use (`--session <name>` or
 /// `NOTMUX_SESSION`); `None`: the default session.
@@ -268,6 +268,12 @@ fn run(args: &[String]) -> i32 {
         idle_exit: Duration::from_secs(idle_secs),
         adopt: flag_value(args, "--adopt").map(Into::into),
         observer: crate::cli::plugin_commands::server_observer(),
+        // Agent orchestration runs here, beside the terminals (as in
+        // notherdr), for the app and `notmux tui` alike.
+        extension: Some(std::sync::Arc::new(crate::orchestration::server_host::ServerOrchestration::default())),
+        // The server resumes agents when it restores a terminal (as
+        // notherdr's `session.resume_agents_on_restore`), for every client.
+        resume_agents: notmux_workspace::settings::load_settings().auto_resume_agent_sessions,
     };
     match host::run(options) {
         Ok(()) => 0,
@@ -1088,26 +1094,6 @@ fn kill(args: &[String]) -> i32 {
     0
 }
 
-/// Parse `<config>/tui-machines`: `host [notmux path on host]` per line,
-/// `#` comments.
-fn parse_machines(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| {
-            let mut words = l.split_whitespace();
-            let host = words.next()?.to_string();
-            let command = words.collect::<Vec<_>>().join(" ");
-            let command = if command.is_empty() {
-                "notmux".to_string()
-            } else {
-                command
-            };
-            Some((host, command))
-        })
-        .collect()
-}
-
 /// `notmux tui [--local] [--ssh <host>]… [--remote-command <cmd>]`
 pub fn cli_tui(args: &[String]) -> i32 {
     let owned = match take_session_flag(args) {
@@ -1157,23 +1143,29 @@ pub fn cli_tui(args: &[String]) -> i32 {
             remote_command: remote_command.to_string(),
         });
     }
-    let resume_agents = notmux_workspace::settings::load_settings().auto_resume_agent_sessions;
+    let settings = notmux_workspace::settings::load_settings();
     let options = notmux_tui::Options {
-        resume_agents,
         config_dir: config_dir(),
         session: session(),
+        app_theme: settings.theme.clone(),
+        // `notmux agent attach`: open zoomed into this local terminal.
+        attach: flag_value(args, "--attach").map(str::to_string),
     };
+    // `writeln!` and not `eprintln!`: after the terminal hung up stderr is
+    // gone, and `eprintln!` would panic on the way out.
+    use std::io::Write as _;
+    let mut stderr = std::io::stderr();
     match notmux_tui::run(targets, version, options) {
         Ok(notmux_tui::Exit::Detached) => {
-            eprintln!("detached; the terminals keep running. `notmux tui` re-attaches.");
+            let _ = writeln!(stderr, "detached; the terminals keep running. `notmux tui` re-attaches.");
             0
         }
         Ok(notmux_tui::Exit::ConnectionLost) => {
-            eprintln!("connection lost; the terminals keep running on their machines.");
+            let _ = writeln!(stderr, "connection lost; the terminals keep running on their machines.");
             1
         }
         Err(e) => {
-            eprintln!("notmux tui: {e:#}");
+            let _ = writeln!(stderr, "notmux tui: {e:#}");
             1
         }
     }
@@ -1207,6 +1199,7 @@ mod tests {
             command: "sh".into(),
             cwd: None,
             foreground: None,
+            foreground_pid: None,
             argv: Vec::new(),
             dormant: false,
             agent_kind: agent.map(Into::into),
@@ -1268,6 +1261,7 @@ mod tests {
             command: String::new(),
             cwd: None,
             foreground: None,
+            foreground_pid: None,
             argv: Vec::new(),
             dormant: false,
             agent_kind: Some("claude".into()),

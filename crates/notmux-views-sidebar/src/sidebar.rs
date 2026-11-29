@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use notmux_core::api::ActionRequest;
-use notmux_core::client::{ConnectionStatus, RemoteConnectionConfig};
 use notmux_core::theme::FolderColor;
 use notmux_files::project_fs::{LocalProjectFs, ProjectFs};
 use notmux_services::manager::ServiceManager;
@@ -64,14 +63,28 @@ pub struct SidebarSettings {
     pub transparent_background: bool,
 }
 
-/// Snapshot of a remote connection for rendering.
-pub struct RemoteConnectionSnapshot {
-    pub config: RemoteConnectionConfig,
-    pub status: ConnectionStatus,
+/// State of the connection to a remote machine (over SSH).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteHostStatus {
+    Connecting,
+    Connected,
+    /// The connection was lost and is being re-established.
+    Reconnecting,
+    Error(String),
 }
 
-/// Callback to get remote connection snapshots for rendering.
-pub type GetRemoteConnectionsFn = Box<dyn Fn(&App) -> Vec<RemoteConnectionSnapshot>>;
+/// A remote machine of the REMOTE section.
+#[derive(Clone, Debug)]
+pub struct RemoteHostSnapshot {
+    /// Connection id: remote projects' ids start with `remote:<id>:`.
+    pub id: String,
+    /// The SSH host (`user@host` or an ssh-config alias).
+    pub host: String,
+    pub status: RemoteHostStatus,
+}
+
+/// Callback to get the remote machines for rendering.
+pub type GetRemoteConnectionsFn = Box<dyn Fn(&App) -> Vec<RemoteHostSnapshot>>;
 
 /// Callback to send a remote action to a connection.
 /// Arguments: (conn_id, action, cx)
@@ -2303,6 +2316,13 @@ impl SidebarProjectInfo {
 // Both variants are large and short-lived render models built per frame —
 // boxing them would just add indirection without saving real memory.
 #[allow(clippy::large_enum_variant)]
+/// The connection of a remote project or folder id (`remote:<conn>:<id>`).
+fn remote_connection_of(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("remote:")?;
+    let (connection, _) = rest.split_once(':')?;
+    Some(connection.to_string())
+}
+
 pub(crate) enum SidebarItem {
     Project {
         project: SidebarProjectInfo,
@@ -2599,7 +2619,14 @@ impl Render for Sidebar {
                 .into_any_element(),
         );
 
+        // A remote host's rows are shown under the host in the REMOTE section.
+        let mut remote_elements: HashMap<String, Vec<AnyElement>> = HashMap::new();
         for item in items {
+            let item_start = flat_elements.len();
+            let item_connection = match &item {
+                SidebarItem::Project { project, .. } => remote_connection_of(&project.id),
+                SidebarItem::Folder { folder, .. } => remote_connection_of(&folder.id),
+            };
             match item {
                 SidebarItem::Project {
                     project,
@@ -2941,6 +2968,10 @@ impl Render for Sidebar {
                     }
                 }
             }
+            if let Some(connection) = item_connection {
+                let rows: Vec<AnyElement> = flat_elements.drain(item_start..).collect();
+                remote_elements.entry(connection).or_default().extend(rows);
+            }
         }
 
         // Trailing drop zone so items can be dropped after the last entry
@@ -3002,7 +3033,7 @@ impl Render for Sidebar {
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll_handle)
                         .children(flat_elements)
-                        .child(self.render_remote_section(cx)),
+                        .child(self.render_remote_section(remote_elements, cx)),
                 )
                 .when(self.add_menu_open, |d| d.child(self.render_add_menu(cx)))
                 .into_any_element(),

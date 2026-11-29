@@ -16,11 +16,12 @@ pub struct Claude;
 pub const STOP_HOOK_TIMEOUT_S: u64 = 600;
 pub const PROMPT_HOOK_TIMEOUT_S: u64 = 15;
 
-/// The per-run settings document. Hook commands invoke `notmux agent hook`,
-/// which reads the payload from stdin and answers in Claude's hook JSON.
+/// The per-run settings document. Hook commands invoke `notmux orchestrate
+/// hook`, which reads the payload from stdin and answers in Claude's hook
+/// JSON.
 pub fn settings_document() -> serde_json::Value {
-    let stop = "\"$NOTMUX_BINARY_PATH\" agent hook --event stop";
-    let prompt = "\"$NOTMUX_BINARY_PATH\" agent hook --event prompt";
+    let stop = "\"$NOTMUX_BINARY_PATH\" orchestrate hook --event stop";
+    let prompt = "\"$NOTMUX_BINARY_PATH\" orchestrate hook --event prompt";
     serde_json::json!({
         "skipDangerousModePermissionPrompt": true,
         "hooks": {
@@ -58,6 +59,7 @@ impl Harness for Claude {
             "--settings".to_string(),
             settings_file.to_string_lossy().into_owned(),
         ];
+        args.extend(req.agent_args.iter().cloned());
         if let Some(task_file) = &task_file {
             args.push(pointer_prompt(task_file));
         }
@@ -83,6 +85,42 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
 
+    /// notherdr: extra agent arguments follow the adapter's flags and
+    /// precede the pointer prompt.
+    #[test]
+    fn agent_args_follow_the_adapter_flags_and_precede_the_prompt() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).map_err(|e| e.to_string())?;
+        fake_exe(&bin, "claude");
+        let vendor = vendor_paths(dir.path());
+        let run_dir = dir.path().join("run");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).map_err(|e| e.to_string())?;
+        let extra: Vec<String> = ["--model", "claude-opus-5-5", "--effort", "medium"].map(String::from).to_vec();
+        let req = LaunchRequest {
+            run_id: "22222222-2222-4222-8222-222222222222",
+            parent_run_id: Some("root"),
+            role: AgentRole::Worker,
+            name: "w",
+            cwd: &cwd,
+            run_dir: &run_dir,
+            task: Some("work"),
+            bootstrap: "SYSTEM",
+            executable: None,
+            argv: &[],
+            agent_args: &extra,
+            search_path: bin.to_str().ok_or("path")?,
+            vendor: &vendor,
+            cancel: &NEVER_CANCELLED,
+        };
+        let launch = Claude.prepare(&req).map_err(|e| e.message)?;
+        assert_eq!(launch.args[5], "--settings");
+        assert_eq!(&launch.args[7..11], extra.as_slice());
+        assert!(launch.args[11].contains("task.md"));
+        Ok(())
+    }
+
     #[test]
     fn worker_argv_trust_and_settings() {
         let dir = tempfile::tempdir().unwrap();
@@ -104,6 +142,7 @@ mod tests {
             bootstrap: "SYSTEM",
             executable: None,
             argv: &[],
+            agent_args: &[],
             search_path: bin.to_str().unwrap(),
             vendor: &vendor,
             cancel: &NEVER_CANCELLED,
@@ -119,7 +158,7 @@ mod tests {
         assert_eq!(settings["skipDangerousModePermissionPrompt"], true);
         assert_eq!(
             settings["hooks"]["Stop"][0]["hooks"][0]["command"],
-            "\"$NOTMUX_BINARY_PATH\" agent hook --event stop"
+            "\"$NOTMUX_BINARY_PATH\" orchestrate hook --event stop"
         );
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["timeout"], STOP_HOOK_TIMEOUT_S);
         assert!(settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
@@ -159,6 +198,7 @@ mod tests {
             bootstrap: "B",
             executable: None,
             argv: &[],
+            agent_args: &[],
             search_path: bin.to_str().unwrap(),
             vendor: &vendor,
             cancel: &NEVER_CANCELLED,

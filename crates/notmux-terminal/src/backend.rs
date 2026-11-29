@@ -91,6 +91,12 @@ pub trait TerminalBackend: Send + Sync {
     fn reattach_existing(&self, _terminal_id: &str) -> bool {
         false
     }
+    /// The session server restored this terminal (started it again from its
+    /// state after a server restart or stop) and typed the recorded agent's
+    /// resume command itself; the app must not type it a second time.
+    fn server_resumes_agents(&self, _terminal_id: &str) -> bool {
+        false
+    }
 }
 
 /// Local backend wrapping PtyManager for local terminal processes.
@@ -199,5 +205,9 @@ impl TerminalBackend for LocalBackend {
 
     fn reattach_existing(&self, terminal_id: &str) -> bool {
         self.pty_manager.reattach_existing(terminal_id)
+    }
+
+    fn server_resumes_agents(&self, terminal_id: &str) -> bool {
+        self.pty_manager.server_resumes_agents(terminal_id)
     }
 }

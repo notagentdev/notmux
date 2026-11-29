@@ -1,7 +1,11 @@
 mod agent_detection;
 mod detached_terminals;
 pub mod headless;
+mod board_sync;
+mod layout_sync;
+mod orchestration;
 mod remote_commands;
+mod remote_projects;
 
 use crate::git::watcher::GitStatusWatcher;
 use crate::remote::auth::AuthStore;
@@ -9,7 +13,7 @@ use crate::remote::bridge;
 use crate::remote::pty_broadcaster::PtyBroadcaster;
 use crate::remote::server::RemoteServer;
 use crate::remote::{GlobalRemoteInfo, RemoteInfo};
-use crate::remote_client::manager::RemoteConnectionManager;
+use crate::remote_hosts::RemoteHosts;
 use crate::services::manager::ServiceManager;
 use crate::settings::{GlobalSettings, settings};
 use crate::terminal::pty_manager::{PtyEvent, PtyManager};
@@ -127,6 +131,8 @@ pub struct NotMux {
     server_for_remote: bool,
     /// Service manager for project-scoped background processes
     service_manager: Entity<ServiceManager>,
+    /// The pane arrangement shared through the session server.
+    pub(crate) layout_sync: layout_sync::LayoutSync,
 }
 
 impl NotMux {
@@ -270,15 +276,11 @@ impl NotMux {
             terminals.clone(),
         ));
 
-        // Create remote connection manager and wire to root view
-        let remote_manager = cx.new(|cx| RemoteConnectionManager::new(terminals.clone(), cx));
+        // Machines of the REMOTE section (shared with `notmux tui`), reached
+        // over SSH; connecting starts with the manager.
+        let remote_manager = cx.new(|cx| RemoteHosts::new(workspace.clone(), terminals.clone(), cx));
         root_view.update(cx, |rv, cx| {
             rv.set_remote_manager(remote_manager.clone(), cx);
-        });
-        // Auto-connect to saved connections with valid tokens
-        remote_manager.update(cx, |rm, cx| {
-            rm.auto_connect_all(cx);
-            rm.start_token_refresh_task(cx);
         });
 
         // Observe window bounds changes: trigger re-render and persist size/position.
@@ -339,20 +341,8 @@ impl NotMux {
         // Create bridge channel and start command loop
         let (bridge_tx, bridge_rx) = bridge::bridge_channel();
 
-        // Agent orchestration: one store per instance. Launched processes
-        // are killed on quit, unless they live in the session server.
-        match crate::orchestration::install_for(&pty_manager) {
-            Ok(runtime) => {
-                let pty = pty_manager.clone();
-                runtime.set_process_killer(Arc::new(move |terminal_id: &str| pty.kill(terminal_id)));
-                crate::orchestration::install_background_parts(crate::orchestration::BackgroundParts {
-                    backend: Arc::new(crate::terminal::backend::LocalBackend::new(pty_manager.clone())),
-                    terminals: terminals.clone(),
-                });
-            }
-            Err(e) => log::error!("agent orchestration unavailable: {e}"),
-        }
-
+        // Agent orchestration runs in the session server; the app shows its
+        // panes (fetched once the manager exists, see below).
         let mut manager = Self {
             root_view,
             workspace: workspace.clone(),
@@ -375,16 +365,26 @@ impl NotMux {
             force_remote,
             server_for_remote: false,
             service_manager: service_manager.clone(),
+            layout_sync: Default::default(),
         };
 
         // Start PTY event loop (centralized for all windows)
         manager.start_pty_event_loop(pty_events, cx);
+        // The arrangement comes from the session server (worker panes the
+        // orchestration opened while the app was closed included); run
+        // states of live workers.
+        manager.start_layout_sync(cx);
+        manager.start_board_sync(cx);
+        manager.reconcile_orchestration(cx);
 
         // Start remote command bridge loop
         let local_backend: Arc<dyn crate::terminal::backend::TerminalBackend> = Arc::new(
             crate::terminal::backend::LocalBackend::new(manager.pty_manager.clone()),
         );
         manager.start_remote_command_loop(bridge_rx, local_backend, cx);
+        // Apps on other machines reach this machine's projects through the
+        // session server; this app answers what lives in its workspace.
+        manager.start_remote_project_serving(&bridge_tx, cx);
         manager.start_agent_detection_loop(cx);
 
         // Set up observer for detached terminals
@@ -459,6 +459,9 @@ impl NotMux {
                 }
                 if let Err(e) = notmux_hooks::agent_hooks::install_notagent() {
                     log::warn!("notagent hook install on startup: {e}");
+                }
+                if let Err(e) = notmux_hooks::agent_hooks::install_notagent_lite() {
+                    log::warn!("notagent-lite hook install on startup: {e}");
                 }
                 if let Err(e) = notmux_hooks::agent_hooks::install_opencode() {
                     log::warn!("OpenCode hook install on startup: {e}");
@@ -621,9 +624,11 @@ impl NotMux {
                 // Collect exit events and track which terminals received data
                 let mut exit_events: Vec<(String, Option<u32>)> = Vec::new();
                 let mut dirty_terminal_ids: Vec<String> = Vec::new();
+                let mut orchestration_events: Vec<Option<String>> = Vec::new();
 
                 // Process first event (broadcasting handled by PtyOutputSink in reader threads)
                 match &event {
+                    PtyEvent::Orchestration { body } => orchestration_events.push(body.clone()),
                     PtyEvent::Data { terminal_id, data } => {
                         // Clone the Arc under a short lock and process the
                         // output OUTSIDE it — a slow terminal must not block
@@ -656,6 +661,7 @@ impl NotMux {
                 // Drain any additional pending events (batch processing)
                 while let Ok(event) = pty_events.try_recv() {
                     match &event {
+                        PtyEvent::Orchestration { body } => orchestration_events.push(body.clone()),
                         PtyEvent::Data { terminal_id, data } => {
                             // Short lock, processing outside — see above.
                             let terminal = terminals.lock().get(terminal_id).cloned();
@@ -689,12 +695,12 @@ impl NotMux {
                     );
                 }
                 let _ = this.update(cx, |this, cx| {
+                    for body in orchestration_events.drain(..) {
+                        this.on_orchestration(body, cx);
+                    }
                     if !exit_events.is_empty() {
-                        // Managed agent runs record their exit off the UI
-                        // thread (a store write); the record is keyed by
-                        // terminal id, so the generic cleanup below does not
-                        // have to wait for it.
-                        crate::orchestration::record_exits_in_background(exit_events.clone());
+                        // Managed agent runs record their exit in the session
+                        // server, which owns their processes.
 
                         // Two-phase hook exit handling:
                         // Phase 1 (here): notify_exit unblocks any sync hook threads

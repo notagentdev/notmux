@@ -417,9 +417,10 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
                 // `take_resume_input` is one-shot per slot and skips sessions
                 // whose agent process is still alive (e.g. a dtach/tmux
                 // reattach), so a running agent never gets stray input typed
-                // into it.
+                // into it. The session server resumes its terminals itself.
                 if settings.auto_resume_agent_sessions
                     && !self.backend.is_remote()
+                    && !self.backend.server_resumes_agents(&terminal_id)
                     && let Some(input) =
                         notmux_terminal::agent_sessions::take_resume_input(&self.slot_id)
                 {
@@ -580,9 +581,11 @@ impl<D: ActionDispatch + Send + Sync> TerminalPane<D> {
                 // Restored panes take THIS path on backends without session
                 // persistence (terminal ids are cleared on load), so the
                 // agent auto-resume lives here too. A genuinely new split has
-                // a fresh slot id with no record and is a no-op.
+                // a fresh slot id with no record and is a no-op. The session
+                // server resumes its terminals itself.
                 if settings.auto_resume_agent_sessions
                     && !self.backend.is_remote()
+                    && !self.backend.server_resumes_agents(&terminal_id)
                     && let Some(input) =
                         notmux_terminal::agent_sessions::take_resume_input(&self.slot_id)
                 {
@@ -723,8 +726,8 @@ fn resolve_revival_cwd(
 /// terminal_id reset that workspace persistence performs on restart when
 /// no session backend is available.
 ///
-/// The bytes are pre-rendered ANSI from the previous session and feed the
-/// vte parser directly via `process_output` — the shell never sees them.
+/// The bytes are rendered ANSI lines from the previous session and feed the
+/// vte parser directly — the shell never sees them.
 fn replay_persisted_scrollback(
     project_id: &str,
     project_path: &str,
@@ -750,20 +753,16 @@ fn replay_persisted_scrollback_raw(
     match notmux_terminal::scrollback_snapshot::load(&dir, &key) {
         Some(snap) => {
             log::info!(
-                "Replaying scrollback for {} ({} bytes, original size={}x{}, from {})",
+                "Seeding scrollback for {} ({} bytes, captured at {}x{}, from {})",
                 key,
                 snap.bytes.len(),
                 snap.original_cols,
                 snap.original_rows,
                 dir.display()
             );
-            // Replay PTY bytes at their capture dimensions, matching VS Code's
-            // revive path. Commands like `ls` already formatted their output
-            // for that width; replaying into a narrower fresh grid causes the
-            // rightmost columns to wrap/shift.
-            if snap.original_cols >= 2 && snap.original_rows >= 2 {
-                terminal.resize_grid_only(snap.original_cols, snap.original_rows);
-            }
+            // The snapshot holds rendered, unwrapped lines (herdr's
+            // `seed_history_ansi`), so it is seeded at the terminal's current
+            // size and reflows like live output.
             terminal.restore_scrollback_with_initial_text(
                 &snap.bytes,
                 history_restored_banner(&snap.bytes),

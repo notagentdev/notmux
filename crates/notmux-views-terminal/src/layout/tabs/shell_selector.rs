@@ -38,14 +38,17 @@ impl<D: ActionDispatch + Send + Sync> LayoutContainer<D> {
         let ws = self.workspace.read(cx);
         let node = match self.get_layout(ws) {
             Some(LayoutNode::Tabs { children, .. }) => children.get(active_tab)?,
-            Some(node @ (LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. })) => {
-                node
-            }
+            Some(
+                node @ (LayoutNode::Terminal { .. }
+                | LayoutNode::Editor { .. }
+                | LayoutNode::Browser { .. }
+                | LayoutNode::Board { .. }),
+            ) => node,
             _ => return None,
         };
         match node {
             LayoutNode::Terminal { terminal_id, .. } => terminal_id.clone(),
-            LayoutNode::Editor { slot_id, .. } | LayoutNode::Browser { slot_id, .. } => {
+            LayoutNode::Editor { slot_id, .. } | LayoutNode::Browser { slot_id, .. } | LayoutNode::Board { slot_id } => {
                 Some(slot_id.clone())
             }
             _ => None,

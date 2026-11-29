@@ -15,7 +15,7 @@ use crate::textfield::{Edit, TextField};
 use crate::theme::{AgentStatus, Palette};
 use crate::{config, keys, ui};
 use anyhow::Result;
-use notmux_terminal::agent_sessions;
+use notmux_terminal::resources::ResourceUsage;
 use notmux_terminal::pty_server::client::local_command;
 use notmux_terminal::pty_server::{
     ClientEvent, ServerClient, SpawnSpec, SshLink, TermSize, TerminalInfo,
@@ -33,8 +33,14 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+pub(crate) mod board;
+pub(crate) mod git_panel;
+mod shared;
+
 pub(crate) const MESSAGE_TTL: Duration = Duration::from_secs(4);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
+/// notherdr's resource bar refresh.
+const RESOURCES_INTERVAL: Duration = Duration::from_secs(2);
 const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// Key under which the layout is stored on the server.
 const LAYOUT_KEY: &str = "tui";
@@ -101,26 +107,55 @@ pub(crate) struct Pane {
 /// Something clickable drawn in the last frame.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Hit {
+    /// A NotMux project row (open it).
+    Project(String),
     Workspace(usize),
     Agent(PaneRef),
-    Tab(usize),
-    NewTab,
+    /// A tab of a pane's strip (show it, or drag it) and the `+` behind the
+    /// tabs (a new tab in that stack).
+    StackTab(PaneRef),
+    StackNew(PaneRef),
     GotoRow(usize),
     MenuItem(usize),
+    /// A card of a board pane: column and row.
+    BoardCard(PaneRef, usize, usize),
+}
+
+/// Ask the outer terminal for a mouse pointer shape (OSC 22, a CSS cursor
+/// name; `default` restores the normal pointer).
+pub(crate) fn set_pointer(shape: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]22;{shape}\x1b\\");
+    let _ = out.flush();
+}
+
+/// A tab being dragged to another place (the app's drop zones).
+#[derive(Clone, Debug)]
+pub(crate) struct TabDrag {
+    pub(crate) pane: PaneRef,
+    /// Where the pointer is.
+    pub(crate) at: Position,
+    /// It moved since the press (else it was a click).
+    pub(crate) moved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Prompt {
     RenameWorkspace(usize),
-    RenameTab(usize, usize),
     RenamePane(PaneRef),
     NewWorktree,
+    /// A new ticket on a project's board (project id).
+    BoardAdd(String),
+    /// A planned ticket's title (project id, ticket id).
+    BoardRename(String, String),
+    /// A planned ticket's description (project id, ticket id).
+    BoardBody(String, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Confirm {
     ClosePane(PaneRef),
-    CloseTab(usize, usize),
     CloseWorkspace(usize),
 }
 
@@ -128,7 +163,6 @@ pub(crate) enum Confirm {
 pub(crate) enum MenuAction {
     /// Focus the pane (if any), then run the action.
     Run(Option<PaneRef>, Action),
-    RunOnTab(usize, Action),
     RunOnWorkspace(usize, Action),
     Theme(&'static str),
 }
@@ -172,6 +206,15 @@ pub(crate) enum Mode {
     Menu(Menu),
 }
 
+/// An entry of the sidebar's top list.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SpaceItem {
+    /// A NotMux project (its id).
+    Project(String),
+    /// A workspace of this client only.
+    Workspace(usize),
+}
+
 /// A terminal as the sidebar and the goto picker list it.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -198,7 +241,32 @@ pub(crate) struct View {
     pub(crate) hits: Vec<(Rect, Hit)>,
     pub(crate) panes_area: Rect,
     pub(crate) bordered: bool,
+    /// The sidebar's right edge (drag: width; double click: default).
+    pub(crate) sidebar_divider: Rect,
+    /// The rule between spaces and agents (drag: their shares).
+    pub(crate) section_divider: Rect,
+    /// The sidebar's body the two sections share.
+    pub(crate) sidebar_body: Rect,
+    /// The sidebar's `menu` launcher (notherdr's global menu).
+    pub(crate) menu_launcher: Rect,
+    /// The sidebar's `new` button (a new workspace).
+    pub(crate) new_launcher: Rect,
 }
+
+/// A drag of the sidebar chrome (notherdr's `ClientChromeDrag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChromeDrag {
+    SidebarWidth,
+    SidebarSection,
+}
+
+/// The title of notherdr's global menu (and how it is told apart).
+pub(crate) const GLOBAL_MENU: &str = "menu";
+
+/// The default share of the sidebar the spaces take.
+const SIDEBAR_SPLIT: f32 = 0.5;
+/// Two clicks on the sidebar edge within this reset its width (herdr).
+const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 
 /// The program name of a command line: the basename of its first word,
 /// skipping interpreters such as `node`.
@@ -271,24 +339,35 @@ pub struct App {
     events: Receiver<(usize, ClientEvent)>,
     /// Listings, with the time each was asked for.
     lists: Receiver<(usize, Instant, Vec<TerminalInfo>)>,
+    /// Resource usage answers per machine.
+    resource_answers: Receiver<(usize, Option<ResourceUsage>)>,
+    /// Each machine's last resource usage (`None`: not known).
+    pub(crate) resources: Vec<Option<ResourceUsage>>,
     /// Every terminal of every machine, in each server's start order.
     pub(crate) known: Vec<Vec<TerminalInfo>>,
     pub(crate) panes: HashMap<PaneRef, Pane>,
     pub(crate) layout: Layout,
     layout_changed: Option<Instant>,
     pub(crate) sidebar: bool,
+    /// notherdr's Git changes panel.
+    pub(crate) git_panel: git_panel::Panel,
     pub(crate) mode: Mode,
     pub(crate) message: Option<(String, Instant)>,
     exit: Option<Exit>,
-    /// Resume a recorded agent conversation in a restored local terminal
-    /// (the app's `auto_resume_agent_sessions` setting).
-    resume_agents: bool,
     pub(crate) keymap: Keymap,
     pub(crate) palette: Palette,
     pub(crate) config: config::Config,
     pub(crate) view: View,
     /// A split separator being dragged.
     drag: Option<SplitHandle>,
+    /// The sidebar edge or section rule being dragged.
+    chrome_drag: Option<ChromeDrag>,
+    /// The last click on the sidebar edge (a second one soon resets it).
+    last_divider_click: Option<Instant>,
+    /// The mouse pointer shape last asked of the outer terminal (OSC 22).
+    pointer: &'static str,
+    /// A tab being dragged.
+    pub(crate) tab_drag: Option<TabDrag>,
     /// The pane a mouse press went to (for drags and releases).
     mouse_target: Option<PaneRef>,
     /// A text selection being made with the mouse.
@@ -297,6 +376,10 @@ pub struct App {
     raw_status: HashMap<PaneRef, AgentStatus>,
     /// Agents that finished while not visible: shown as done until seen.
     pub(crate) unseen: HashSet<PaneRef>,
+    /// Agents whose turn ended (working or blocked → idle), as notherdr's
+    /// pending completions: the "Turn Complete" badge shows until a key or
+    /// a click goes into the pane, or the state changes again.
+    completions: HashSet<PaneRef>,
     /// Panes that asked for attention, latest last.
     pub(crate) notifications: Vec<PaneRef>,
     last_pane: Option<PaneRef>,
@@ -319,6 +402,17 @@ pub struct App {
     pub(crate) workspace_metadata: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     metadata_fetched: Option<Instant>,
     input_source: crate::inputsource::Switcher,
+    /// The NotMux app's projects (workspace.json).
+    pub(crate) projects: crate::projects::Projects,
+    projects_checked: Instant,
+    /// Per project, the app's terminals last mirrored: the app layout is
+    /// mirrored again only when it changes, so the TUI's own arrangement
+    /// (stacked, moved, added panes) stays otherwise.
+    mirrored: HashMap<String, std::collections::BTreeSet<PaneRef>>,
+    /// The arrangement the session server keeps (see `shared`).
+    shared: shared::Shared,
+    /// Board panes: the boards shown and their selection.
+    pub(crate) boards: board::Boards,
     /// The outer terminal's cell size in pixels (for Kitty images).
     cell: (u32, u32),
     /// Kitty images placed in the outer terminal.
@@ -373,7 +467,6 @@ impl App {
         initial_message: Option<String>,
         options: &crate::Options,
     ) -> Result<Self> {
-        let resume_agents = options.resume_agents;
         let (list_tx, lists) = std::sync::mpsc::channel();
         for (index, machine) in machines.iter().enumerate() {
             let client = machine.client.clone();
@@ -395,12 +488,33 @@ impl App {
                     }
                 })?;
         }
+        let (resource_tx, resource_answers) = std::sync::mpsc::channel();
+        for (index, machine) in machines.iter().enumerate() {
+            let client = machine.client.clone();
+            let tx = resource_tx.clone();
+            std::thread::Builder::new()
+                .name(format!("tui-resources-{index}"))
+                .spawn(move || {
+                    loop {
+                        let usage = if client.is_connected() {
+                            client.resources().ok()
+                        } else {
+                            None
+                        };
+                        if tx.send((index, usage)).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(RESOURCES_INTERVAL);
+                    }
+                })?;
+        }
         let known: Vec<Vec<TerminalInfo>> = machines
             .iter()
             .map(|m| m.client.list().unwrap_or_default())
             .collect();
         let down = vec![false; machines.len()];
-        let (config, problems) = config::Config::load(&options.config_dir);
+        let (mut config, problems) = config::Config::load(&options.config_dir);
+        config.app_theme = options.app_theme.clone();
         let (keymap, key_problems) = config.keymap();
         let mut notes: Vec<String> = initial_message.into_iter().collect();
         notes.extend(problems);
@@ -411,24 +525,32 @@ impl App {
             down,
             events,
             lists,
+            resource_answers,
+            // One entry per machine (`known` has one per machine as well).
+            resources: vec![None; known.len()],
             known,
             panes: HashMap::new(),
             layout: Layout::default(),
             layout_changed: None,
             sidebar: !config.ui.sidebar_start_collapsed,
+            git_panel: git_panel::Panel::default(),
             mode: Mode::Terminal,
             message: (!notes.is_empty()).then(|| (notes.join(" · "), Instant::now())),
             exit: None,
-            resume_agents,
             keymap,
             palette: config.palette(),
             config,
             view: View::default(),
             drag: None,
+            chrome_drag: None,
+            last_divider_click: None,
+            pointer: "default",
+            tab_drag: None,
             mouse_target: None,
             selecting: None,
             raw_status: HashMap::new(),
             unseen: HashSet::new(),
+            completions: HashSet::new(),
             notifications: Vec::new(),
             last_pane: None,
             git: GitWatcher::start(),
@@ -441,12 +563,42 @@ impl App {
             workspace_metadata: Default::default(),
             metadata_fetched: None,
             input_source: crate::inputsource::Switcher::default(),
+            projects: crate::projects::Projects::new(&options.config_dir),
+            projects_checked: Instant::now(),
+            mirrored: HashMap::new(),
+            shared: shared::Shared::default(),
+            boards: board::Boards::default(),
             cell: cell_size(),
             outer_images: crate::kitty::Outer::default(),
         };
         app.restore_layout();
+        if let Some(terminal) = &options.attach {
+            app.attach_to(terminal);
+        }
         app.seed_statuses();
         Ok(app)
+    }
+
+    /// `notmux agent attach`: show this local terminal focused and zoomed,
+    /// as a new tab when the layout does not have it.
+    fn attach_to(&mut self, terminal_id: &str) {
+        let Some(local) = self.machines.iter().find(|m| m.origin == Origin::Local).map(|m| m.name.clone()) else {
+            return;
+        };
+        let pane = PaneRef {
+            host: local,
+            id: terminal_id.to_string(),
+        };
+        if self.layout.locate(&pane).is_none() {
+            if !self.open(&pane) {
+                return;
+            }
+            self.layout.add_tab(pane.clone());
+        }
+        self.focus_pane(&pane);
+        if let Some(tab) = self.layout.active_tab_mut() {
+            tab.zoom = true;
+        }
     }
 
     pub fn mouse_capture(&self) -> bool {
@@ -474,6 +626,9 @@ impl App {
         if let Some(name) = self.layout.pane_name(pane) {
             return name.to_string();
         }
+        if self.is_board(pane) {
+            return "Board".into();
+        }
         self.info(pane).map(label).unwrap_or_else(|| "terminal".into())
     }
 
@@ -482,6 +637,9 @@ impl App {
     pub(crate) fn border_label(&self, pane: &PaneRef) -> String {
         if let Some(name) = self.layout.pane_name(pane) {
             return name.to_string();
+        }
+        if self.is_board(pane) {
+            return "Board".into();
         }
         let Some(info) = self.info(pane) else {
             return "terminal".into();
@@ -506,6 +664,20 @@ impl App {
         self.pane_label(&t.focus)
     }
 
+    /// The tab token of an agent row, as notherdr shows it: only when the
+    /// workspace has more than one tab or the tab has its own name. A
+    /// project's board tab does not count, and its "Terminals" tab name is
+    /// not an own name.
+    pub(crate) fn agent_tab_label(&self, workspace: usize, tab: usize) -> Option<String> {
+        let ws = self.layout.workspaces.get(workspace)?;
+        let is_board = |t: &crate::layout::Tab| board::board_tab_project(&t.focus.id).is_some();
+        let has_board = ws.tabs.iter().any(is_board);
+        let count = ws.tabs.iter().filter(|t| !is_board(t)).count();
+        let t = ws.tabs.get(tab)?;
+        let own_name = t.named && !(has_board && tab == 0 && t.name == board::TERMINALS_TAB);
+        (count > 1 || own_name).then(|| self.tab_label(workspace, tab))
+    }
+
     /// Bring back the saved layout, start terminals left over from a
     /// restart, and fall back to tabs for what runs (or a new shell).
     fn restore_layout(&mut self) {
@@ -523,6 +695,23 @@ impl App {
                     self.layout.remove_pane(&pane);
                 }
             }
+        }
+        // The server's arrangement of every project (worker panes the
+        // orchestration opened while this client was away included); the
+        // app's projects with terminals on this server come first.
+        self.fetch_shared();
+        self.sync_projects();
+        if let Some(first) = self
+            .projects
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                crate::projects::Row::Project(p) => self.layout.project_workspace(&p.id),
+                crate::projects::Row::Folder { .. } => None,
+            })
+            && self.layout.workspace().and_then(|w| w.project.as_ref()).is_none()
+        {
+            self.layout.active = first;
         }
         if self.layout.workspaces.is_empty() {
             let candidates: Vec<PaneRef> = self
@@ -545,7 +734,285 @@ impl App {
         if self.layout.workspaces.is_empty() {
             self.new_workspace();
         }
+        // This client's own workspaces here: kept by the server from now on.
+        self.share_own_workspaces();
         self.layout_changed = Some(Instant::now());
+    }
+
+    /// Mirror the NotMux app's projects: a project whose terminals run on
+    /// this machine's server gets a workspace with the app's layout of them
+    /// (re-built when the app's layout changes); the app's terminal names
+    /// carry over; workspaces of removed projects go (their terminals keep
+    /// running).
+    fn sync_projects(&mut self) {
+        let Some(local) = self.machines.iter().position(|m| m.origin == Origin::Local) else {
+            return;
+        };
+        let host = self.machines[local].name.clone();
+        let live: HashSet<String> = self
+            .known
+            .get(local)
+            .map(|list| {
+                list.iter()
+                    .filter(|t| !t.exited && !t.dormant)
+                    .map(|t| t.terminal_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut changed = false;
+        let mut projects: Vec<crate::projects::Project> = self
+            .projects
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::projects::Row::Project(p) => Some(p.clone()),
+                crate::projects::Row::Folder { .. } => None,
+            })
+            .collect();
+        // The server's arrangement wins: its tree and pane names; an app
+        // project the server lacks gets the app's saved tree once.
+        for p in &mut projects {
+            match self.shared.projects.get(&p.id) {
+                Some(s) => {
+                    p.layout = s.layout.clone();
+                    p.terminal_names = s.terminal_names.clone();
+                }
+                None => {
+                    let p = p.clone();
+                    self.seed_project(&p);
+                }
+            }
+        }
+        // This client's own workspaces kept by the server.
+        let app_ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
+        for s in self.shared.projects.values() {
+            if s.id.starts_with(shared::OWN_PREFIX) && !app_ids.contains(&s.id) {
+                projects.push(crate::projects::Project::from_shared(s));
+            }
+        }
+        for p in &projects {
+            let revision = self.shared.projects.get(&p.id).map(|s| s.revision);
+            for (id, name) in &p.terminal_names {
+                let key = PaneRef {
+                    host: host.clone(),
+                    id: id.clone(),
+                }
+                .key();
+                if self.layout.pane_names.get(&key) != Some(name) && live.contains(id) {
+                    self.layout.pane_names.insert(key, name.clone());
+                    changed = true;
+                }
+            }
+            let tabs = p
+                .layout
+                .as_ref()
+                .map(|l| crate::projects::tabs(l, &host, &|id| live.contains(id)))
+                .unwrap_or_default();
+            let wanted: std::collections::BTreeSet<PaneRef> =
+                tabs.iter().flat_map(|t| t.root.panes()).collect();
+            let existing = self.layout.project_workspace(&p.id);
+            if wanted.is_empty() {
+                if let Some(w) = existing {
+                    let ws = &mut self.layout.workspaces[w];
+                    ws.name = p.name.clone();
+                    ws.cwd = Some(p.path.clone());
+                }
+                continue;
+            }
+            let current: std::collections::BTreeSet<PaneRef> = existing
+                .map(|w| self.layout.workspaces[w].panes().into_iter().collect())
+                .unwrap_or_default();
+            // An app project shows its board as a second tab, this client's
+            // own (the server's tree never holds it).
+            let board_tab = (!p.id.starts_with(shared::OWN_PREFIX)).then(|| board::board_tab_pane(&host, &p.id));
+            let board_missing = board_tab.as_ref().is_some_and(|b| !current.contains(b));
+            // A tree from the server is shown again when it changed (a new
+            // revision) or more of its terminals run now. Without the
+            // server's tree: an unchanged app layout, or (after a restart) a
+            // saved workspace already holding all its terminals, keeps the
+            // TUI's arrangement.
+            let unchanged = match revision {
+                Some(revision) => {
+                    existing.is_some()
+                        && self.shared.mirrored.get(&p.id) == Some(&revision)
+                        && self.mirrored.get(&p.id) == Some(&wanted)
+                }
+                None => match self.mirrored.get(&p.id) {
+                    Some(last) => *last == wanted && existing.is_some(),
+                    None => existing.is_some() && wanted.is_subset(&current),
+                },
+            };
+            if unchanged && !board_missing {
+                self.mirrored.insert(p.id.clone(), wanted);
+                continue;
+            }
+            self.mirrored.insert(p.id.clone(), wanted.clone());
+            if let Some(revision) = revision {
+                self.shared.mirrored.insert(p.id.clone(), revision);
+            }
+            // The pane focused here stays focused when it is still shown.
+            let kept_focus = existing
+                .and_then(|w| self.layout.workspaces[w].tabs.first())
+                .map(|t| t.focus.clone());
+            let mut tabs: Vec<crate::layout::Tab> = tabs
+                .into_iter()
+                .filter_map(|mut tab| {
+                    let root = tab.root.clone().retain(&|pane| self.panes.contains_key(pane) || self.open_check(pane))?;
+                    tab.focus = root.panes().into_iter().next()?;
+                    tab.root = root;
+                    Some(tab)
+                })
+                .collect();
+            if tabs.is_empty() {
+                continue;
+            }
+            if let Some(tab) = tabs.first_mut() {
+                if revision.is_none() {
+                    // Panes the TUI added to this project stay, stacked onto
+                    // the mirrored layout's focused pane.
+                    for pane in current.iter().filter(|p| !wanted.contains(*p) && self.panes.contains_key(*p)) {
+                        let focus = tab.focus.clone();
+                        tab.root.stack_onto(&focus, pane.clone());
+                    }
+                    let focus = tab.focus.clone();
+                    tab.root.reveal(&focus);
+                } else {
+                    // The server's tree as it is: its shown tabs; the focus
+                    // stays, else the shared focus, else the first pane.
+                    let shared_focus = self
+                        .shared
+                        .focus
+                        .as_ref()
+                        .filter(|f| f.project_id == p.id)
+                        .and_then(|f| f.pane.clone())
+                        .map(|id| PaneRef { host: host.clone(), id });
+                    let shown = |root: &Node, f: &PaneRef| {
+                        root.leaf_of(f).is_some_and(|(panes, active)| panes.get(active) == Some(f))
+                    };
+                    let focus = [kept_focus, shared_focus]
+                        .into_iter()
+                        .flatten()
+                        .find(|f| shown(&tab.root, f))
+                        .or_else(|| tab.root.panes().into_iter().find(|f| shown(&tab.root, f)));
+                    if let Some(focus) = focus {
+                        tab.focus = focus;
+                    }
+                }
+            }
+            for pane in tabs.iter().flat_map(|t| t.root.panes()) {
+                if !self.panes.contains_key(&pane) {
+                    self.open(&pane);
+                }
+            }
+            if let Some(board) = board_tab {
+                if let Some(tab) = tabs.first_mut() {
+                    tab.name = board::TERMINALS_TAB.into();
+                    tab.named = true;
+                }
+                tabs.push(crate::layout::Tab {
+                    name: board::BOARD_TAB.into(),
+                    named: true,
+                    root: Node::leaf(board.clone()),
+                    focus: board,
+                    zoom: false,
+                });
+            }
+            match existing {
+                Some(w) => {
+                    let ws = &mut self.layout.workspaces[w];
+                    let zoom = ws.tabs.first().is_some_and(|t| t.zoom);
+                    ws.active = ws.active.min(tabs.len() - 1);
+                    ws.tabs = tabs;
+                    if let Some(tab) = ws.tabs.first_mut() {
+                        tab.zoom = zoom && revision.is_some();
+                    }
+                    if !p.name.is_empty() {
+                        ws.name = p.name.clone();
+                    }
+                    if !p.path.is_empty() {
+                        ws.cwd = Some(p.path.clone());
+                    }
+                }
+                None => {
+                    self.layout.add_project_workspace(&p.id, &p.name, &p.path, tabs);
+                }
+            }
+            changed = true;
+        }
+        let ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
+        let before = self.layout.workspaces.len();
+        let active_project = self.layout.workspace().and_then(|w| w.project.clone());
+        self.layout
+            .workspaces
+            .retain(|w| w.project.as_ref().is_none_or(|id| ids.contains(id)));
+        if self.layout.workspaces.len() != before {
+            self.layout.active = active_project
+                .and_then(|id| self.layout.project_workspace(&id))
+                .unwrap_or(0)
+                .min(self.layout.workspaces.len().saturating_sub(1));
+            changed = true;
+        }
+        if changed {
+            self.layout_changed();
+        }
+    }
+
+    /// Whether a pane of the project mirror can be attached (running here).
+    fn open_check(&self, pane: &PaneRef) -> bool {
+        self.is_board(pane) || self.info(pane).is_some_and(|i| !i.exited && !i.dormant)
+    }
+
+    /// Open a NotMux project: its workspace, or a new one with a shell in
+    /// the project's directory.
+    pub(crate) fn activate_project(&mut self, id: &str) {
+        if let Some(w) = self.layout.project_workspace(id) {
+            self.switch_workspace(w);
+            return;
+        }
+        let Some(project) = self.projects.project(id).cloned() else {
+            return;
+        };
+        let Some(local) = self.machines.iter().position(|m| m.origin == Origin::Local) else {
+            self.say("projects open on this machine");
+            return;
+        };
+        self.new_workspace_in(local, Some(project.path.clone()));
+        if let Some(ws) = self.layout.workspace_mut() {
+            ws.project = Some(project.id.clone());
+            ws.name = project.name.clone();
+            ws.named = true;
+        }
+        self.layout_changed();
+    }
+
+    /// What the sidebar's top list offers, in order: the app's projects,
+    /// then this client's own workspaces.
+    pub(crate) fn space_items(&self) -> Vec<SpaceItem> {
+        let mut items: Vec<SpaceItem> = self
+            .projects
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::projects::Row::Project(p) => Some(SpaceItem::Project(p.id.clone())),
+                crate::projects::Row::Folder { .. } => None,
+            })
+            .collect();
+        items.extend(
+            self.layout
+                .workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.project.is_none())
+                .map(|(i, _)| SpaceItem::Workspace(i)),
+        );
+        items
+    }
+
+    fn activate_item(&mut self, item: &SpaceItem) {
+        match item {
+            SpaceItem::Project(id) => self.activate_project(id),
+            SpaceItem::Workspace(w) => self.switch_workspace(*w),
+        }
     }
 
     /// Every terminal of every machine, except the one this client runs in.
@@ -565,7 +1032,7 @@ impl App {
     /// Make sure the terminal is attached and emulated here; a restorable
     /// one is started again. `false` when that is not possible.
     fn open(&mut self, pane: &PaneRef) -> bool {
-        if self.panes.contains_key(pane) {
+        if self.panes.contains_key(pane) || self.is_board(pane) {
             return true;
         }
         let Some(index) = self.machine_index(&pane.host) else {
@@ -616,17 +1083,10 @@ impl App {
             },
         };
         let client = self.machines[index].client.clone();
-        let revived = client.spawn(&info.terminal_id, spec, false, info.size)?;
-        // The agent hooks recorded this terminal's conversation under its id
-        // (the agent-session store lives on this machine, so local only);
-        // a live agent process or an intentional exit yields nothing.
-        if self.resume_agents
-            && self.machines[index].origin == Origin::Local
-            && let Some(input) = agent_sessions::take_resume_input(&info.terminal_id)
-        {
-            client.send_input(&info.terminal_id, input.as_bytes());
-        }
-        Ok(revived)
+        // The server resumes the terminal's recorded agent conversation
+        // itself when it restarts a restorable terminal (on every machine),
+        // so nothing is typed here.
+        client.spawn(&info.terminal_id, spec, false, info.size)
     }
 
     fn add_pane(
@@ -668,6 +1128,65 @@ impl App {
 
     fn layout_changed(&mut self) {
         self.layout_changed = Some(Instant::now());
+    }
+
+    /// The sidebar width: the dragged one, else `ui.sidebar_width`, within
+    /// `ui.sidebar_min_width`..`ui.sidebar_max_width`.
+    pub(crate) fn sidebar_width(&self) -> u16 {
+        let ui = &self.config.ui;
+        self.layout
+            .sidebar_width
+            .unwrap_or(ui.sidebar_width)
+            .clamp(ui.sidebar_min_width, ui.sidebar_max_width)
+    }
+
+    /// The share of the sidebar the spaces take.
+    pub(crate) fn sidebar_split(&self) -> f32 {
+        self.layout.sidebar_split.unwrap_or(SIDEBAR_SPLIT).clamp(0.1, 0.9)
+    }
+
+    /// A press on the sidebar chrome: its edge (drag the width; a double
+    /// click restores the default) or the section rule. False elsewhere.
+    fn chrome_press(&mut self, at: Position) -> bool {
+        if self.view.sidebar_divider.contains(at) {
+            let now = Instant::now();
+            let double = self.last_divider_click.is_some_and(|last| now.duration_since(last) <= DOUBLE_CLICK);
+            self.last_divider_click = Some(now);
+            if double {
+                self.layout.sidebar_width = None;
+                self.layout_changed();
+            } else {
+                self.chrome_drag = Some(ChromeDrag::SidebarWidth);
+                self.chrome_drag_to(at);
+            }
+            return true;
+        }
+        if self.view.section_divider.contains(at) {
+            self.chrome_drag = Some(ChromeDrag::SidebarSection);
+            self.chrome_drag_to(at);
+            return true;
+        }
+        false
+    }
+
+    /// Follow a chrome drag (herdr's `set_sidebar_width_from_column` and
+    /// `set_sidebar_section_from_row`).
+    fn chrome_drag_to(&mut self, at: Position) {
+        match self.chrome_drag {
+            Some(ChromeDrag::SidebarWidth) => {
+                let ui = &self.config.ui;
+                let width = at.x.saturating_add(1).clamp(ui.sidebar_min_width, ui.sidebar_max_width);
+                self.layout.sidebar_width = Some(width);
+            }
+            Some(ChromeDrag::SidebarSection) => {
+                let body = self.view.sidebar_body;
+                if body.height > 0 {
+                    let ratio = f32::from(at.y.saturating_sub(body.y)) / f32::from(body.height);
+                    self.layout.sidebar_split = Some(ratio.clamp(0.1, 0.9));
+                }
+            }
+            None => {}
+        }
     }
 
     pub(crate) fn focused(&self) -> Option<PaneRef> {
@@ -758,6 +1277,12 @@ impl App {
     }
 
     fn new_tab(&mut self) {
+        if let Some(focus) = self.focused()
+            && self.backed(&focus).is_some()
+        {
+            self.tab_shared(&focus);
+            return;
+        }
         let index = self.current_machine();
         let cwd = self.new_terminal_cwd(index);
         let size = self.full_size();
@@ -771,16 +1296,16 @@ impl App {
     /// A new tab the user asked for: ask for its name
     /// (`ui.prompt_new_tab_name`; Esc keeps the default).
     fn new_tab_asked(&mut self) {
-        let before = self.layout.workspace().map(|w| w.tabs.len());
+        let before = self.focused();
         self.new_tab();
-        if self.config.ui.prompt_new_tab_name && self.layout.workspace().map(|w| w.tabs.len()) != before {
-            let w = self.layout.active;
-            if let Some(ws) = self.layout.workspaces.get(w) {
-                self.mode = Mode::Prompt {
-                    purpose: Prompt::RenameTab(w, ws.active),
-                    field: TextField::with_text(&ws.tabs[ws.active].name),
-                };
-            }
+        if self.config.ui.prompt_new_tab_name
+            && let Some(pane) = self.focused()
+            && Some(&pane) != before.as_ref()
+        {
+            self.mode = Mode::Prompt {
+                field: TextField::with_text(&self.pane_label(&pane)),
+                purpose: Prompt::RenamePane(pane),
+            };
         }
     }
 
@@ -814,6 +1339,9 @@ impl App {
             let local = self.machines.get(index).is_some_and(|m| m.origin == Origin::Local);
             self.layout.add_workspace(cwd.filter(|_| local), pane);
             self.layout_changed();
+            if local {
+                self.share_own_workspaces();
+            }
         }
     }
 
@@ -822,6 +1350,10 @@ impl App {
             self.new_tab();
             return;
         };
+        if self.backed(&focus).is_some() {
+            self.split_shared(&focus, vertical);
+            return;
+        }
         let current = self
             .view
             .panes
@@ -860,8 +1392,17 @@ impl App {
         let mut last_draw = Instant::now();
         loop {
             dirty |= self.drain_events();
+            self.share_focus();
             dirty |= self.drain_lists();
+            dirty |= self.drain_resources();
             dirty |= self.deliver_notices();
+            dirty |= self.tick_git_panel();
+            if self.projects_checked.elapsed() >= Duration::from_secs(2) {
+                self.projects_checked = Instant::now();
+                self.projects.refresh();
+                self.sync_projects();
+                dirty = true;
+            }
             if event::poll(Duration::from_millis(16))? {
                 loop {
                     let event = event::read()?;
@@ -871,6 +1412,14 @@ impl App {
                         break;
                     }
                 }
+            }
+            // SIGTERM / SIGHUP / SIGINT (a kill, the window closed) or a tty
+            // that hung up without a signal: leave like a detach, so the
+            // terminal is restored and the layout saved.
+            if self.exit.is_none()
+                && (crate::signals::requested() || crate::signals::terminal_hung_up())
+            {
+                self.exit = Some(Exit::Detached);
             }
             if let Some(exit) = self.exit.take() {
                 self.save_layout();
@@ -967,9 +1516,18 @@ impl App {
                         pane.size = size;
                     }
                 }
+                ClientEvent::Extension { body } => {
+                    if !self.on_layout_event(index, &body) {
+                        self.on_orchestration_event(index, &body);
+                    }
+                }
                 ClientEvent::Reconnected => {
                     if let Some(down) = self.down.get_mut(index) {
                         *down = false;
+                    }
+                    if Some(index) == self.local_index() {
+                        self.fetch_shared();
+                        self.sync_projects();
                     }
                     for pane in self.panes.iter_mut().filter(|(p, _)| self.machines[index].name == p.host) {
                         pane.1.lost = false;
@@ -990,6 +1548,27 @@ impl App {
             }
         }
         changed
+    }
+
+    /// An event of a server's agent orchestration. The server places worker
+    /// panes in the project's tree; it arrives as a layout event.
+    fn on_orchestration_event(&mut self, index: usize, body: &str) {
+        use notmux_core::orchestration::OrchestrationEvent;
+        match serde_json::from_str::<OrchestrationEvent>(body) {
+            Ok(OrchestrationEvent::PaneInserted { .. }) => {}
+            // `notmux agent focus`: show and focus that terminal here.
+            Ok(OrchestrationEvent::Focus { terminal_id }) => {
+                if let Some(pane) = self.pane_ref(index, &terminal_id)
+                    && self.layout.locate(&pane).is_some()
+                {
+                    self.focus_pane(&pane);
+                }
+            }
+            Ok(OrchestrationEvent::Run { view }) => self.board_changed(&view.run.project_id),
+            Ok(OrchestrationEvent::Board { project_id }) => self.board_changed(&project_id),
+            Ok(OrchestrationEvent::PaneRemoved { .. }) => {}
+            Err(e) => log::debug!("tui: unknown orchestration event: {e}"),
+        }
     }
 
     fn on_exit(&mut self, index: usize, terminal_id: &str, exit_code: Option<u32>) {
@@ -1013,6 +1592,9 @@ impl App {
             return;
         }
         let name = self.pane_label(&pane);
+        if let Some(project) = self.backed(&pane) {
+            self.exited_shared(&pane, &project);
+        }
         self.panes.remove(&pane);
         self.machines[index].client.forget(terminal_id);
         if let Some(list) = self.known.get_mut(index) {
@@ -1030,6 +1612,29 @@ impl App {
 
     /// Merge the periodic listings: agent states, programs, directories;
     /// terminals killed elsewhere leave the layout.
+    fn drain_resources(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((index, usage)) = self.resource_answers.try_recv() {
+            if let Some(slot) = self.resources.get_mut(index)
+                && *slot != usage
+            {
+                *slot = usage;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The resource usage of the focused terminal's machine, while it is
+    /// connected (the status bar).
+    pub(crate) fn current_resources(&self) -> Option<&ResourceUsage> {
+        let index = self.current_machine();
+        if self.down.get(index).copied().unwrap_or(true) {
+            return None;
+        }
+        self.resources.get(index)?.as_ref()
+    }
+
     fn drain_lists(&mut self) -> bool {
         let mut changed = false;
         while let Ok((index, asked, mut list)) = self.lists.try_recv() {
@@ -1115,6 +1720,7 @@ impl App {
         for (pane, info) in self.all_known() {
             if info.agent_kind.is_none() {
                 self.raw_status.remove(&pane);
+                self.completions.remove(&pane);
                 continue;
             }
             let raw = info
@@ -1125,6 +1731,13 @@ impl App {
             let previous = self.raw_status.insert(pane.clone(), raw);
             let visible = self.is_visible(&pane);
             let finished = matches!(raw, AgentStatus::Idle | AgentStatus::Done);
+            // Idle and done are both a finished turn: a move between them
+            // keeps the badge.
+            if !finished {
+                self.completions.remove(&pane);
+            } else if matches!(previous, Some(AgentStatus::Working | AgentStatus::Blocked)) {
+                self.completions.insert(pane.clone());
+            }
             match previous {
                 Some(AgentStatus::Working | AgentStatus::Blocked) if finished && !visible => {
                     self.unseen.insert(pane.clone());
@@ -1271,11 +1884,20 @@ impl App {
         }
     }
 
-    /// The directories of local workspaces, for the git watcher.
+    /// The directories of local workspaces and the app's projects (their
+    /// branch line in the sidebar), for the git watcher.
     fn watch_git(&self) {
-        let dirs: Vec<String> = (0..self.layout.workspaces.len())
+        let mut dirs: Vec<String> = (0..self.layout.workspaces.len())
             .filter_map(|w| self.workspace_dir(w))
             .collect();
+        for row in &self.projects.rows {
+            if let crate::projects::Row::Project(project) = row
+                && !project.path.is_empty()
+                && !dirs.contains(&project.path)
+            {
+                dirs.push(project.path.clone());
+            }
+        }
         self.git.watch(dirs);
     }
 
@@ -1314,19 +1936,27 @@ impl App {
         })
     }
 
+    /// notherdr's attention badge of a pane: "Needs input" while the agent
+    /// is blocked, "Turn Complete" until the finished turn is acknowledged.
+    pub(crate) fn badge(&self, pane: &PaneRef) -> Option<AgentStatus> {
+        if self.raw_status.get(pane) == Some(&AgentStatus::Blocked) {
+            Some(AgentStatus::Blocked)
+        } else if self.completions.contains(pane) {
+            Some(AgentStatus::Done)
+        } else {
+            None
+        }
+    }
+
+    /// A key or click went into the pane: its finished turn is seen.
+    pub(crate) fn acknowledge(&mut self, pane: &PaneRef) {
+        self.completions.remove(pane);
+    }
+
     /// The most urgent agent state in a workspace.
     pub(crate) fn workspace_status(&self, workspace: usize) -> Option<AgentStatus> {
         let ws = self.layout.workspaces.get(workspace)?;
         ws.panes()
-            .iter()
-            .filter_map(|p| self.info(p).and_then(|i| self.status_of(p, i)))
-            .max()
-    }
-
-    pub(crate) fn tab_status(&self, workspace: usize, tab: usize) -> Option<AgentStatus> {
-        let t = self.layout.workspaces.get(workspace)?.tabs.get(tab)?;
-        t.root
-            .panes()
             .iter()
             .filter_map(|p| self.info(p).and_then(|i| self.status_of(p, i)))
             .max()
@@ -1430,6 +2060,7 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
+            Event::Paste(text) if self.git_paste(&text) => {}
             Event::Paste(text) => self.paste(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             _ => {}
@@ -1464,8 +2095,12 @@ impl App {
             Mode::Goto(goto) if goto.searching => goto.query.insert_str(text),
             Mode::Help { filter, typing: true, .. } => filter.insert_str(text),
             Mode::Terminal | Mode::Prefix => {
-                if let Some((_, pane)) = self.focused_pane() {
+                let pasted = self.focused_pane().map(|(pane_ref, pane)| {
                     pane.term.send_paste(text);
+                    pane_ref.clone()
+                });
+                if let Some(pane_ref) = pasted {
+                    self.completions.remove(&pane_ref);
                 }
             }
             _ => {}
@@ -1491,9 +2126,13 @@ impl App {
                 } else if let Some(action) = self.keymap.direct(&key) {
                     self.do_action(action);
                     return;
+                } else if self.git_key(&key) {
+                    // The Git panel has the focus (notherdr's `git_key`).
+                    std::mem::replace(&mut self.mode, Mode::Terminal)
                 } else {
                     self.send_key(&key);
-                    Mode::Terminal
+                    // A board pane may have opened a prompt.
+                    std::mem::replace(&mut self.mode, Mode::Terminal)
                 }
             }
             Mode::Prefix => {
@@ -1532,6 +2171,12 @@ impl App {
     }
 
     fn send_key(&mut self, key: &KeyEvent) {
+        if let Some(focus) = self.focused()
+            && self.is_board(&focus)
+        {
+            self.board_key(&focus, key);
+            return;
+        }
         let Some((pane_ref, pane)) = self.focused_pane() else {
             return;
         };
@@ -1545,6 +2190,8 @@ impl App {
             pane.term.scroll_to_bottom();
             pane.term.clear_selection();
             self.machines[index].client.send_input(&pane_ref.id, &bytes);
+            let pane_ref = pane_ref.clone();
+            self.completions.remove(&pane_ref);
         }
     }
 
@@ -1558,9 +2205,19 @@ impl App {
         if self.focused().as_ref() == Some(pane) && self.layout.locate(pane).is_some() {
             return;
         }
+        // A hidden tab of a shared stack: the server shows it everywhere.
+        let hidden = self.layout.locate(pane).is_some_and(|(w, t)| {
+            self.layout.workspaces[w].tabs[t]
+                .root
+                .leaf_of(pane)
+                .is_some_and(|(panes, active)| panes.get(active) != Some(pane))
+        });
         self.remember_focus();
         if self.layout.focus(pane) {
             self.layout_changed();
+        }
+        if hidden && self.backed(pane).is_some() {
+            let _ = self.pane_op(notmux_layout::shared::PaneOp::Focus { pane: pane.id.clone() });
         }
     }
 
@@ -1598,6 +2255,13 @@ impl App {
         let Some(other) = neighbor(&placed, &focus, direction) else {
             return;
         };
+        if self.backed(&focus).is_some() {
+            let _ = self.pane_op(notmux_layout::shared::PaneOp::Swap {
+                pane: focus.id.clone(),
+                target: other.id.clone(),
+            });
+            return;
+        }
         if let Some(tab) = self.layout.active_tab_mut() {
             tab.root.swap(&focus, &other);
         }
@@ -1608,6 +2272,10 @@ impl App {
         let Some(focus) = self.focused() else {
             return;
         };
+        if self.backed(&focus).is_some() {
+            self.resize_shared(&focus, direction);
+            return;
+        }
         let delta = match direction {
             Direction::Left | Direction::Up => -RESIZE_STEP,
             Direction::Right | Direction::Down => RESIZE_STEP,
@@ -1626,41 +2294,56 @@ impl App {
         }
     }
 
+    /// Show tab `index` of the focused pane's stack (tabs are stacked panes;
+    /// there is no tab bar above the panes).
     fn switch_tab(&mut self, index: usize) {
-        let changed = match self.layout.workspace_mut() {
-            Some(ws) if index < ws.tabs.len() && ws.active != index => {
-                ws.active = index;
-                true
-            }
-            _ => false,
-        };
-        if changed {
-            self.layout_changed();
+        if let Some((panes, active)) = self.layout.focused_stack()
+            && index != active
+            && let Some(pane) = panes.get(index).cloned()
+        {
+            self.focus_pane(&pane);
         }
     }
 
     fn step_tab(&mut self, forward: bool) {
-        let Some(ws) = self.layout.workspace() else {
+        let Some((panes, active)) = self.layout.focused_stack() else {
             return;
         };
-        let n = ws.tabs.len();
-        if n == 0 {
-            return;
+        let n = panes.len();
+        if n > 1 {
+            let next = if forward { (active + 1) % n } else { (active + n - 1) % n };
+            self.switch_tab(next);
         }
-        let next = if forward { (ws.active + 1) % n } else { (ws.active + n - 1) % n };
-        self.switch_tab(next);
     }
 
     fn move_tab(&mut self, forward: bool) {
-        let Some(ws) = self.layout.workspace_mut() else {
+        let Some(focus) = self.focused() else {
             return;
         };
-        let n = ws.tabs.len();
-        let from = ws.active;
-        let to = if forward { from + 1 } else { from.wrapping_sub(1) };
-        if to < n {
-            ws.tabs.swap(from, to);
-            ws.active = to;
+        if self.backed(&focus).is_some() {
+            // Reordering is a move onto a neighbouring tab (it lands after
+            // its target).
+            let Some((panes, index)) = self.layout.focused_stack() else {
+                return;
+            };
+            let (pane, target) = match (forward, index) {
+                (true, i) if i + 1 < panes.len() => (focus.clone(), panes[i + 1].clone()),
+                (false, i) if i >= 2 => (focus.clone(), panes[i - 2].clone()),
+                (false, 1) => (panes[0].clone(), focus.clone()),
+                _ => return,
+            };
+            let _ = self.pane_op(notmux_layout::shared::PaneOp::Move {
+                pane: pane.id,
+                target: target.id,
+                zone: notmux_layout::shared::Zone::Stack,
+            });
+            return;
+        }
+        let moved = self
+            .layout
+            .active_tab_mut()
+            .is_some_and(|tab| tab.root.reorder(&focus, forward));
+        if moved {
             self.layout_changed();
         }
     }
@@ -1682,9 +2365,18 @@ impl App {
     }
 
     fn kill(&mut self, pane: &PaneRef) {
+        // Closing a board tab only leaves it (it has no terminal).
+        if board::board_tab_project(&pane.id).is_some() {
+            self.leave_board_tab(pane);
+            return;
+        }
         let Some(index) = self.machine_index(&pane.host) else {
             return;
         };
+        if let Some(project) = self.backed(pane) {
+            self.close_shared(pane, &project);
+            return;
+        }
         self.machines[index].client.kill(&pane.id);
         self.panes.remove(pane);
         if let Some(list) = self.known.get_mut(index) {
@@ -1707,11 +2399,6 @@ impl App {
     fn confirmed(&mut self, confirm: Confirm) {
         match confirm {
             Confirm::ClosePane(pane) => self.kill(&pane),
-            Confirm::CloseTab(w, t) => {
-                for pane in self.layout.close_tab(w, t) {
-                    self.kill(&pane);
-                }
-            }
             Confirm::CloseWorkspace(w) => {
                 for pane in self.layout.close_workspace(w) {
                     self.kill(&pane);
@@ -1760,9 +2447,17 @@ impl App {
                 }
             }
             Action::WorkspacePicker => {
-                self.mode = Mode::Navigate {
-                    cursor: self.layout.active,
-                }
+                let active = self.layout.active;
+                let project = self.layout.workspace().and_then(|w| w.project.clone());
+                let cursor = self
+                    .space_items()
+                    .iter()
+                    .position(|item| match item {
+                        SpaceItem::Project(id) => project.as_ref() == Some(id),
+                        SpaceItem::Workspace(w) => *w == active,
+                    })
+                    .unwrap_or(0);
+                self.mode = Mode::Navigate { cursor }
             }
             Action::Goto => {
                 let mut goto = Goto::default();
@@ -1799,31 +2494,16 @@ impl App {
                 }
             }
             Action::NewTab => self.new_tab_asked(),
-            Action::RenameTab => {
-                let w = self.layout.active;
-                if let Some(ws) = self.layout.workspaces.get(w) {
-                    let t = ws.active;
-                    self.mode = Mode::Prompt {
-                        purpose: Prompt::RenameTab(w, t),
-                        field: TextField::with_text(&self.tab_label(w, t)),
-                    };
-                }
-            }
+            // A tab is a stacked pane: renaming or closing a tab is renaming
+            // or closing that pane.
+            Action::RenameTab => self.do_action(Action::RenamePane),
             Action::PreviousTab => self.step_tab(false),
             Action::NextTab => self.step_tab(true),
             Action::MoveTabPrevious => self.move_tab(false),
             Action::MoveTabNext => self.move_tab(true),
             Action::SwitchTab(n) => self.switch_tab(usize::from(n).saturating_sub(1)),
             Action::SwitchWorkspace(n) => self.switch_workspace(usize::from(n).saturating_sub(1)),
-            Action::CloseTab => {
-                let w = self.layout.active;
-                if let Some(ws) = self.layout.workspaces.get(w) {
-                    let t = ws.active;
-                    let n = ws.tabs.get(t).map(|t| t.root.panes().len()).unwrap_or(0);
-                    let question = format!("close tab {} and kill its {n} terminal(s)? y to confirm", self.tab_label(w, t));
-                    self.ask(Confirm::CloseTab(w, t), question);
-                }
-            }
+            Action::CloseTab => self.do_action(Action::ClosePane),
             Action::RenamePane => {
                 if let Some(focus) = self.focused() {
                     self.mode = Mode::Prompt {
@@ -1888,12 +2568,15 @@ impl App {
             Action::ResizePaneUp => self.resize_focused(Direction::Up),
             Action::ResizePaneRight => self.resize_focused(Direction::Right),
             Action::ToggleSidebar => self.sidebar = !self.sidebar,
+            Action::OpenBoard => self.open_board(),
+            Action::ToggleGitPanel => self.toggle_git_panel(),
             Action::Command(index) => self.run_command(index),
         }
     }
 
     fn navigate_key(&mut self, key: KeyEvent, cursor: usize) {
-        let n = self.layout.workspaces.len().max(1);
+        let items = self.space_items();
+        let n = items.len().max(1);
         let ctrl_bracket = key.code == KeyCode::Char('[') && key.modifiers.contains(KeyModifiers::CONTROL);
         self.mode = match key.code {
             KeyCode::Esc => Mode::Terminal,
@@ -1905,11 +2588,15 @@ impl App {
                 cursor: (cursor + 1) % n,
             },
             KeyCode::Enter => {
-                self.switch_workspace(cursor);
+                if let Some(item) = items.get(cursor) {
+                    self.activate_item(item);
+                }
                 Mode::Terminal
             }
             KeyCode::Char(c @ '1'..='9') => {
-                self.switch_workspace(usize::from(c as u8 - b'1'));
+                if let Some(item) = items.get(usize::from(c as u8 - b'1')) {
+                    self.activate_item(item);
+                }
                 Mode::Terminal
             }
             KeyCode::Char('h') | KeyCode::Left => {
@@ -2157,14 +2844,6 @@ impl App {
                     ws.named = true;
                 }
             }
-            Prompt::RenameTab(w, t) => {
-                if let Some(tab) = self.layout.workspaces.get_mut(w).and_then(|ws| ws.tabs.get_mut(t)) {
-                    tab.named = !text.is_empty();
-                    if !text.is_empty() {
-                        tab.name = text;
-                    }
-                }
-            }
             Prompt::RenamePane(pane) => {
                 if text.is_empty() {
                     self.layout.pane_names.remove(&pane.key());
@@ -2176,6 +2855,9 @@ impl App {
                 if !text.is_empty() {
                     self.create_worktree(&text);
                 }
+            }
+            board @ (Prompt::BoardAdd(_) | Prompt::BoardRename(..) | Prompt::BoardBody(..)) => {
+                self.board_prompt_done(board, text)
             }
         }
         self.layout_changed();
@@ -2273,8 +2955,40 @@ impl App {
         });
     }
 
+    /// notherdr's global menu, opened from the sidebar's `menu` launcher:
+    /// its entries, plus the board (NotMux's addition).
+    fn toggle_global_menu(&mut self) {
+        if matches!(&self.mode, Mode::Menu(menu) if menu.title == GLOBAL_MENU) {
+            self.mode = Mode::Terminal;
+            return;
+        }
+        let items: Vec<(String, MenuAction)> = vec![
+            ("settings".into(), MenuAction::Run(None, Action::Settings)),
+            ("keybinds".into(), MenuAction::Run(None, Action::Help)),
+            ("reload config".into(), MenuAction::Run(None, Action::ReloadConfig)),
+            ("Git changes".into(), MenuAction::Run(None, Action::ToggleGitPanel)),
+            ("Board".into(), MenuAction::Run(None, Action::OpenBoard)),
+            ("detach".into(), MenuAction::Run(None, Action::Detach)),
+        ];
+        // Above the launcher, its right edge on the launcher's (herdr).
+        let launcher = self.view.menu_launcher;
+        let width = items.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(8) as u16 + 4;
+        let height = items.len() as u16 + 2;
+        let at = Position::new(
+            launcher.right().saturating_sub(width),
+            launcher.y.saturating_sub(height),
+        );
+        self.mode = Mode::Menu(Menu {
+            title: GLOBAL_MENU.into(),
+            items,
+            at,
+            cursor: 0,
+        });
+    }
+
     fn reload_config(&mut self) {
-        let (config, problems) = config::Config::load(&self.config.dir);
+        let (mut config, problems) = config::Config::load(&self.config.dir);
+        config.app_theme = self.config.app_theme.clone();
         let (keymap, key_problems) = config.keymap();
         self.keymap = keymap;
         self.palette = config.palette();
@@ -2684,18 +3398,14 @@ impl App {
                 }
                 self.do_action(action);
             }
-            MenuAction::RunOnTab(t, action) => {
-                self.switch_tab(t);
-                self.do_action(action);
-            }
             MenuAction::RunOnWorkspace(w, action) => {
                 self.switch_workspace(w);
                 self.do_action(action);
             }
             MenuAction::Theme(name) => {
-                if let Some(palette) = Palette::named(name) {
-                    self.palette = palette;
+                if name == "notmux" || Palette::named(name).is_some() {
                     self.config.theme.name = name.to_string();
+                    self.palette = self.config.palette();
                     match self.config.save_theme(name) {
                         Ok(()) => self.say(format!("theme {name}")),
                         Err(e) => self.say(format!("theme {name} (not saved: {e})")),
@@ -2722,7 +3432,68 @@ impl App {
             .cloned()
     }
 
+    /// The pointer shape for the mouse at `at`, as the app shows it: a
+    /// resize arrow over a split separator (and while one is dragged), a
+    /// closed hand while a tab is dragged, the hand over what a click
+    /// opens, the arrow elsewhere (also over terminals).
+    fn pointer_at(&self, at: Position) -> &'static str {
+        let resize = |vertical: bool| if vertical { "ew-resize" } else { "ns-resize" };
+        if let Some(handle) = &self.drag {
+            return resize(handle.vertical);
+        }
+        match self.chrome_drag {
+            Some(ChromeDrag::SidebarWidth) => return "ew-resize",
+            Some(ChromeDrag::SidebarSection) => return "ns-resize",
+            None => {}
+        }
+        if self.tab_drag.as_ref().is_some_and(|d| d.moved) {
+            return "grabbing";
+        }
+        let overlay = matches!(
+            self.mode,
+            Mode::Menu(_) | Mode::Goto(_) | Mode::Help { .. } | Mode::Prompt { .. } | Mode::Confirm(_)
+        );
+        if !overlay
+            && let Some(handle) = self.view.splits.iter().find(|s| s.separator.contains(at))
+        {
+            return resize(handle.vertical);
+        }
+        if !overlay && self.view.sidebar_divider.contains(at) {
+            return "ew-resize";
+        }
+        if !overlay && self.view.section_divider.contains(at) {
+            return "ns-resize";
+        }
+        if !overlay && (self.view.menu_launcher.contains(at) || self.view.new_launcher.contains(at)) {
+            return "pointer";
+        }
+        if !overlay && let Some(shape) = self.git_pointer(at) {
+            return shape;
+        }
+        if self.hit_at(at).is_some() {
+            return "pointer";
+        }
+        "default"
+    }
+
+    /// Ask the outer terminal for the pointer shape (OSC 22) when it
+    /// changes. Terminals without OSC 22 ignore the sequence.
+    fn update_pointer(&mut self, at: Position) {
+        let shape = self.pointer_at(at);
+        if shape != self.pointer {
+            self.pointer = shape;
+            set_pointer(shape);
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let at = Position::new(mouse.column, mouse.row);
+        self.mouse_event(mouse);
+        // After the event: a press may start a drag, a release ends it.
+        self.update_pointer(at);
+    }
+
+    fn mouse_event(&mut self, mouse: MouseEvent) {
         let at = Position::new(mouse.column, mouse.row);
         // Overlays take the mouse first.
         match &self.mode {
@@ -2756,8 +3527,26 @@ impl App {
             }
             _ => {}
         }
+        // The Git panel next (notherdr's `git_mouse`): its parts, its edge,
+        // its scrollbar; a press elsewhere takes the focus from it.
+        if self.chrome_drag.is_none() && self.git_mouse(&mouse) {
+            return;
+        }
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if self.chrome_press(at) => {}
             MouseEventKind::Down(button) => self.mouse_down(button, at, &mouse),
+            MouseEventKind::Drag(MouseButton::Left) if self.chrome_drag.is_some() => self.chrome_drag_to(at),
+            MouseEventKind::Up(_) if self.chrome_drag.is_some() => {
+                // Released: the width or split is kept with the layout.
+                self.chrome_drag = None;
+                self.layout_changed();
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.tab_drag.is_some() => {
+                if let Some(drag) = &mut self.tab_drag {
+                    drag.moved |= drag.at != at;
+                    drag.at = at;
+                }
+            }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(handle) = self.drag.clone() {
                     let position = if handle.vertical { at.x } else { at.y };
@@ -2774,8 +3563,44 @@ impl App {
                     self.extend_selection(&pane, at);
                 }
             }
+            MouseEventKind::Up(_) if self.tab_drag.is_some() => {
+                // Drop: into the zone of the pane under the pointer.
+                if let Some(drag) = self.tab_drag.take()
+                    && drag.moved
+                    && let Some((target, outer, _)) = self.pane_at(at)
+                {
+                    let zone = crate::layout::Zone::at(outer, at.x, at.y);
+                    if self.backed(&drag.pane).is_some() {
+                        use crate::layout::Zone as Local;
+                        use notmux_layout::shared::Zone as Shared;
+                        let zone = match zone {
+                            Local::Center => Shared::Stack,
+                            Local::Left => Shared::Left,
+                            Local::Right => Shared::Right,
+                            Local::Top => Shared::Up,
+                            Local::Bottom => Shared::Down,
+                        };
+                        if drag.pane != target {
+                            let _ = self.pane_op(notmux_layout::shared::PaneOp::Move {
+                                pane: drag.pane.id.clone(),
+                                target: target.id.clone(),
+                                zone,
+                            });
+                        }
+                    } else if self.layout.move_pane(&drag.pane, &target, zone) {
+                        self.layout_changed();
+                    }
+                }
+            }
             MouseEventKind::Up(button) => {
-                self.drag = None;
+                // A separator of a shared tree, released: the server takes
+                // the new sizes.
+                if let Some(handle) = self.drag.take()
+                    && let Some(pane) = self.focused()
+                    && self.backed(&pane).is_some()
+                {
+                    self.divide_shared(&handle);
+                }
                 if let Some(pane) = self.mouse_target.take() {
                     self.forward_mouse(&pane, at, Some((button, false)), false);
                 }
@@ -2811,7 +3636,19 @@ impl App {
             }
             return;
         }
+        if self.view.menu_launcher.contains(at) {
+            self.toggle_global_menu();
+            return;
+        }
+        if self.view.new_launcher.contains(at) {
+            self.do_action(Action::NewWorkspace);
+            return;
+        }
         match hit {
+            Some(Hit::Project(id)) => {
+                self.activate_project(&id);
+                return;
+            }
             Some(Hit::Workspace(w)) => {
                 self.switch_workspace(w);
                 return;
@@ -2820,12 +3657,24 @@ impl App {
                 self.show(&pane);
                 return;
             }
-            Some(Hit::Tab(t)) => {
-                self.switch_tab(t);
+            Some(Hit::StackNew(pane)) => {
+                self.focus_pane(&pane);
+                self.new_tab_asked();
                 return;
             }
-            Some(Hit::NewTab) => {
-                self.new_tab_asked();
+            Some(Hit::StackTab(pane)) => {
+                // Show it; a drag from here moves it (see Drag / Up).
+                self.focus_pane(&pane);
+                self.tab_drag = Some(TabDrag {
+                    pane,
+                    at,
+                    moved: false,
+                });
+                return;
+            }
+            Some(Hit::BoardCard(pane, column, row)) => {
+                self.focus_pane(&pane);
+                self.board_click(&pane, column, row);
                 return;
             }
             _ => {}
@@ -2843,6 +3692,7 @@ impl App {
         let Some((pane, _, content)) = self.pane_at(at) else {
             return;
         };
+        self.acknowledge(&pane);
         self.focus_pane(&pane);
         if !content.contains(at) {
             return;
@@ -2947,12 +3797,14 @@ impl App {
                     ("new workspace".to_string(), MenuAction::Run(None, Action::NewWorkspace)),
                 ],
             ),
-            Some(Hit::Tab(t)) => (
-                self.tab_label(self.layout.active, t),
+            Some(Hit::StackTab(pane)) => (
+                self.pane_label(&pane),
                 vec![
-                    ("rename tab".to_string(), MenuAction::RunOnTab(t, Action::RenameTab)),
-                    ("close tab".to_string(), MenuAction::RunOnTab(t, Action::CloseTab)),
-                    ("new tab".to_string(), MenuAction::Run(None, Action::NewTab)),
+                    ("rename tab".to_string(), MenuAction::Run(Some(pane.clone()), Action::RenamePane)),
+                    ("new tab".to_string(), MenuAction::Run(Some(pane.clone()), Action::NewTab)),
+                    ("split right".to_string(), MenuAction::Run(Some(pane.clone()), Action::SplitVertical)),
+                    ("split down".to_string(), MenuAction::Run(Some(pane.clone()), Action::SplitHorizontal)),
+                    ("close tab".to_string(), MenuAction::Run(Some(pane), Action::ClosePane)),
                 ],
             ),
             Some(Hit::Agent(pane)) => (

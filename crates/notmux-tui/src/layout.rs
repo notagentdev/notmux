@@ -33,6 +33,62 @@ pub enum Node {
         first: Box<Node>,
         second: Box<Node>,
     },
+    /// Panes stacked in one place with a tab each, like the app's tab
+    /// groups; `active` is the one shown.
+    Stack {
+        panes: Vec<PaneRef>,
+        active: usize,
+    },
+}
+
+/// Where a dragged pane goes relative to the pane it is dropped on: a side
+/// splits, the center stacks (the app's drop zones).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+impl Zone {
+    /// The zone of `at` inside `area`: the center third stacks, the rest
+    /// splits toward the nearest edge.
+    pub fn at(area: Rect, x: u16, y: u16) -> Zone {
+        let fx = f32::from(x.saturating_sub(area.x)) / f32::from(area.width.max(1));
+        let fy = f32::from(y.saturating_sub(area.y)) / f32::from(area.height.max(1));
+        if (0.3..0.7).contains(&fx) && (0.3..0.7).contains(&fy) {
+            return Zone::Center;
+        }
+        let edges = [(fx, Zone::Left), (1.0 - fx, Zone::Right), (fy, Zone::Top), (1.0 - fy, Zone::Bottom)];
+        edges
+            .into_iter()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, z)| z)
+            .unwrap_or(Zone::Center)
+    }
+
+    /// The part of `area` a drop in this zone covers (for highlighting).
+    pub fn rect(self, area: Rect) -> Rect {
+        let (hw, hh) = (area.width / 2, area.height / 2);
+        match self {
+            Zone::Left => Rect::new(area.x, area.y, hw, area.height),
+            Zone::Right => Rect::new(area.x + area.width - hw, area.y, hw, area.height),
+            Zone::Top => Rect::new(area.x, area.y, area.width, hh),
+            Zone::Bottom => Rect::new(area.x, area.y + area.height - hh, area.width, hh),
+            Zone::Center => area,
+        }
+    }
+}
+
+/// A leaf as placed: its whole area (tab strip included), its panes and
+/// the one shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Leaf {
+    pub area: Rect,
+    pub panes: Vec<PaneRef>,
+    pub active: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +117,12 @@ pub struct SplitHandle {
     pub path: Vec<bool>,
 }
 
-/// Placed panes and the separators between them.
+/// Placed panes (the shown pane of each leaf), the leaves and the
+/// separators between them.
 #[derive(Default, Debug)]
 pub struct Placement {
     pub panes: Vec<(PaneRef, Rect)>,
+    pub leaves: Vec<Leaf>,
     pub splits: Vec<SplitHandle>,
 }
 
@@ -86,6 +144,7 @@ impl Node {
     fn collect(&self, out: &mut Vec<PaneRef>) {
         match self {
             Node::Pane { pane } => out.push(pane.clone()),
+            Node::Stack { panes, .. } => out.extend(panes.iter().cloned()),
             Node::Split { first, second, .. } => {
                 first.collect(out);
                 second.collect(out);
@@ -96,27 +155,105 @@ impl Node {
     pub fn contains(&self, target: &PaneRef) -> bool {
         match self {
             Node::Pane { pane } => pane == target,
+            Node::Stack { panes, .. } => panes.contains(target),
             Node::Split { first, second, .. } => first.contains(target) || second.contains(target),
         }
     }
 
-    /// Split the pane `target`, putting `new` after it. `false` when the
-    /// target is not in this tree.
-    pub fn split(&mut self, target: &PaneRef, new: PaneRef, vertical: bool) -> bool {
+    /// The leaf (pane or stack) holding `target`: its panes and the shown one.
+    pub fn leaf_of(&self, target: &PaneRef) -> Option<(Vec<PaneRef>, usize)> {
+        match self {
+            Node::Pane { pane } => (pane == target).then(|| (vec![pane.clone()], 0)),
+            Node::Stack { panes, active } => panes.contains(target).then(|| (panes.clone(), *active)),
+            Node::Split { first, second, .. } => first.leaf_of(target).or_else(|| second.leaf_of(target)),
+        }
+    }
+
+    /// Show `target` in its stack. `false` when it is not in this tree.
+    pub fn reveal(&mut self, target: &PaneRef) -> bool {
+        match self {
+            Node::Pane { pane } => pane == target,
+            Node::Stack { panes, active } => match panes.iter().position(|p| p == target) {
+                Some(i) => {
+                    *active = i;
+                    true
+                }
+                None => false,
+            },
+            Node::Split { first, second, .. } => first.reveal(target) || second.reveal(target),
+        }
+    }
+
+    /// Stack `new` onto the leaf holding `target` and show it.
+    pub fn stack_onto(&mut self, target: &PaneRef, new: PaneRef) -> bool {
         match self {
             Node::Pane { pane } if pane == target => {
-                let old = Node::leaf(pane.clone());
-                *self = Node::Split {
-                    vertical,
-                    ratio: 0.5,
-                    first: Box::new(old),
-                    second: Box::new(Node::leaf(new)),
+                *self = Node::Stack {
+                    panes: vec![pane.clone(), new],
+                    active: 1,
                 };
                 true
             }
             Node::Pane { .. } => false,
+            Node::Stack { panes, active } => {
+                if !panes.contains(target) {
+                    return false;
+                }
+                panes.push(new);
+                *active = panes.len() - 1;
+                true
+            }
             Node::Split { first, second, .. } => {
-                first.split(target, new.clone(), vertical) || second.split(target, new, vertical)
+                first.stack_onto(target, new.clone()) || second.stack_onto(target, new)
+            }
+        }
+    }
+
+    /// Move `target` one place forward or back in its stack.
+    pub fn reorder(&mut self, target: &PaneRef, forward: bool) -> bool {
+        match self {
+            Node::Pane { .. } => false,
+            Node::Stack { panes, active } => {
+                let Some(i) = panes.iter().position(|p| p == target) else {
+                    return false;
+                };
+                let j = if forward { i + 1 } else { i.wrapping_sub(1) };
+                if j >= panes.len() {
+                    return false;
+                }
+                panes.swap(i, j);
+                *active = j;
+                true
+            }
+            Node::Split { first, second, .. } => first.reorder(target, forward) || second.reorder(target, forward),
+        }
+    }
+
+    /// Split the leaf holding `target`, putting `new` after it. `false`
+    /// when the target is not in this tree.
+    pub fn split(&mut self, target: &PaneRef, new: PaneRef, vertical: bool) -> bool {
+        self.split_at(target, new, vertical, false)
+    }
+
+    /// Split the leaf holding `target`; `before`: put `new` first (left or
+    /// top).
+    pub fn split_at(&mut self, target: &PaneRef, new: PaneRef, vertical: bool, before: bool) -> bool {
+        match self {
+            Node::Pane { .. } | Node::Stack { .. } if self.contains(target) => {
+                let old = std::mem::replace(self, Node::leaf(new.clone()));
+                let new = Node::leaf(new);
+                let (first, second) = if before { (new, old) } else { (old, new) };
+                *self = Node::Split {
+                    vertical,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                };
+                true
+            }
+            Node::Pane { .. } | Node::Stack { .. } => false,
+            Node::Split { first, second, .. } => {
+                first.split_at(target, new.clone(), vertical, before) || second.split_at(target, new, vertical, before)
             }
         }
     }
@@ -129,6 +266,15 @@ impl Node {
                     *pane = b.clone();
                 } else if pane == b {
                     *pane = a.clone();
+                }
+            }
+            Node::Stack { panes, .. } => {
+                for pane in panes.iter_mut() {
+                    if pane == a {
+                        *pane = b.clone();
+                    } else if pane == b {
+                        *pane = a.clone();
+                    }
                 }
             }
             Node::Split { first, second, .. } => {
@@ -176,15 +322,30 @@ impl Node {
             Node::Split { first, second, .. } => {
                 if *step { second } else { first }.at_path_mut(rest)
             }
-            Node::Pane { .. } => None,
+            Node::Pane { .. } | Node::Stack { .. } => None,
         }
     }
 
     /// The tree without the panes `keep` rejects; splits with one side left
-    /// collapse into that side. `None` when nothing is left.
+    /// collapse into that side, a stack of one becomes a pane. `None` when
+    /// nothing is left.
     pub fn retain(self, keep: &impl Fn(&PaneRef) -> bool) -> Option<Node> {
         match self {
             Node::Pane { pane } => keep(&pane).then_some(Node::Pane { pane }),
+            Node::Stack { panes, active } => {
+                let shown = panes.get(active).cloned();
+                let kept: Vec<PaneRef> = panes.into_iter().filter(|p| keep(p)).collect();
+                match kept.len() {
+                    0 => None,
+                    1 => kept.into_iter().next().map(Node::leaf),
+                    _ => {
+                        let active = shown
+                            .and_then(|s| kept.iter().position(|p| *p == s))
+                            .unwrap_or(active.min(kept.len() - 1));
+                        Some(Node::Stack { panes: kept, active })
+                    }
+                }
+            }
             Node::Split {
                 vertical,
                 ratio,
@@ -212,7 +373,25 @@ impl Node {
 
     fn place_at(&self, area: Rect, gap: u16, out: &mut Placement, path: &mut Vec<bool>) {
         match self {
-            Node::Pane { pane } => out.panes.push((pane.clone(), area)),
+            Node::Pane { pane } => {
+                out.panes.push((pane.clone(), area));
+                out.leaves.push(Leaf {
+                    area,
+                    panes: vec![pane.clone()],
+                    active: 0,
+                });
+            }
+            Node::Stack { panes, active } => {
+                let active = (*active).min(panes.len().saturating_sub(1));
+                if let Some(shown) = panes.get(active) {
+                    out.panes.push((shown.clone(), area));
+                }
+                out.leaves.push(Leaf {
+                    area,
+                    panes: panes.clone(),
+                    active,
+                });
+            }
             Node::Split {
                 vertical,
                 ratio,
@@ -321,6 +500,10 @@ pub struct Workspace {
     /// there when no focused terminal has one.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The NotMux project this workspace shows (its id in workspace.json);
+    /// `None` for a workspace of this client only.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 impl Workspace {
@@ -349,6 +532,13 @@ pub struct Layout {
     /// Names the user gave panes, by [`PaneRef::key`].
     #[serde(default)]
     pub pane_names: BTreeMap<String, String>,
+    /// The sidebar width the user dragged to (notherdr's chrome
+    /// preferences); `None` follows `ui.sidebar_width`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
+    /// The share of the sidebar the spaces take (0.1–0.9), when dragged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_split: Option<f32>,
 }
 
 /// The layout before workspaces existed: one list of tabs.
@@ -362,21 +552,50 @@ struct LegacyLayout {
 impl Layout {
     /// Parse a saved layout, also one saved before workspaces existed.
     pub fn from_json(json: &str) -> Option<Layout> {
-        if let Ok(layout) = serde_json::from_str::<Layout>(json) {
-            return Some(layout);
+        let mut layout = match serde_json::from_str::<Layout>(json) {
+            Ok(layout) => layout,
+            Err(_) => {
+                let legacy = serde_json::from_str::<LegacyLayout>(json).ok()?;
+                Layout {
+                    workspaces: vec![Workspace {
+                        name: "1".into(),
+                        named: false,
+                        active: legacy.active,
+                        tabs: legacy.tabs,
+                        cwd: None,
+                        project: None,
+                    }],
+                    active: 0,
+                    ..Layout::default()
+                }
+            }
+        };
+        layout.merge_tabs();
+        Some(layout)
+    }
+
+    /// One tree per workspace (there is no tab bar): the panes of further
+    /// tabs, saved by older versions, are stacked onto the first tab.
+    pub fn merge_tabs(&mut self) {
+        for ws in &mut self.workspaces {
+            if ws.tabs.len() <= 1 {
+                ws.active = 0;
+                continue;
+            }
+            let mut tabs = std::mem::take(&mut ws.tabs).into_iter();
+            let Some(mut first) = tabs.next() else {
+                continue;
+            };
+            for tab in tabs {
+                for pane in tab.root.panes() {
+                    let focus = first.focus.clone();
+                    first.root.stack_onto(&focus, pane);
+                }
+            }
+            first.root.reveal(&first.focus);
+            ws.tabs = vec![first];
+            ws.active = 0;
         }
-        let legacy = serde_json::from_str::<LegacyLayout>(json).ok()?;
-        Some(Layout {
-            workspaces: vec![Workspace {
-                name: "1".into(),
-                named: false,
-                active: legacy.active,
-                tabs: legacy.tabs,
-                cwd: None,
-            }],
-            active: 0,
-            pane_names: BTreeMap::new(),
-        })
     }
 
     pub fn workspace(&self) -> Option<&Workspace> {
@@ -468,12 +687,14 @@ impl Layout {
         };
         self.active = w;
         self.workspaces[w].active = t;
-        self.workspaces[w].tabs[t].focus = pane.clone();
+        let tab = &mut self.workspaces[w].tabs[t];
+        tab.focus = pane.clone();
+        tab.root.reveal(pane);
         true
     }
 
-    /// A new tab with `pane` in the active workspace (a new workspace when
-    /// there is none).
+    /// `pane` as a new tab of the focused stack in the active workspace (a
+    /// new workspace when there is none), shown and focused.
     pub fn add_tab(&mut self, pane: PaneRef) {
         if self.workspaces.is_empty() {
             self.add_workspace(None, pane);
@@ -481,10 +702,56 @@ impl Layout {
         }
         let index = self.active.min(self.workspaces.len() - 1);
         let workspace = &mut self.workspaces[index];
-        let name = workspace.next_tab_name();
-        workspace.tabs.push(Tab::new(name, pane));
-        workspace.active = workspace.tabs.len() - 1;
+        match workspace.tabs.first_mut() {
+            Some(tab) => {
+                let focus = tab.focus.clone();
+                if !tab.root.stack_onto(&focus, pane.clone()) {
+                    tab.root = Node::leaf(pane.clone());
+                }
+                tab.focus = pane;
+                tab.zoom = false;
+            }
+            None => workspace.tabs.push(Tab::new("1".into(), pane)),
+        }
+        workspace.active = 0;
         self.active = index;
+    }
+
+    /// Move `pane` next to `target` (`zone` a side: split) or into its
+    /// stack (`Center`), keeping its name; it ends focused.
+    pub fn move_pane(&mut self, pane: &PaneRef, target: &PaneRef, zone: Zone) -> bool {
+        if pane == target || self.locate(target).is_none() || self.locate(pane).is_none() {
+            return false;
+        }
+        let name = self.pane_names.get(&pane.key()).cloned();
+        self.remove_pane(pane);
+        let Some((w, t)) = self.locate(target) else {
+            return false;
+        };
+        let tab = &mut self.workspaces[w].tabs[t];
+        let moved = match zone {
+            Zone::Center => tab.root.stack_onto(target, pane.clone()),
+            Zone::Left => tab.root.split_at(target, pane.clone(), true, true),
+            Zone::Right => tab.root.split_at(target, pane.clone(), true, false),
+            Zone::Top => tab.root.split_at(target, pane.clone(), false, true),
+            Zone::Bottom => tab.root.split_at(target, pane.clone(), false, false),
+        };
+        if moved {
+            tab.focus = pane.clone();
+            tab.zoom = false;
+            self.active = w;
+            self.workspaces[w].active = t;
+        }
+        if let Some(name) = name {
+            self.pane_names.insert(pane.key(), name);
+        }
+        moved
+    }
+
+    /// The focused stack's panes and the shown index.
+    pub fn focused_stack(&self) -> Option<(Vec<PaneRef>, usize)> {
+        let tab = self.active_tab()?;
+        tab.root.leaf_of(&tab.focus)
     }
 
     pub fn add_workspace(&mut self, cwd: Option<String>, pane: PaneRef) {
@@ -495,8 +762,27 @@ impl Layout {
             tabs: vec![Tab::new("1".into(), pane)],
             active: 0,
             cwd,
+            project: None,
         });
         self.active = self.workspaces.len() - 1;
+    }
+
+    /// The workspace showing NotMux project `id`.
+    pub fn project_workspace(&self, id: &str) -> Option<usize> {
+        self.workspaces.iter().position(|w| w.project.as_deref() == Some(id))
+    }
+
+    /// A workspace for a NotMux project with the given tabs (not focused).
+    pub fn add_project_workspace(&mut self, id: &str, name: &str, cwd: &str, tabs: Vec<Tab>) -> usize {
+        self.workspaces.push(Workspace {
+            name: name.to_string(),
+            named: true,
+            tabs,
+            active: 0,
+            cwd: Some(cwd.to_string()),
+            project: Some(id.to_string()),
+        });
+        self.workspaces.len() - 1
     }
 
     /// The directory's name, or "1", "2", …; made unique.
@@ -705,19 +991,16 @@ mod tests {
     }
 
     #[test]
-    fn retaining_drops_empty_tabs_and_workspaces_and_moves_focus() {
+    fn retaining_drops_empty_workspaces_and_moves_focus() {
         let mut layout = Layout::default();
         layout.add_workspace(None, pane("a"));
-        layout.add_tab(pane("b"));
         if let Some(tab) = layout.active_tab_mut() {
-            tab.root.split(&pane("b"), pane("c"), true);
+            tab.root.split(&pane("a"), pane("c"), true);
         }
         layout.add_workspace(Some("/src/app".into()), pane("d"));
         assert_eq!(layout.workspaces[1].name, "app");
         layout.active = 0;
         layout.remove_pane(&pane("a"));
-        assert_eq!(layout.workspaces[0].tabs.len(), 1);
-        layout.remove_pane(&pane("b"));
         assert_eq!(layout.focused(), Some(&pane("c")));
         layout.active = 1;
         layout.remove_pane(&pane("c"));
@@ -727,15 +1010,67 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_tab_or_workspace_returns_its_panes() {
+    fn new_tabs_stack_onto_the_focused_pane() {
         let mut layout = Layout::default();
         layout.add_workspace(None, pane("a"));
         layout.add_tab(pane("b"));
-        layout.add_workspace(None, pane("c"));
-        assert_eq!(layout.workspaces[1].name, "2");
-        assert_eq!(layout.close_tab(0, 1), vec![pane("b")]);
-        assert_eq!(layout.close_workspace(1), vec![pane("c")]);
-        assert_eq!(layout.all_panes(), vec![pane("a")]);
+        assert_eq!(layout.workspaces[0].tabs.len(), 1);
+        assert_eq!(layout.focused_stack(), Some((vec![pane("a"), pane("b")], 1)));
+        // Focusing a stacked pane shows it.
+        layout.focus(&pane("a"));
+        assert_eq!(layout.focused_stack(), Some((vec![pane("a"), pane("b")], 0)));
+        // Removing down to one pane turns the stack back into a pane.
+        layout.remove_pane(&pane("b"));
+        assert_eq!(layout.active_tab().map(|t| t.root.clone()), Some(Node::leaf(pane("a"))));
+        assert_eq!(layout.close_workspace(0), vec![pane("a")]);
+    }
+
+    #[test]
+    fn panes_move_by_drop_zone() -> Result<(), String> {
+        let mut layout = Layout::default();
+        layout.add_workspace(None, pane("a"));
+        if let Some(tab) = layout.active_tab_mut() {
+            tab.root.split(&pane("a"), pane("b"), true);
+        }
+        layout.pane_names.insert(pane("b").key(), "logs".into());
+        // b onto a: one stack, name kept, b shown.
+        assert!(layout.move_pane(&pane("b"), &pane("a"), Zone::Center));
+        assert_eq!(layout.focused_stack(), Some((vec![pane("a"), pane("b")], 1)));
+        assert_eq!(layout.pane_name(&pane("b")), Some("logs"));
+        // b to the top of a: a stacked split with b first.
+        assert!(layout.move_pane(&pane("b"), &pane("a"), Zone::Top));
+        match layout.active_tab().map(|t| &t.root) {
+            Some(Node::Split { vertical, first, .. }) => {
+                assert!(!vertical);
+                assert_eq!(first.panes(), vec![pane("b")]);
+            }
+            _ => return Err("expected a split".into()),
+        }
+        assert!(!layout.move_pane(&pane("a"), &pane("a"), Zone::Left));
+        Ok(())
+    }
+
+    #[test]
+    fn zones_follow_the_pointer() {
+        let area = Rect::new(0, 0, 100, 40);
+        assert_eq!(Zone::at(area, 50, 20), Zone::Center);
+        assert_eq!(Zone::at(area, 2, 20), Zone::Left);
+        assert_eq!(Zone::at(area, 98, 20), Zone::Right);
+        assert_eq!(Zone::at(area, 50, 1), Zone::Top);
+        assert_eq!(Zone::at(area, 50, 39), Zone::Bottom);
+        assert_eq!(Zone::Right.rect(area), Rect::new(50, 0, 50, 40));
+    }
+
+    #[test]
+    fn older_layouts_with_several_tabs_become_one_tree() -> Result<(), String> {
+        let mut layout = Layout::default();
+        layout.add_workspace(None, pane("a"));
+        layout.workspaces[0].tabs.push(Tab::new("2".into(), pane("b")));
+        let json = serde_json::to_string(&layout).map_err(|e| e.to_string())?;
+        let back = Layout::from_json(&json).ok_or("not parsed")?;
+        assert_eq!(back.workspaces[0].tabs.len(), 1);
+        assert_eq!(back.all_panes(), vec![pane("a"), pane("b")]);
+        Ok(())
     }
 
     #[test]

@@ -22,7 +22,7 @@ notmux server status     # version, pid, socket, running and restorable terminal
 notmux server list       # terminals: id, pid, state, size, clients, command, cwd
 notmux server agents     # terminals running an agent, with its state
 notmux server upgrade    # move every terminal to a server of this version
-notmux server stop       # kill every terminal and stop the server
+notmux server stop       # save, kill every terminal and stop; the next start restores them
 notmux server run        # run in the foreground (normally started on demand)
 notmux server bridge     # stdin/stdout ⇄ server, for SSH (see below)
 ```
@@ -78,16 +78,26 @@ reported and make the exit code 1.
 
 ## Orchestrated agents
 
-With the session server, `notmux agent` runs (orchestrators and their
-workers) survive the app: quitting NotMux leaves the launched processes
-running, and on the next start the orchestration store keeps every run whose
-terminal still runs in the server instead of marking it lost. The app
-re-attaches those terminals at once, so their output, their exits and their
-completion are recorded again, and their panes adopt the running terminal
-(a managed pane is still never respawned as a shell). Without the server,
-launched processes still end with the app, as before. While the app is
-closed, `notmux agent` calls from the workers fail fast and work again once
-it is back.
+The agent orchestration (`notmux orchestrate`) and the agent automation
+(`notmux agent`) run inside the server, as notherdr runs them inside the
+herdr server: the store, the launched processes and every request live
+here, so they work without the app, from `notmux tui` as from the app, and a
+quit app or a detached TUI interrupts nothing. They plug in as the server's
+extension (`ServerExtension` in `pty_server/host.rs`): `Extension` requests
+are answered on their own threads (long polls), `Event` messages tell every
+client which worker pane to show or close, a run's state, and a terminal to
+focus. A client that connects later asks for the live panes and shows
+them. See [Agent orchestration](agent-orchestration.md) and
+[Agent automation](agent-automation.md).
+
+The server also keeps the **pane arrangement** of every project (the app's
+`LayoutNode` trees, `notmux tui`'s own workspaces as `tui:` projects) and the
+shared focus: clients show the server's trees and send their changes (the
+app a project's whole tree after a local change, on the revision it knows;
+`notmux tui` operations such as move, split, close, divide); every change
+reaches every client as a `layout_changed` event. The orchestrator uses the
+same operations (`notmux pane …`, `notmux layout …`). Saved in
+`<config dir>/orchestration/layouts.json`.
 
 The server starts on demand and exits by itself after 30 seconds without
 terminals and without clients.
@@ -106,7 +116,7 @@ ssh bridge ──┘   (0600, uid-checked)  └── PTY ── …
   config dir; no override variables.
 - **Ownership**: an exclusive `flock` on `notmux.lock` decides which process
   owns the socket. A stale socket file is replaced only by the lock holder.
-- **Protocol** (version 2): length-prefixed frames. Control frames are JSON;
+- **Protocol** (version 3): length-prefixed frames. Control frames are JSON;
   terminal output and input are binary data frames
   (`crates/notmux-terminal/src/pty_server/protocol.rs`). Both sides send a
   protocol version in the handshake and refuse a mismatch with a readable
@@ -134,13 +144,20 @@ ssh bridge ──┘   (0600, uid-checked)  └── PTY ── …
 - **Listing**: terminals are listed in start order, with the foreground
   process's command line, its current directory (after a `cd`; macOS and
   Linux — also what a restored terminal starts in) and the agent state.
+- **Resources**: `Resources` answers the machine's CPU, memory and disk
+  usage (`resources.rs`; one sampler thread per server, started on the first
+  request, every 2 seconds; notherdr's `server.resources`). The app and
+  `notmux tui` show it in their resource bar.
 - **Client layouts**: clients can store an opaque layout on the server
   (`SetLayout`/`GetLayout`); it is saved with the server state.
 
 ## Upgrades without stopping terminals
 
 `notmux server upgrade` (and any client of a newer version that finds an
-older server with running terminals) asks the server to hand over:
+older server with running terminals) asks the server to hand over. A server
+that speaks an older protocol refuses newer clients; a client that meets
+one asks it for the handoff in the old protocol (the handoff itself is the
+same in every protocol), so the terminals move to the new server as well:
 
 1. The old server starts `notmux server run --adopt <handoff socket>` from the
    new executable.
@@ -168,17 +185,32 @@ On another machine, `notmux server upgrade --ssh <host> [--remote-command
 install the new version first. A newer app started after a self-update
 upgrades its server the same way on its own.
 
-## Restore after a restart
+## Restore after a restart or a stop
 
 Every few seconds the server writes a manifest of its running terminals
 (id, start order, directory, argv, size, layouts) next to the socket, and
-every 30 seconds their recent output. After a server crash or a machine
-restart, the next server lists these terminals as **restorable**
-(`dormant`). A client that spawns a terminal with the same id starts it
-again — with that client's current environment, never one saved on disk —
-and its earlier output stays in front. The app restores its own panes as
-before; `notmux tui` restores the terminals of its saved layout.
-`notmux server stop` means "stopped on purpose" and clears the saved state.
+every 30 seconds their recent output. `notmux server stop` writes both once
+more before it ends the terminals (as notherdr saves its session on
+shutdown). After a stop, a server crash or a machine restart, the next
+server lists these terminals as **restorable** (`dormant`). A client that
+spawns a terminal with the same id starts it again — with that client's
+current environment, never one saved on disk — and its earlier output stays
+in front. The app restores its own panes as before; `notmux tui` restores
+the terminals of its saved layout.
+
+When a restorable terminal is started again, the server itself types the
+resume command of the agent conversation the agent hooks recorded for it
+(`claude --resume <id>`, `codex resume <id>`, `kimi --session <id>`, … — the
+19 agents notherdr resumes, with its commands), so it works the same for
+every client, also on a remote machine once the agent hooks record sessions
+there. It follows the "resume agent sessions"
+setting (`auto_resume_agent_sessions`, read when the server starts; like
+notherdr's `session.resume_agents_on_restore`, on by default). A
+conversation is resumed only after its first completed turn, at most once
+per server lifetime, never into a still-running agent, and not when the
+agent was exited on purpose (its session-end hook, or — at a stop — an agent
+that ran during this server's lifetime and had already exited). Clients
+never type the command for terminals the server restored.
 
 ## Mistakes of comparable servers that this design avoids
 
@@ -225,10 +257,8 @@ and re-establishes a dropped link.
 
 ## Known limits
 
-- The orchestration's request handling (`notmux agent next|finish|wait|…`)
-  lives in the app: while it is closed, those calls fail fast; the agents and
-  their records survive. Agent hooks that talk to the app's HTTP API behave
-  the same; the terminals themselves are unaffected.
+- Agent hooks that talk to the app's HTTP API (status, notifications) fail
+  fast while the app is closed; the orchestration does not depend on it.
 - Command arguments and environment values must be UTF-8 (non-UTF-8 values
   are converted lossily or dropped).
 - Output written in the last seconds before a crash may be missing from the

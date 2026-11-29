@@ -66,6 +66,7 @@ mod tests {
             bootstrap: "ignored",
             executable: None,
             argv: &argv,
+            agent_args: &[],
             search_path: bin.to_str().unwrap(),
             vendor: &vendor,
             cancel: &NEVER_CANCELLED,

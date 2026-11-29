@@ -90,6 +90,53 @@ impl Workspace {
         terminal_id
     }
 
+    /// Take a project's arrangement from the session server (its tree, pane
+    /// names and agent runs). A focused pane keeps the focus at its new
+    /// place; when it is gone the project's first visible pane takes it.
+    /// Returns false for an unknown or remote project.
+    pub fn apply_shared_arrangement(
+        &mut self,
+        project_id: &str,
+        layout: Option<LayoutNode>,
+        terminal_names: std::collections::HashMap<String, String>,
+        managed_runs: std::collections::HashMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let focused = self
+            .focus_manager
+            .focused_terminal_state()
+            .filter(|f| f.project_id == project_id);
+        let focused_pane = focused.as_ref().and_then(|f| {
+            self.project(project_id)
+                .and_then(|p| p.layout.as_ref())
+                .and_then(|l| l.get_at_path(&f.layout_path))
+                .and_then(|n| n.terminal_id().or_else(|| n.slot_id()).map(str::to_string))
+        });
+        let Some(project) = self.project_mut(project_id) else {
+            return false;
+        };
+        if project.is_remote {
+            return false;
+        }
+        project.layout = layout;
+        project.terminal_names = terminal_names;
+        project.managed_runs = managed_runs;
+        let new_path = project.layout.as_ref().and_then(|l| {
+            focused_pane
+                .as_deref()
+                .and_then(|pane| l.find_pane_path(pane))
+                .or_else(|| Some(l.find_visible_terminal_path()))
+        });
+        if focused.is_some()
+            && let Some(path) = new_path
+        {
+            self.focus_manager.focus_terminal(project_id.to_string(), path);
+            self.persist_focus_state();
+        }
+        self.notify_data(cx);
+        true
+    }
+
     /// Whether any project owns this slot as a managed pane.
     pub fn is_managed_slot(&self, slot_id: &str) -> bool {
         self.data()

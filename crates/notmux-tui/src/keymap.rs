@@ -57,6 +57,8 @@ pub enum Action {
     ResizePaneUp,
     ResizePaneRight,
     ToggleSidebar,
+    OpenBoard,
+    ToggleGitPanel,
     /// A `[[keys.command]]` entry, by index.
     Command(usize),
 }
@@ -114,6 +116,9 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("resize_pane_up", "", "resize pane up"),
     ("resize_pane_right", "", "resize pane right"),
     ("toggle_sidebar", "prefix+b", "toggle sidebar"),
+    ("open_board", "prefix+shift+b", "show the project's kanban board"),
+    // notherdr: unbound by default, in the menu as "Git changes".
+    ("toggle_git_panel", "", "toggle Git changes"),
 ];
 
 fn action_for(name: &str, index: u8) -> Option<Action> {
@@ -168,6 +173,8 @@ fn action_for(name: &str, index: u8) -> Option<Action> {
         "resize_pane_up" => Action::ResizePaneUp,
         "resize_pane_right" => Action::ResizePaneRight,
         "toggle_sidebar" => Action::ToggleSidebar,
+        "open_board" => Action::OpenBoard,
+        "toggle_git_panel" => Action::ToggleGitPanel,
         _ => return None,
     })
 }
@@ -482,6 +489,18 @@ impl Keymap {
             .filter(|(_, a)| *a == action)
             .map(|(b, _)| b.label())
             .collect()
+    }
+
+    /// The key after the prefix bound to an action (herdr's
+    /// `prefix_rhs_label`); "unset" without one.
+    pub fn prefix_rhs(&self, action: Action) -> String {
+        self.bindings
+            .iter()
+            .find_map(|(b, a)| match b {
+                Binding::Prefix(c) if *a == action => Some(c.label()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "unset".into())
     }
 
     pub fn prefix_label(&self) -> String {

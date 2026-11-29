@@ -13,6 +13,7 @@ pub use notmux_core::types::SplitDirection;
 
 mod pinned;
 pub use pinned::PinnedNode;
+pub mod shared;
 
 fn default_zoom_level() -> f32 {
     1.0
@@ -88,6 +89,12 @@ pub enum LayoutNode {
         #[serde(default)]
         url: String,
     },
+    /// The project's kanban board (the orchestration's tickets and
+    /// assignments) — a draggable tab/pane like `Browser`.
+    Board {
+        #[serde(default = "default_slot_id")]
+        slot_id: String,
+    },
 }
 
 impl LayoutNode {
@@ -99,7 +106,7 @@ impl LayoutNode {
                 detached,
                 ..
             } => *minimized || *detached,
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => false,
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => false,
             LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
                 children.iter().all(|c| c.is_all_hidden())
             }
@@ -111,7 +118,8 @@ impl LayoutNode {
         match self {
             LayoutNode::Terminal { slot_id, .. }
             | LayoutNode::Editor { slot_id, .. }
-            | LayoutNode::Browser { slot_id, .. } => Some(slot_id),
+            | LayoutNode::Browser { slot_id, .. }
+            | LayoutNode::Board { slot_id } => Some(slot_id),
             LayoutNode::Split { .. } | LayoutNode::Tabs { .. } => None,
         }
     }
@@ -449,7 +457,7 @@ impl LayoutNode {
                     child.replace_terminal_id(old_id, new_id);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -521,7 +529,14 @@ impl LayoutNode {
                     c.collect_browsers_recursive(out);
                 }
             }
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } => {}
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Board { .. } => {}
+        }
+    }
+
+    /// Create a new board node (the project's kanban board).
+    pub fn new_board() -> Self {
+        LayoutNode::Board {
+            slot_id: default_slot_id(),
         }
     }
 
@@ -542,7 +557,7 @@ impl LayoutNode {
                     c.collect_editors_recursive(out);
                 }
             }
-            LayoutNode::Terminal { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Terminal { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -579,7 +594,7 @@ impl LayoutNode {
         }
 
         match self {
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
             LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
                 children.get(path[0])?.get_at_path(&path[1..])
             }
@@ -593,7 +608,7 @@ impl LayoutNode {
         }
 
         match self {
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
             LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
                 children.get_mut(path[0])?.get_at_path_mut(&path[1..])
             }
@@ -619,7 +634,7 @@ impl LayoutNode {
                     child.collect_terminal_ids_recursive(ids);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -645,7 +660,7 @@ impl LayoutNode {
                     child.clear_terminal_ids_except(keep);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -679,7 +694,7 @@ impl LayoutNode {
                     .iter()
                     .find_map(|child| child.find_terminal_slot_id(target_id))
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
         }
     }
 
@@ -718,7 +733,7 @@ impl LayoutNode {
                     child.find_editor_path_diff(file, diff, child_path)
                 })
             }
-            LayoutNode::Terminal { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
         }
     }
 
@@ -741,7 +756,7 @@ impl LayoutNode {
                 }
                 None
             }
-            LayoutNode::Terminal { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
         }
     }
 
@@ -774,7 +789,7 @@ impl LayoutNode {
                 }
                 None
             }
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Board { .. } => None,
         }
     }
 
@@ -792,25 +807,38 @@ impl LayoutNode {
                 let path = self.find_path_by_slot_id(pane_id)?;
                 matches!(
                     self.get_at_path(&path),
-                    Some(LayoutNode::Terminal { terminal_id: None, .. })
+                    Some(LayoutNode::Terminal { terminal_id: None, .. } | LayoutNode::Board { .. })
                 )
                 .then_some(path)
             })
     }
 
-    /// All pane ids in this subtree: terminal ids plus editor/browser slot ids.
+    /// All pane ids in this subtree: terminal ids plus editor/browser/board
+    /// slot ids.
     pub fn collect_pane_ids(&self) -> Vec<String> {
         let mut ids = self.collect_terminal_ids();
         ids.extend(self.collect_editors().into_iter().map(|(slot, _)| slot));
         ids.extend(self.collect_browsers().into_iter().map(|(slot, _)| slot));
+        ids.extend(self.collect_boards());
         ids
+    }
+
+    /// The slot ids of every board leaf in this subtree.
+    pub fn collect_boards(&self) -> Vec<String> {
+        match self {
+            LayoutNode::Board { slot_id } => vec![slot_id.clone()],
+            LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
+                children.iter().flat_map(|c| c.collect_boards()).collect()
+            }
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => Vec::new(),
+        }
     }
 
     /// True if this subtree contains only editor/browser leaves (a single leaf
     /// or a Tabs group of them) — the shape of the project's editor area.
     pub fn is_editor_area(&self) -> bool {
         match self {
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => true,
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => true,
             LayoutNode::Tabs { children, .. } => {
                 !children.is_empty() && children.iter().all(|c| c.is_editor_area())
             }
@@ -843,7 +871,7 @@ impl LayoutNode {
                 }
                 None
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
         }
     }
 
@@ -905,7 +933,7 @@ impl LayoutNode {
                     child.collect_inactive_tabs_recursive(result, inactive);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -935,7 +963,7 @@ impl LayoutNode {
                     child.collect_tab_group_recursive(result, is_group || inside_tab_group);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -947,7 +975,7 @@ impl LayoutNode {
             return;
         }
         match self {
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
             LayoutNode::Split { children, .. } => {
                 if let Some(child) = children.get_mut(path[0]) {
                     child.activate_tabs_along_path(&path[1..]);
@@ -994,7 +1022,7 @@ impl LayoutNode {
                     child.collect_minimized_recursive(result, child_path);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -1027,7 +1055,7 @@ impl LayoutNode {
                     child.collect_detached_recursive(result, child_path);
                 }
             }
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         }
     }
 
@@ -1044,7 +1072,7 @@ impl LayoutNode {
             LayoutNode::Terminal {
                 terminal_id: None, ..
             } => Some(current_path),
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
             LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
                 for (i, child) in children.iter().enumerate() {
                     let mut child_path = current_path.clone();
@@ -1081,7 +1109,7 @@ impl LayoutNode {
         follow_active_tab: bool,
     ) -> Vec<usize> {
         match self {
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => current_path,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => current_path,
             LayoutNode::Split { children, .. } => {
                 if let Some(first_child) = children.first() {
                     let mut child_path = current_path;
@@ -1126,7 +1154,7 @@ impl LayoutNode {
         let parent = self.get_at_path_mut(parent_path)?;
 
         match parent {
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
             LayoutNode::Split {
                 children, sizes, ..
             } => {
@@ -1169,7 +1197,7 @@ impl LayoutNode {
     /// - Remove empty containers
     pub fn normalize(&mut self) {
         match self {
-            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => return,
+            LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => return,
             LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
                 for child in children.iter_mut() {
                     child.normalize();
@@ -1336,6 +1364,7 @@ impl LayoutNode {
                 slot_id: default_slot_id(),
                 url: url.clone(),
             },
+            LayoutNode::Board { .. } => LayoutNode::new_board(),
             LayoutNode::Split {
                 direction,
                 sizes,
@@ -1575,7 +1604,7 @@ impl LayoutNode {
                 detached: *detached,
             },
             // Editors/browsers are local-only; remote clients see an empty placeholder.
-            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {
+            LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {
                 notmux_core::api::ApiLayoutNode::Terminal {
                     terminal_id: None,
                     minimized: false,

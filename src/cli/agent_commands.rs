@@ -1,4 +1,4 @@
-//! `notmux agent …`: the CLI every orchestrated agent uses.
+//! `notmux orchestrate …`: the CLI every orchestrated agent uses.
 //!
 //! Identity comes from `NOTMUX_RUN_ID` (set by the runtime for launched
 //! processes) or `NOTMUX_TERMINAL_ID` (any NotMux pane). Every mutating
@@ -11,7 +11,7 @@
 //! printed: a hook that dies before printing leaves them unread, and a
 //! duplicate delivery is the safe side.
 
-use crate::cli::{discover_server, ensure_token};
+use notmux_core::board::BoardRequest;
 use notmux_core::orchestration::*;
 use std::time::Duration;
 
@@ -85,7 +85,21 @@ impl Args {
 const ALLOWED_FLAGS: &[(&str, &[&str])] = &[
     ("register", &["harness", "budget", "run"]),
     ("lead", &["harness", "budget", "project", "cwd", "name", "executable", "run"]),
-    ("spawn", &["name", "harness", "task", "task-file", "cwd", "executable", "completion", "run"]),
+    ("spawn", &["name", "harness", "task", "task-file", "ticket", "cwd", "executable", "completion", "pane", "run"]),
+    ("board", &["project", "run"]),
+    ("ticket list", &["project", "run"]),
+    ("ticket add", &["title", "body", "body-file", "project", "index", "run"]),
+    ("ticket edit", &["title", "body", "body-file", "run"]),
+    ("ticket move", &["index", "run"]),
+    ("ticket remove", &["run"]),
+    ("ticket assign", &["worker", "run"]),
+    ("ticket hold", &["run"]),
+    ("ticket release", &["run"]),
+    ("ticket stop", &["run"]),
+    ("ticket cancel", &["run"]),
+    ("ticket retry", &["index", "run"]),
+    ("ticket pause", &["worker", "run"]),
+    ("ticket resume", &["worker", "run"]),
     ("assign", &["worker", "name", "task", "task-file", "run"]),
     ("list", &["run"]),
     ("get", &["run"]),
@@ -106,6 +120,12 @@ const ALLOWED_FLAGS: &[(&str, &[&str])] = &[
 ];
 
 fn check_flags(verb: &str, args: &Args) -> Result<(), String> {
+    // `ticket <sub>` has options per subcommand.
+    let full = match verb {
+        "ticket" => format!("ticket {}", args.positional.first().map(String::as_str).unwrap_or("")),
+        _ => verb.to_string(),
+    };
+    let verb = full.as_str();
     let Some((_, allowed)) = ALLOWED_FLAGS.iter().find(|(v, _)| *v == verb) else {
         return Err(format!("unknown agent command {verb:?}"));
     };
@@ -114,7 +134,7 @@ fn check_flags(verb: &str, args: &Args) -> Result<(), String> {
             continue;
         }
         if !allowed.contains(&flag.as_str()) {
-            return Err(format!("unknown option --{flag} for `notmux agent {verb}`"));
+            return Err(format!("unknown option --{flag} for `notmux orchestrate {verb}`"));
         }
         // An option that takes a value must have one: `stop --target`
         // without an id must not turn into "stop the whole group".
@@ -128,7 +148,7 @@ fn check_flags(verb: &str, args: &Args) -> Result<(), String> {
     }
     // More than one target is ambiguous.
     if matches!(verb, "stop" | "cancel") && args.flag("target").is_some() && !args.positional.is_empty() {
-        return Err(format!("`notmux agent {verb}` takes the target once: <run-id> or --target <run-id>"));
+        return Err(format!("`notmux orchestrate {verb}` takes the target once: <run-id> or --target <run-id>"));
     }
     Ok(())
 }
@@ -163,8 +183,9 @@ fn caller(args: &Args) -> Caller {
 }
 
 fn harness_arg(args: &Args) -> Result<HarnessKind, String> {
-    let name = args.flag("harness").ok_or("--harness <notagent|claude|codex|generic> is required")?;
-    HarnessKind::parse(name).ok_or_else(|| format!("unknown harness {name:?}; use notagent, claude, codex or generic"))
+    let name = args.flag("harness").ok_or("--harness <notagent|notagent-lite|claude|codex|generic> is required")?;
+    HarnessKind::parse(name)
+        .ok_or_else(|| format!("unknown harness {name:?}; use notagent, notagent-lite, claude, codex or generic"))
 }
 
 fn harness() -> String {
@@ -172,7 +193,7 @@ fn harness() -> String {
 }
 
 fn print_usage() {
-    eprintln!("Usage: notmux agent <command> [flags]");
+    eprintln!("Usage: notmux orchestrate <command> [flags]");
     eprintln!();
     eprintln!("  register --harness <h> [--budget <n>]                  Bind this pane as orchestrator (root)");
     eprintln!("  lead --harness <h> [--budget <n>] [--project <id>] [--cwd <dir>] [--name <n>] [--executable <path>]");
@@ -190,6 +211,20 @@ fn print_usage() {
     eprintln!("                                                         --after names the task you already hold");
     eprintln!("  finish [--task <id>] --outcome succeeded|failed --result <t>|--result-file <f>");
     eprintln!("  stop [<run-id>|--target <run-id>] | cancel [...]       Stop a worker, the group, or myself");
+    eprintln!();
+    eprintln!("  board [--project <id>]                                 The project's kanban board (this pane's project)");
+    eprintln!("  ticket list [--project <id>]                           Same as board");
+    eprintln!("  ticket add --title <t> [--body <b>|--body-file <f>] [--index <n>] [--project <id>]");
+    eprintln!("                                                         Plan a ticket (user or root; not a worker)");
+    eprintln!("  ticket edit <id> [--title <t>] [--body <b>|--body-file <f>]");
+    eprintln!("  ticket move <id> --index <n> | ticket remove <id>      Reorder or delete a planned ticket");
+    eprintln!("  ticket assign <id> --worker <run-id>                   Queue a planned ticket on a worker (user or root)");
+    eprintln!("  ticket hold <id> | ticket release <id>                 Hold a planned ticket back, or release it");
+    eprintln!("  ticket stop <task-id>                                  Stop the worker that runs this task");
+    eprintln!("  ticket cancel <task-id>                                Cancel one queued task; the worker runs on");
+    eprintln!("  ticket retry <task-id> [--index <n>]                   Plan a failed or cancelled task again");
+    eprintln!("  ticket pause --worker <run-id> | ticket resume …       Pause or resume a worker's queue");
+    eprintln!("  spawn --ticket <id> --harness <h> [--name <n>] …       Root: start a worker with a planned ticket");
     eprintln!("  hook --event stop|prompt                               Claude Code hook entry (reads stdin)");
     eprintln!("  skill                                                  Print the orchestration skill");
     eprintln!();
@@ -255,7 +290,30 @@ impl From<&str> for CliError {
     }
 }
 
+/// Protocol verbs `notmux agent` still accepts (they existed there before
+/// the protocol moved to `notmux orchestrate`, and no automation verb has
+/// their name). `list`, `get`, `wait` and `stop` are automation verbs under
+/// `notmux agent`, as in notherdr.
+const AGENT_ALIASES: &[&str] = &[
+    "register", "lead", "spawn", "assign", "task", "tasks", "message", "inbox", "ack", "next", "finish", "cancel",
+    "hook", "handoff", "skill",
+];
+
+/// `notmux agent <verb>`: an old protocol verb goes to `orchestrate`.
 pub fn cli_agent(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some(verb) if AGENT_ALIASES.contains(&verb) => cli_orchestrate(args),
+        // `stop` is an orchestration verb with no automation twin.
+        Some("stop") => {
+            eprintln!("error: use `notmux orchestrate stop` to stop orchestration runs");
+            2
+        }
+        _ => super::agent_automation::cli(args),
+    }
+}
+
+/// `notmux orchestrate <verb>`: the protocol every orchestrated agent uses.
+pub fn cli_orchestrate(args: &[String]) -> i32 {
     let Some(verb) = args.first().map(String::as_str) else {
         print_usage();
         return 1;
@@ -267,7 +325,7 @@ pub fn cli_agent(args: &[String]) -> i32 {
     }
     if let Err(msg) = check_flags(verb, &parsed) {
         eprintln!("error: {msg}");
-        eprintln!("Run `notmux agent help` for usage.");
+        eprintln!("Run `notmux orchestrate help` for usage.");
         return 2;
     }
     let me = caller(&parsed);
@@ -290,7 +348,7 @@ pub fn cli_agent(args: &[String]) -> i32 {
         }
         Err(CliError::Usage(msg)) => {
             eprintln!("error: {msg}");
-            eprintln!("Run `notmux agent help` for usage.");
+            eprintln!("Run `notmux orchestrate help` for usage.");
             2
         }
         Err(e) => {
@@ -327,19 +385,109 @@ enum Built {
     Drain(AgentRequest),
     Hook(String),
     Skill,
+    /// `board`, `ticket …`, `spawn --ticket`.
+    Board(BoardRequest),
+}
+
+/// `--index <n>` for a ticket's place among the planned tickets.
+fn index_arg(args: &Args) -> Result<Option<usize>, CliError> {
+    Ok(args.u64_flag("index")?.map(|n| n as usize))
+}
+
+/// The optional ticket body: `--body`, `--body-file`, or none.
+fn body_arg(args: &Args) -> Result<Option<String>, CliError> {
+    if args.flag("body").is_none() && args.flag("body-file").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(text_arg(args, "body")?))
+}
+
+/// `ticket <sub> …`.
+fn build_ticket(args: &Args) -> Result<BoardRequest, CliError> {
+    let sub = args.positional.first().map(String::as_str).unwrap_or("");
+    let id = || -> Result<String, CliError> {
+        args.positional
+            .get(1)
+            .cloned()
+            .ok_or_else(|| CliError::Usage(format!("ticket {sub} <ticket-id>")))
+    };
+    let task = || -> Result<String, CliError> {
+        args.positional
+            .get(1)
+            .cloned()
+            .ok_or_else(|| CliError::Usage(format!("ticket {sub} <task-id>")))
+    };
+    let request = match sub {
+        "list" => BoardRequest::Show {
+            project_id: args.flag("project").map(str::to_string),
+        },
+        "add" => BoardRequest::Add {
+            project_id: args.flag("project").map(str::to_string),
+            title: args.flag("title").ok_or("--title <text> is required")?.to_string(),
+            body: body_arg(args)?.unwrap_or_default(),
+            index: index_arg(args)?,
+        },
+        "edit" => BoardRequest::Edit {
+            ticket_id: id()?,
+            title: args.flag("title").map(str::to_string),
+            body: body_arg(args)?,
+        },
+        "move" => BoardRequest::Move {
+            ticket_id: id()?,
+            index: index_arg(args)?.ok_or("--index <n> is required (0 = first)")?,
+        },
+        "remove" => BoardRequest::Remove { ticket_id: id()? },
+        "assign" => BoardRequest::Assign {
+            ticket_id: id()?,
+            worker_id: args.flag("worker").ok_or("--worker <run-id> is required")?.to_string(),
+            request_id: crate::orchestration::new_id(),
+        },
+        "hold" | "release" => BoardRequest::Hold {
+            ticket_id: id()?,
+            hold: sub == "hold",
+        },
+        "stop" => BoardRequest::Stop { task_id: task()? },
+        "cancel" => BoardRequest::Cancel { task_id: task()? },
+        "retry" => BoardRequest::Retry {
+            task_id: task()?,
+            index: index_arg(args)?,
+        },
+        "pause" | "resume" => BoardRequest::Pause {
+            worker_id: args.flag("worker").ok_or("--worker <run-id> is required")?.to_string(),
+            paused: sub == "pause",
+        },
+        other => {
+            return Err(format!(
+                "unknown ticket command {other:?}; use list, add, edit, move, remove, assign, hold, release, \
+                 stop, cancel, retry, pause or resume"
+            )
+            .into());
+        }
+    };
+    request.validate().map_err(CliError::Agent)?;
+    Ok(request)
+}
+
+/// `--budget`, else notherdr's default; a value that does not fit is an
+/// error, never silently cut.
+fn budget_arg(args: &Args) -> Result<u32, CliError> {
+    match args.u64_flag("budget")? {
+        None => Ok(DEFAULT_START_BUDGET),
+        Some(n) => u32::try_from(n).map_err(|_| CliError::Usage(format!("--budget {n} is too large"))),
+    }
 }
 
 fn build(verb: &str, args: &Args) -> Result<Built, CliError> {
     let request = match verb {
         "register" => AgentRequest::Register {
             harness: harness_arg(args)?,
-            total_start_budget: args.u64_flag("budget")?.unwrap_or(8) as u32,
+            total_start_budget: budget_arg(args)?,
         },
         "lead" => AgentRequest::Lead {
             request_id: crate::orchestration::new_id(),
             project_id: args.flag("project").map(str::to_string),
             harness: harness_arg(args)?,
-            total_start_budget: args.u64_flag("budget")?.unwrap_or(8) as u32,
+            total_start_budget: budget_arg(args)?,
             name: args.flag("name").map(str::to_string),
             cwd: args.flag("cwd").map(str::to_string),
             executable: args.flag("executable").map(str::to_string),
@@ -350,17 +498,47 @@ fn build(verb: &str, args: &Args) -> Result<Built, CliError> {
                 Some(c) => Some(CompletionMode::parse(c).ok_or_else(|| format!("unknown completion {c:?}"))?),
                 None => None,
             };
-            AgentRequest::Spawn {
+            // After `--`: the program for a generic worker, extra launch
+            // arguments (model, effort, …) for the agent adapters.
+            let generic = harness == HarnessKind::Generic;
+            // With a ticket, the server takes the task (and by default the
+            // name) from it.
+            let ticket = args.flag("ticket").map(str::to_string);
+            if ticket.is_some() && (args.flag("task").is_some() || args.flag("task-file").is_some()) {
+                return Err("--ticket brings its own task; drop --task".into());
+            }
+            let spawn = AgentRequest::Spawn {
                 request_id: crate::orchestration::new_id(),
-                name: args.flag("name").ok_or("--name <name> is required")?.to_string(),
+                name: match (args.flag("name"), &ticket) {
+                    (Some(name), _) => name.to_string(),
+                    (None, Some(_)) => String::new(),
+                    (None, None) => return Err("--name <name> is required".into()),
+                },
                 harness,
-                task: text_arg(args, "task")?,
+                task: if ticket.is_some() { String::new() } else { text_arg(args, "task")? },
                 cwd: args.flag("cwd").map(str::to_string),
                 executable: args.flag("executable").map(str::to_string),
-                argv: args.rest.clone(),
+                argv: if generic { args.rest.clone() } else { Vec::new() },
                 completion,
+                agent_args: if generic { Vec::new() } else { args.rest.clone() },
+                pane_id: args.flag("pane").map(str::to_string),
+            };
+            if let Some(ticket_id) = ticket {
+                let request = BoardRequest::Spawn {
+                    ticket_id,
+                    spawn: Box::new(spawn),
+                };
+                request.validate().map_err(CliError::Agent)?;
+                return Ok(Built::Board(request));
             }
+            spawn
         }
+        "board" => {
+            return Ok(Built::Board(BoardRequest::Show {
+                project_id: args.flag("project").map(str::to_string),
+            }));
+        }
+        "ticket" => return Ok(Built::Board(build_ticket(args)?)),
         "assign" => AgentRequest::Assign {
             request_id: crate::orchestration::new_id(),
             worker_id: args.flag("worker").ok_or("--worker <run-id> is required")?.to_string(),
@@ -459,6 +637,14 @@ fn run(verb: &str, args: &Args, me: &Caller) -> Result<Output, CliError> {
         }
         Built::Hook(event) => hook(me, &event),
         Built::Skill => Ok(Output::text(crate::orchestration::bootstrap::SKILL_SOURCE.to_string())),
+        Built::Board(request) => {
+            let value = match call_board(me, request)? {
+                ServerResponse::Board { board } => serde_json::to_value(board),
+                ServerResponse::Ticket { ticket } => serde_json::to_value(ticket),
+                _ => Ok(serde_json::Value::Null),
+            };
+            Ok(Output::json(value.unwrap_or_default()))
+        }
     }
 }
 
@@ -467,11 +653,11 @@ fn run(verb: &str, args: &Args, me: &Caller) -> Result<Output, CliError> {
 /// The messages a hook may deliver within `budget_units` (UTF-16 code
 /// units, the unit notagent caps stdout in; `None` = unlimited). A message
 /// that does not fit is not delivered; it is named so the agent reads it
-/// with `notmux agent inbox`.
+/// with `notmux orchestrate inbox`.
 ///
 /// Hooks never acknowledge. Printing a message proves nothing about the
 /// agent having received it (the harness may drop the hook's output), so
-/// only the agent marks a message read, with `notmux agent ack <id>`;
+/// only the agent marks a message read, with `notmux orchestrate ack <id>`;
 /// until then every hook and every `next` delivers it again.
 #[derive(Debug, PartialEq, Eq)]
 struct Delivery {
@@ -501,7 +687,7 @@ fn select_deliverable(messages: &[MessageRecord], budget_units: Option<usize>) -
         }
     }
     let mut text = String::from(
-        "Unread messages from your NotMux group. After reading one, acknowledge it with the shell command `notmux agent ack <id>`; an unacknowledged message is delivered again.\n",
+        "Unread messages from your NotMux group. After reading one, acknowledge it with the shell command `notmux orchestrate ack <id>`; an unacknowledged message is delivered again.\n",
     );
     for m in &delivered {
         text.push_str(&format!(
@@ -519,7 +705,7 @@ fn select_deliverable(messages: &[MessageRecord], budget_units: Option<usize>) -
             list.push_str(&format!(" and {} more", skipped.len() - 10));
         }
         text.push_str(&format!(
-            "\nNot shown here because of the hook output limit, still unread: message(s) {list}. Read them with `notmux agent inbox --unread`.\n"
+            "\nNot shown here because of the hook output limit, still unread: message(s) {list}. Read them with `notmux orchestrate inbox --unread`.\n"
         ));
     }
     Delivery {
@@ -540,7 +726,8 @@ fn hook_delivery(d: Delivery, as_stop_continuation: bool) -> Output {
 }
 
 fn hook_budget() -> Option<usize> {
-    (harness() == "notagent").then_some(NOTAGENT_HOOK_BUDGET_UNITS)
+    // notagent-lite caps hook stdout the same way (`HOOK_OUTPUT_LIMIT`).
+    matches!(harness().as_str(), "notagent" | "notagent-lite").then_some(NOTAGENT_HOOK_BUDGET_UNITS)
 }
 
 fn unread_inbox(me: &Caller) -> Result<Vec<MessageRecord>, CliError> {
@@ -601,7 +788,7 @@ fn hook(me: &Caller, event: &str) -> Result<Output, CliError> {
             let open_task = current_task_open(me)?;
             if let Some(task_id) = &open_task {
                 let finish_hint = format!(
-                    "Your assignment {task_id} is not reported yet. Run the shell command `notmux agent finish --task {task_id} --outcome succeeded|failed --result …` (or `--result-file <file>`) with what you did, verified, and left out. Then run `notmux agent next --after {task_id}` and wait for the next assignment. If you are waiting for the orchestrator's answer, run `notmux agent next --after {task_id}` and repeat it until messages arrive."
+                    "Your assignment {task_id} is not reported yet. Run the shell command `notmux orchestrate finish --task {task_id} --outcome succeeded|failed --result …` (or `--result-file <file>`) with what you did, verified, and left out. Then run `notmux orchestrate next --after {task_id}` and wait for the next assignment. If you are waiting for the orchestrator's answer, run `notmux orchestrate next --after {task_id}` and repeat it until messages arrive."
                 );
                 if !hook_driven {
                     // First stop without a report: say so at once, after
@@ -662,7 +849,7 @@ fn hook(me: &Caller, event: &str) -> Result<Output, CliError> {
             // Nothing arrived while the hook waited: hand over to the
             // cooperative loop so the worker keeps listening.
             Ok(Output::json(block(
-                "No new assignment arrived yet. Run the shell command `notmux agent next` (it blocks up to 100 s) and repeat it until it returns a task or says you are stopped. Do nothing else meanwhile.".to_string(),
+                "No new assignment arrived yet. Run the shell command `notmux orchestrate next` (it blocks up to 100 s) and repeat it until it returns a task or says you are stopped. Do nothing else meanwhile.".to_string(),
             )))
         }
         other => Err(format!("unknown hook event {other:?}; use stop or prompt").into()),
@@ -695,7 +882,7 @@ fn render_task(task: &AssignmentRecord) -> String {
     s.push('\n');
     s.push_str(task.body.trim_end());
     s.push_str(&format!(
-        "\n\nWhen done, report with `notmux agent finish --task {} --outcome succeeded|failed --result …`, then run `notmux agent next --after {}`.",
+        "\n\nWhen done, report with `notmux orchestrate finish --task {} --outcome succeeded|failed --result …`, then run `notmux orchestrate next --after {}`.",
         task.id, task.id
     ));
     s
@@ -703,56 +890,66 @@ fn render_task(task: &AssignmentRecord) -> String {
 
 // ── Transport ──────────────────────────────────────────────────────────────
 
-/// POST the envelope; retry the same request ID on transport failures.
+/// Send the request to the session server's orchestration (as notherdr's
+/// CLI talks to the herdr server); retry the same request ID on transport
+/// failures, so a lost answer never runs a request twice.
 fn call(me: &Caller, request: &AgentRequest, timeout_secs: u64) -> Result<AgentResponse, CliError> {
-    let token = ensure_token().map_err(CliError::Transport)?;
-    let (host, port) = discover_server().map_err(CliError::Transport)?;
-    let url = format!("http://{host}:{port}/v1/agents");
     let envelope = AgentEnvelope {
         caller: me.clone(),
         request: request.clone(),
     };
-    let body = serde_json::to_string(&envelope).map_err(|e| CliError::Transport(e.to_string()))?;
-    let client = super::local_http_client().map_err(CliError::Transport)?;
+    let body =
+        serde_json::to_string(&ServerRequest::Agent { envelope }).map_err(|e| CliError::Transport(e.to_string()))?;
+    match exchange(&body, timeout_secs, true)? {
+        ServerResponse::Ok { response } => Ok(response),
+        ServerResponse::Error { error } => Err(CliError::Agent(error)),
+        _ => Err(CliError::Transport("unexpected answer from the server".into())),
+    }
+}
+
+/// A board request. A write is sent once: planning a ticket carries no
+/// request id, so a retry after a lost answer could plan it twice.
+fn call_board(me: &Caller, request: BoardRequest) -> Result<ServerResponse, CliError> {
+    let retry_sent = !request.is_write();
+    let body = serde_json::to_string(&ServerRequest::Board {
+        caller: me.clone(),
+        request,
+    })
+    .map_err(|e| CliError::Transport(e.to_string()))?;
+    match exchange(&body, REQUEST_TIMEOUT_SECS, retry_sent)? {
+        ServerResponse::Error { error } => Err(CliError::Agent(error)),
+        response @ (ServerResponse::Board { .. } | ServerResponse::Ticket { .. }) => Ok(response),
+        _ => Err(CliError::Transport("unexpected answer from the server".into())),
+    }
+}
+
+/// Send one server request and read the answer. A server that cannot be
+/// reached is tried again; a request that was sent is tried again only with
+/// `retry_sent`.
+fn exchange(body: &str, timeout_secs: u64, retry_sent: bool) -> Result<ServerResponse, CliError> {
+    let server = super::server_commands::local_server();
     let mut last_error = String::new();
-    for attempt in 0..3 {
+    for attempt in 0..3u64 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(300 * attempt));
         }
-        let sent = client
-            .post(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .body(body.clone())
-            .timeout(Duration::from_secs(timeout_secs))
-            .send();
-        let resp = match sent {
-            Ok(r) => r,
+        let client = match server.connect("notmux-orchestrate", Box::new(|_| {})) {
+            Ok(client) => client,
             Err(e) => {
-                last_error = format!("Request failed: {e}");
+                last_error = format!("cannot reach the notmux server: {e:#}");
                 continue;
             }
         };
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(CliError::Transport(super::LOCAL_AUTH_ERROR.into()));
-        }
-        let status = resp.status();
-        let text = resp.text().map_err(|e| CliError::Transport(format!("Failed to read body: {e}")))?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-            let snippet: String = text.chars().take(300).collect();
-            CliError::Transport(if status.is_success() && snippet.contains("<html") {
-                "the running NotMux predates `agent` support — restart it with the new build".to_string()
-            } else {
-                format!("Server returned {status} with a non-JSON body: {snippet}")
-            })
-        })?;
-        if let Some(error) = value.get("error") {
-            let err: AgentError = serde_json::from_value(error.clone()).unwrap_or_else(|_| {
-                AgentError::new(AgentErrorCode::StorageFailed, error.to_string())
-            });
-            return Err(CliError::Agent(err));
-        }
-        return serde_json::from_value(value).map_err(|e| CliError::Transport(format!("unexpected answer: {e}")));
+        let answer = match client.extension(body, Duration::from_secs(timeout_secs)) {
+            Ok(answer) => answer,
+            Err(e) if retry_sent => {
+                last_error = format!("{e:#}");
+                continue;
+            }
+            Err(e) => return Err(CliError::Transport(format!("{e:#} (the request may have been applied)"))),
+        };
+        return serde_json::from_str::<ServerResponse>(&answer)
+            .map_err(|e| CliError::Transport(format!("unexpected answer: {e}")));
     }
     Err(CliError::Transport(last_error))
 }
@@ -856,7 +1053,7 @@ mod tests {
         let text = d.text.clone();
         let prompt = hook_delivery(d, false);
         assert!(prompt.ack_after.is_empty());
-        assert!(matches!(prompt.rendered, Rendered::Text(ref t) if t.contains("(id m2)") && t.contains("notmux agent ack <id>")));
+        assert!(matches!(prompt.rendered, Rendered::Text(ref t) if t.contains("(id m2)") && t.contains("notmux orchestrate ack <id>")));
         let d = select_deliverable(&[message(1, "a")], None);
         let stop = hook_delivery(d, true);
         assert!(stop.ack_after.is_empty());

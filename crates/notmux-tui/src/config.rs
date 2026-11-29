@@ -54,8 +54,9 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
+        // Follow the NotMux app's theme.
         Self {
-            name: "catppuccin".into(),
+            name: "notmux".into(),
             custom: Vec::new(),
         }
     }
@@ -248,6 +249,9 @@ pub enum PaneBorders {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ui {
     pub sidebar_width: u16,
+    /// Bounds for dragging the sidebar edge (herdr: 18 and 36).
+    pub sidebar_min_width: u16,
+    pub sidebar_max_width: u16,
     pub sidebar_start_collapsed: bool,
     pub mouse_capture: bool,
     pub copy_on_select: bool,
@@ -277,6 +281,8 @@ impl Default for Ui {
     fn default() -> Self {
         Self {
             sidebar_width: 26,
+            sidebar_min_width: SIDEBAR_MIN_WIDTH,
+            sidebar_max_width: SIDEBAR_MAX_WIDTH,
             sidebar_start_collapsed: false,
             mouse_capture: true,
             copy_on_select: true,
@@ -330,6 +336,7 @@ impl Default for Config {
             worktree_directory: None,
             experimental: Experimental::default(),
             kitty_graphics: true,
+            app_theme: "dark".into(),
         }
     }
 }
@@ -346,6 +353,8 @@ pub struct Config {
     pub experimental: Experimental,
     /// `[terminal] kitty_graphics` (default on).
     pub kitty_graphics: bool,
+    /// The theme selected in the NotMux app (`theme.name = "notmux"`).
+    pub app_theme: String,
 }
 
 fn style_fields(
@@ -498,18 +507,49 @@ fn strings(item: &Item) -> Option<Vec<String>> {
     Some(array.iter().filter_map(Value::as_str).map(str::to_string).collect())
 }
 
-/// `#RGB` or `#RRGGBB`.
+/// herdr's color values: `reset` (also `default`, `none`, `transparent`:
+/// the terminal's own color), `#RGB`, `#RRGGBB`, `rgb(r, g, b)` and the
+/// ANSI color names.
 pub fn parse_color(text: &str) -> Option<Color> {
-    let hex = text.strip_prefix('#')?;
-    let digit = |i: usize, len: usize| u8::from_str_radix(hex.get(i..i + len)?, 16).ok();
-    match hex.len() {
-        3 => {
-            let (r, g, b) = (digit(0, 1)?, digit(1, 1)?, digit(2, 1)?);
-            Some(Color::Rgb(r * 17, g * 17, b * 17))
-        }
-        6 => Some(Color::Rgb(digit(0, 2)?, digit(2, 2)?, digit(4, 2)?)),
-        _ => None,
+    let text = text.trim().to_lowercase();
+    if let Some(hex) = text.strip_prefix('#') {
+        let digit = |i: usize, len: usize| u8::from_str_radix(hex.get(i..i + len)?, 16).ok();
+        return match hex.len() {
+            3 => {
+                let (r, g, b) = (digit(0, 1)?, digit(1, 1)?, digit(2, 1)?);
+                Some(Color::Rgb(r * 17, g * 17, b * 17))
+            }
+            6 => Some(Color::Rgb(digit(0, 2)?, digit(2, 2)?, digit(4, 2)?)),
+            _ => None,
+        };
     }
+    if let Some(inner) = text.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<u8> = inner.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        return match parts[..] {
+            [r, g, b] => Some(Color::Rgb(r, g, b)),
+            _ => None,
+        };
+    }
+    Some(match text.as_str() {
+        "reset" | "default" | "none" | "transparent" => Color::Reset,
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" | "purple" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "white" => Color::White,
+        "gray" | "grey" => Color::Gray,
+        "darkgray" | "darkgrey" => Color::DarkGray,
+        "lightred" => Color::LightRed,
+        "lightgreen" => Color::LightGreen,
+        "lightyellow" => Color::LightYellow,
+        "lightblue" => Color::LightBlue,
+        "lightmagenta" => Color::LightMagenta,
+        "lightcyan" => Color::LightCyan,
+        _ => return None,
+    })
 }
 
 fn expand_home(path: &str) -> PathBuf {
@@ -592,7 +632,7 @@ impl Config {
         }
         if let Some(theme) = doc.get("theme").and_then(Item::as_table_like) {
             if let Some(name) = theme.get("name").and_then(Item::as_str) {
-                if Palette::named(name).is_some() {
+                if name == "notmux" || Palette::named(name).is_some() {
                     self.theme.name = name.to_string();
                 } else {
                     problems.push(format!(
@@ -633,6 +673,18 @@ impl Config {
                 u.sidebar_width = u16::try_from(w)
                     .unwrap_or(26)
                     .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+            }
+            // herdr's `validated_sidebar_bounds`: an inverted pair is ignored.
+            let bound = |key: &str| {
+                ui.get(key)
+                    .and_then(Item::as_integer)
+                    .and_then(|w| u16::try_from(w).ok())
+            };
+            let min = bound("sidebar_min_width").unwrap_or(u.sidebar_min_width);
+            let max = bound("sidebar_max_width").unwrap_or(u.sidebar_max_width);
+            if min <= max {
+                u.sidebar_min_width = min;
+                u.sidebar_max_width = max;
             }
             if let Some(n) = ui.get("mouse_scroll_lines").and_then(Item::as_integer) {
                 u.mouse_scroll_lines = u16::try_from(n).unwrap_or(3).clamp(1, 100);
@@ -749,7 +801,11 @@ impl Config {
     }
 
     pub fn palette(&self) -> Palette {
-        let mut palette = Palette::named(&self.theme.name).unwrap_or_default();
+        let mut palette = if self.theme.name == "notmux" {
+            crate::apptheme::palette(&self.app_theme).unwrap_or_default()
+        } else {
+            Palette::named(&self.theme.name).unwrap_or_default()
+        };
         for (key, color) in &self.theme.custom {
             let slot = match key.as_str() {
                 "accent" => &mut palette.accent,

@@ -25,9 +25,11 @@ terminal of the same server, the client never shows its own terminal.
 - **Workspace**: the top-level container, one per repository, task or
   investigation. A new workspace is named after its directory. Its state in
   the sidebar is the most urgent state of the agents in it.
-- **Tab**: a layout inside a workspace (`agents`, `logs`, `server`, …).
 - **Pane**: a real terminal on one of the machines. Panes can be split right
   or down, swapped, resized, zoomed, renamed and closed.
+- **Tab**: as in the NotMux app, panes stack: every place in the layout
+  holds one or more terminals as tabs (the app's tab groups), one shown.
+  There is no tab bar above the layout; each place has its own tab strip.
 - **Agent states** (herdr's): `●` yellow working, `●` red blocked (needs
   you), `●` teal done (finished while you did not look), `○` green idle
   (seen), `·` unknown. Done turns idle once the pane was visible. States come
@@ -35,19 +37,63 @@ terminal of the same server, the client never shows its own terminal.
 
 ## Screen
 
-- **Sidebar** (26 columns, `prefix+b`): **Spaces** above — each workspace
-  with its state and, for local directories, its git branch and ahead/behind
-  counts (refreshed every 1.5 s); **Agents** below — every agent with machine
-  (when several), workspace, tab, name and state. Agents not shown in any tab
-  are listed as "not open". Click a workspace to switch, an agent to go to
-  it; right-click for a menu.
-- **Tab bar**: the active workspace's tabs with their state, `+` for a new
-  tab, and on the right disconnected machines, the workspace and the mode
-  (PREFIX, NAVIGATE, RESIZE, COPY).
-- **Panes**: a tab with one pane shows it without frame; split tabs give
-  every pane a frame with its name in the top border, the focused one in the
-  accent colour. `@host` when several machines are connected; `↑n` while
-  scrolled back.
+- **Sidebar** (26 columns, `prefix+b`): **Projects** above — the NotMux
+  app's projects from `workspace.json` in the same config directory, as the
+  app lists them: folders with their projects, worktrees under their main
+  project, the project's colored folder icon, its name, its terminal count,
+  the worktree count and the rolled-up agent state. Projects do not expand:
+  the agents are listed below. Clicking a project opens it with the app's
+  layout of it (splits with their sizes, tab groups as stacks) — the
+  same terminals, when the app runs on the session server
+  (`NOTMUX_SESSION_BACKEND=server` or the "NotMux server" backend); a
+  project without running terminals opens a shell in its directory. Changes
+  to the app's layout are followed within two seconds; until then the
+  arrangement made here (moved, stacked, added tabs) stays, and tabs added
+  here are kept when the app's layout changes. Workspaces of this client
+  only follow under "this terminal". **Agents** below — every agent with
+  machine (when several), workspace, name and state, local and on SSH
+  machines. The last row shows the mode (PREFIX, NAVIGATE, RESIZE, COPY),
+  disconnected machines and a named session, else the help key.
+  Right-click for a menu.
+- **Colors**: by default (`theme.name = "notmux"`) the NotMux app's theme,
+  computed like the app does (page background, surfaces, text, muted,
+  accent and status colors, the app's terminal palette); the app's agent
+  indicators (a spinner while working, nothing when idle). herdr's themes
+  stay selectable.
+- **Panes**: no frames; thin lines between them. Above every pane its tab
+  strip, like the app's: one tab per stacked terminal with its agent state,
+  name and `×` (close), the shown tab raised (in the accent colour in the
+  focused pane), `+` for a new tab in that stack. `@host` when several
+  machines are connected; `↑n` while scrolled back.
+- **The arrangement comes from the server**: a workspace of an app project,
+  and this client's own workspaces on this machine (kept as `tui:`
+  projects), show the session server's tree. Dragging, splitting, new tabs,
+  closing, swapping, resizing (keys and dragged separators) and switching
+  tabs go to the server as operations and come back as the new tree — in
+  the app and every other client at the same time; the focus is shared as
+  well. The orchestrator arranges the same trees with `notmux pane …` (see
+  [Agent orchestration](agent-orchestration.md#arranging-panes)).
+  Workspaces of SSH machines stay this client's own. Pane names given here
+  and zoom stay in this client.
+- **Orchestrated workers**: the server places a worker beside its root —
+  the first splits the root to the right, later ones go below the previous
+  worker (notherdr's placement); a root opened with `lead` becomes a tab on
+  the focused pane. Workers started while this client was away appear when
+  it connects. `notmux agent focus` focuses the agent's pane; `notmux agent
+  attach <target>` opens the TUI zoomed into it.
+- **Drag and drop**: drag a tab onto a pane — onto its middle to stack it
+  there, near an edge to put it beside (left, right) or above / below
+  (top, bottom); the target zone is highlighted while dragging. Clicking a
+  tab shows it. A split inside one tab of an app tab group is shown as
+  further tabs of that stack.
+- **Resource bar** (notherdr's): one row below the panes, centered,
+  `CPU 12% | RAM 8.0/32.0 GiB | SSD 240.0/512.0 GiB` of the focused
+  terminal's machine — asked from its server every 2 seconds, so an SSH
+  machine shows its own values. When the line does not fit it shows the
+  percentages (`CPU 12% | RAM 25% | SSD 47%`); unknown values, or a
+  disconnected machine, show `--`. The disk is the one holding the server's
+  working directory; its free space is what macOS reports as available,
+  purgeable space included (more than `df` shows).
 - **Toasts**: messages and notifications at the top right.
 
 ## Keys
@@ -56,7 +102,7 @@ The defaults are herdr's. Prefix: **`ctrl+b`**, then:
 
 | Key | Action |
 |---|---|
-| `c` | new tab (on the focused terminal's machine, in its directory) |
+| `c` | new tab in the focused pane's stack (on its machine, in its directory) |
 | `v` / `minus` | split right / down |
 | `h` `j` `k` `l` | focus the pane to the left / below / above / right |
 | `shift+h/j/k/l` | swap with that pane |
@@ -66,8 +112,8 @@ The defaults are herdr's. Prefix: **`ctrl+b`**, then:
 | `r` | resize mode: `h/j/k/l` or arrows, `esc` ends |
 | `[` | copy mode |
 | `e` | open the pane's scrollback in `$EDITOR` (popup) |
-| `n` / `p`, `1`–`9` | next / previous tab, tab n |
-| `shift+t` / `shift+x` | rename / close tab |
+| `n` / `p`, `1`–`9` | next / previous tab, tab n of the focused stack |
+| `shift+t` / `shift+x` | rename / close the shown tab (= the pane) |
 | `shift+p` | rename pane |
 | `shift+n` | new workspace |
 | `shift+g` | new git worktree workspace (asks for the branch) |
@@ -76,6 +122,7 @@ The defaults are herdr's. Prefix: **`ctrl+b`**, then:
 | `g` | go to: every agent and terminal by workspace; `/` search (name, agent, tab, workspace, branch, path), `b w i d` filter blocked / working / idle / done, `a` all, `left`/`right` previous / next workspace, `enter` go |
 | `o` | go to the latest notification (an agent that finished or needs input) |
 | `b` | toggle the sidebar |
+| `shift+b` | the project's kanban board (opens a board pane beside the focused pane, or shows it) |
 | `s` | settings (theme, sidebar, reload config) |
 | `shift+r` | reload the config |
 | `?` | key help; `/` filters it |
@@ -94,6 +141,31 @@ when the prefix is something else); `/` and `?` search forward / backward
 `space` starts a selection, `V` selects lines, `y` or `enter` copies, `esc`
 clears the selection or search, then leaves; `q` leaves. Output stays live.
 
+**Board panes** (`prefix+shift+b`, see [Agent orchestration](agent-orchestration.md#kanban-board)):
+the project's planned tickets and its orchestrated assignments in six
+columns (Planned, Queued, Running, Done, Failed, Cancelled); a narrow pane
+shows one column at a time. The finished columns show the newest ten cards.
+In a focused board:
+
+| Key | Card | Effect |
+|---|---|---|
+| arrows, `h/j/k/l` | any | select (a click selects too) |
+| `n` | — | plan a ticket |
+| `e` / `b` | planned | edit the title / the description |
+| `J` / `K` | planned | move down / up |
+| `H` | planned | hold the ticket back, or release it |
+| `d` | planned | delete |
+| `s` | running | stop its worker (its queued cards are cancelled) |
+| `c` | queued | cancel this card; the worker runs on |
+| `p` | queued, running | pause or resume the worker's queue |
+| `R` | failed, cancelled | plan it again as a new ticket |
+| `g` | with a live worker | go to the worker's pane |
+| `a` | — | show all cards of a finished column, or the newest ten |
+| `enter` / `esc` | any | open / close the full detail |
+| `r` | — | reload |
+
+The selected card's task, result and keys show below the columns.
+
 **Text fields** (rename dialogs, filters, searches) take herdr's editing
 keys: `ctrl+a/e`, `ctrl+b/f`, `alt+b/f`, `ctrl+h`/`ctrl+d`, `ctrl+u/k`,
 `ctrl+w`, `alt+d`, `ctrl+y`.
@@ -103,6 +175,15 @@ border to resize; drag in a pane to select text (copied on release; `shift`
 selects even when the program uses the mouse); right-click for menus on
 panes, tabs, workspaces and agents. Programs that use the mouse get clicks,
 drags and the wheel. Paste is passed on as bracketed paste.
+
+The pointer shows what the mouse does, like in the app: a resize arrow over
+a split border (`ew-resize` / `ns-resize`), a hand over what a click opens
+(`pointer`), a closed hand while a tab is dragged (`grabbing`), the arrow
+elsewhere. `notmux tui` asks the outer terminal for these shapes with OSC 22
+(CSS cursor names); the NotMux app, kitty, Ghostty and foot show them,
+terminals without OSC 22 ignore the request. The NotMux app shows OSC 22
+shapes of any program, and reports pointer motion without a button to
+programs that ask for it (mode 1003).
 
 ## Config
 
@@ -137,10 +218,10 @@ mouse_scroll_lines = 3
 confirm_close = true
 prompt_new_tab_name = true
 prompt_new_workspace_name = false
-pane_borders = "auto"                   # auto (when split) | always | never
+pane_borders = "auto"                   # accepted, ignored (no frames, tab strips)
 pane_scrollbars = true
-hide_tab_bar_when_single_tab = false
-tab_bar_position = "top"                # top | bottom
+hide_tab_bar_when_single_tab = false    # accepted, ignored (no tab bar)
+tab_bar_position = "top"                # accepted, ignored (no tab bar)
 status_indicators = "dots"              # dots | symbols (◐ working, × blocked, ✓ done)
 show_agent_labels_on_pane_borders = false
 bell = false                            # NotMux extra: terminal bell on notifications
@@ -233,13 +314,15 @@ exits; a **pane** command opens a zoomed tab that closes with the command; a
 
 ## Layout and restore
 
-The layout (workspaces, tabs, splits, ratios, focus, zoom, names) is saved on
-the first connected server and comes back on the next `notmux tui`; layouts
-saved before workspaces existed become one workspace. After a server crash or
-a machine restart the terminals of the saved layout are started again in
-their directories, behind their earlier output, and an agent conversation
-recorded by the agent hooks is resumed (`claude --resume`, `codex resume`, …;
-local terminals, following the app's "resume agent sessions" setting). A
+The layout (workspaces, splits, stacks, ratios, focus, zoom, names) is saved
+on the first connected server and comes back on the next `notmux tui`;
+layouts saved before workspaces existed become one workspace, and the
+further tabs of older layouts are stacked onto the first. After `notmux server
+stop`, a server crash or a machine restart the terminals of the saved layout
+are started again in their directories, behind their earlier output, and the
+server resumes an agent conversation recorded by the agent hooks
+(`claude --resume`, `codex resume`, …; following the "resume agent
+sessions" setting). A
 server upgrade (`notmux server upgrade`, or a newer client) does not
 interrupt the client: it reconnects and continues.
 
@@ -274,7 +357,7 @@ notmux server --session work list  # every server command takes --session
 
 A named session is a separate server with its own terminals, socket and
 saved state under `<config dir>/sessions/<name>`; the app always uses the
-default one. The tab bar shows the session's name.
+default one. The sidebar's last row shows the session's name.
 
 ## Plugins
 

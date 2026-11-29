@@ -74,3 +74,41 @@ fn a_rebuilt_binary_replaces_the_previous_orchestration_entry() {
     assert!(list.iter().all(|e| !e["command"].as_str().unwrap().contains("/old/notmux")));
     assert_eq!(list.iter().filter(|e| e["event"] == "Stop").count(), 1, "only the status Stop hook");
 }
+
+/// notagent-lite gets notagent's hooks under its own kind, minus the
+/// permission pair it does not raise; notherdr's entries stay.
+#[test]
+fn notagent_lite_install_skips_permission_events_and_keeps_foreign_hooks() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).map_err(|e| e.to_string())?;
+    let herdr = "bash '/h/hooks/herdr-agent-state.sh' idle";
+    std::fs::write(
+        agent_dir.join("hooks.json"),
+        format!(r#"[{{"event": "Stop", "command": "{herdr}", "timeout_ms": 5000}}]"#),
+    )
+    .map_err(|e| e.to_string())?;
+
+    install_notagent_lite_at(&agent_dir, "/opt/notmux")?;
+    let text = std::fs::read_to_string(agent_dir.join("hooks.json")).map_err(|e| e.to_string())?;
+    let list: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    assert_eq!(list.first().and_then(|e| e["command"].as_str()), Some(herdr));
+    let ours: Vec<&Value> = list
+        .iter()
+        .filter(|e| e["command"].as_str().is_some_and(is_notmux_hook_command))
+        .collect();
+    let events: Vec<&str> = ours.iter().filter_map(|e| e["event"].as_str()).collect();
+    assert_eq!(
+        events,
+        ["SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "Interrupt", "UserPromptSubmit"]
+    );
+    for entry in &ours[..ours.len() - 1] {
+        let command = entry["command"].as_str().unwrap_or_default();
+        assert!(!command.contains("--kind notagent "), "{command}");
+        assert!(!command.contains("--title notagent "), "{command}");
+    }
+    assert!(ours
+        .iter()
+        .any(|e| e["command"].as_str().is_some_and(|c| c.contains("--kind notagent-lite"))));
+    Ok(())
+}

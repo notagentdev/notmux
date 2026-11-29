@@ -24,6 +24,9 @@ pub fn cli_hooks(args: &[String]) -> i32 {
         ("setup", Some("notagent")) | ("install", Some("notagent")) => {
             agent_hooks::install_notagent()
         }
+        ("setup", Some("notagent-lite")) | ("install", Some("notagent-lite")) => {
+            agent_hooks::install_notagent_lite()
+        }
         ("setup", Some("kimi")) | ("install", Some("kimi")) => agent_hooks::install_kimi(),
         ("setup", Some("shell")) | ("install", Some("shell")) => agent_hooks::install_shell(),
         ("uninstall", None) => {
@@ -38,10 +41,11 @@ pub fn cli_hooks(args: &[String]) -> i32 {
         ("uninstall", Some("claude")) => agent_hooks::uninstall_claude(),
         ("uninstall", Some("codex")) => agent_hooks::uninstall_codex(),
         ("uninstall", Some("notagent")) => agent_hooks::uninstall_notagent(),
+        ("uninstall", Some("notagent-lite")) => agent_hooks::uninstall_notagent_lite(),
         ("uninstall", Some("kimi")) => agent_hooks::uninstall_kimi(),
         ("uninstall", Some("shell")) => agent_hooks::uninstall_shell(),
         ("list", _) => {
-            println!("Available agents: claude, codex, notagent, kimi, shell");
+            println!("Available agents: claude, codex, notagent, notagent-lite, kimi, shell");
             println!("Usage: notmux hooks setup [agent]");
             println!("       notmux hooks uninstall [agent]");
             Ok(())

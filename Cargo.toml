@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "mobile/native", "crates/notmux-core", "crates/notmux-git", "crates/notmux-views-git", "crates/notmux-views-services", "crates/notmux-views-sidebar", "crates/notmux-views-terminal", "crates/notmux-terminal", "crates/notmux-tui", "crates/notmux-layout", "crates/notmux-state", "crates/notmux-hooks", "crates/notmux-workspace", "crates/notmux-ui", "crates/notmux-files", "crates/notmux-markdown", "crates/notmux-extensions", "crates/notmux-ext-claude", "crates/notmux-ext-codex", "crates/notmux-ext-updater", "crates/notmux-services", "crates/notmux-remote-client", "crates/notmux-views-remote", "crates/notmux-theme", "crates/notagent-theme"]
+members = [".", "mobile/native", "crates/notmux-core", "crates/notmux-git", "crates/notmux-views-git", "crates/notmux-views-services", "crates/notmux-views-sidebar", "crates/notmux-views-terminal", "crates/notmux-terminal", "crates/notmux-tui", "crates/notmux-layout", "crates/notmux-state", "crates/notmux-hooks", "crates/notmux-workspace", "crates/notmux-ui", "crates/notmux-files", "crates/notmux-markdown", "crates/notmux-extensions", "crates/notmux-ext-claude", "crates/notmux-ext-codex", "crates/notmux-ext-updater", "crates/notmux-services", "crates/notmux-views-remote", "crates/notmux-theme", "crates/notagent-theme"]
 exclude = ["vendor/sum_tree"]
 resolver = "2"
 
@@ -28,9 +28,9 @@ notmux-tui = { path = "crates/notmux-tui" }
 notmux-services = { path = "crates/notmux-services" }
 notmux-views-services = { path = "crates/notmux-views-services" }
 notmux-views-sidebar = { path = "crates/notmux-views-sidebar" }
-notmux-remote-client = { path = "crates/notmux-remote-client" }
 notmux-views-remote = { path = "crates/notmux-views-remote" }
 notmux-workspace = { path = "crates/notmux-workspace" }
+notmux-layout = { path = "crates/notmux-layout" }
 notmux-ui = { path = "crates/notmux-ui" }
 notmux-theme = { path = "crates/notmux-theme" }
 notmux-files = { path = "crates/notmux-files" }

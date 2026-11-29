@@ -8,6 +8,10 @@ description = "Terminal client for the NotMux session server (notmux tui)"
 [dependencies]
 notmux-terminal = { path = "../notmux-terminal" }
 notmux-core = { path = "../notmux-core" }
+notmux-state = { path = "../notmux-state" }
+notmux-layout = { path = "../notmux-layout" }
+notmux-git = { path = "../notmux-git" }
+notagent_theme = { path = "../notagent-theme" }
 alacritty_terminal = "0.25"
 ratatui = "0.30"
 anyhow = "1.0"
@@ -18,3 +22,12 @@ serde_json = "1.0"
 toml_edit = "0.22"
 regex = "1.10"
 base64 = "0.22"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+libc = "0.2"
+# Same crossterm as ratatui's; the feature switches its event source from mio
+# to poll(2) on the tty. The mio source spins forever inside `event::poll`
+# once the tty hangs up (read returns 0/EIO and its inner loop never breaks),
+# so a client whose window closed never got back to its signal check.
+crossterm = { version = "0.29", features = ["use-dev-tty"] }

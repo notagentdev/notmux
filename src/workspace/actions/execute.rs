@@ -323,332 +323,44 @@ fn execute_action_inner(
             );
             ActionResult::Ok(None)
         }
-        ActionRequest::GitStatus { project_id } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let status = crate::git::get_git_status(std::path::Path::new(&path));
-                ActionResult::Ok(Some(
-                    serde_json::to_value(status).expect("BUG: GitStatus must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitDiffSummary { project_id } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let summary = crate::git::get_diff_file_summary(std::path::Path::new(&path));
-                ActionResult::Ok(Some(
-                    serde_json::to_value(summary).expect("BUG: FileDiffSummary must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitDiff {
-            project_id,
-            mode,
-            ignore_whitespace,
-            file_path,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let diff = if let Some(file_path) = file_path {
-                    crate::git::get_diff_for_file_with_options(
-                        std::path::Path::new(&path),
-                        mode,
-                        ignore_whitespace,
-                        &file_path,
-                    )
-                } else {
-                    crate::git::get_diff_with_options(
-                        std::path::Path::new(&path),
-                        mode,
-                        ignore_whitespace,
-                    )
-                };
-                match diff {
-                    Ok(diff) => ActionResult::Ok(Some(
-                        serde_json::to_value(diff).expect("BUG: DiffResult must serialize"),
-                    )),
-                    Err(e) => ActionResult::Err(e),
-                }
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitBranches { project_id } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let branches =
-                    crate::git::get_available_branches_for_worktree(std::path::Path::new(&path));
-                ActionResult::Ok(Some(
-                    serde_json::to_value(branches).expect("BUG: branches must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitFileContents {
-            project_id,
-            file_path,
-            mode,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                let repo_path = p.path.clone();
-                let (old, new) = crate::git::get_file_contents_for_diff(
-                    std::path::Path::new(&repo_path),
-                    &file_path,
-                    mode,
-                );
-                ActionResult::Ok(Some(serde_json::json!({
-                    "old_content": old,
-                    "new_content": new,
-                })))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitCommitLog {
-            project_id,
-            skip,
-            count,
-            branch,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let entries = crate::git::get_commit_log(
-                    std::path::Path::new(&path),
-                    skip,
-                    count,
-                    branch.as_deref(),
-                );
-                ActionResult::Ok(Some(
-                    serde_json::to_value(entries).expect("BUG: CommitLogEntry must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitListBranches { project_id } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let branches = crate::git::list_branches(std::path::Path::new(&path));
-                ActionResult::Ok(Some(
-                    serde_json::to_value(branches).expect("BUG: branches must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitWorkingTreeStatus { project_id } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = p.path.clone();
-                let status = crate::git::get_working_tree_status(std::path::Path::new(&path));
-                ActionResult::Ok(Some(
-                    serde_json::to_value(status).expect("BUG: WorkingTreeStatus must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitStageFile {
-            project_id,
-            file_path,
-        } => match ws.project(&project_id) {
-            Some(p) => match crate::git::stage_file(std::path::Path::new(&p.path), &file_path) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitUnstageFile {
-            project_id,
-            file_path,
-        } => match ws.project(&project_id) {
-            Some(p) => match crate::git::unstage_file(std::path::Path::new(&p.path), &file_path) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitStageAll { project_id } => match ws.project(&project_id) {
-            Some(p) => match crate::git::stage_all(std::path::Path::new(&p.path)) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitUnstageAll { project_id } => match ws.project(&project_id) {
-            Some(p) => match crate::git::unstage_all(std::path::Path::new(&p.path)) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitDiscardFile {
-            project_id,
-            file_path,
-            is_untracked,
-        } => match ws.project(&project_id) {
-            Some(p) => match crate::git::discard_file(
-                std::path::Path::new(&p.path),
-                &file_path,
-                is_untracked,
-            ) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitCommit {
-            project_id,
-            message,
-            amend,
-            signoff,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                match crate::git::commit(std::path::Path::new(&p.path), &message, amend, signoff) {
-                    Ok(()) => ActionResult::Ok(None),
-                    Err(e) => ActionResult::Err(e),
-                }
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitUncommit { project_id } => match ws.project(&project_id) {
-            Some(p) => match crate::git::uncommit(std::path::Path::new(&p.path)) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitFetch { project_id } => match ws.project(&project_id) {
-            Some(p) => match crate::git::fetch_all(std::path::Path::new(&p.path)) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitPull { project_id } => match ws.project(&project_id) {
-            Some(p) => match crate::git::pull(std::path::Path::new(&p.path)) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(e),
-            },
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::GitPush { project_id } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = std::path::Path::new(&p.path);
-                match crate::git::get_current_branch(path) {
-                    Some(branch) => match crate::git::push_branch(path, &branch) {
-                        Ok(()) => ActionResult::Ok(None),
-                        Err(e) => ActionResult::Err(e),
-                    },
-                    None => ActionResult::Err("No current branch (detached HEAD?)".to_string()),
-                }
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::ListFiles {
-            project_id,
-            show_ignored,
-            show_hidden,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                let path = match std::path::Path::new(&p.path).canonicalize() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return ActionResult::Err(format!("Cannot resolve project path: {}", e));
-                    }
-                };
-                let files = notmux_files::file_search::FileSearchDialog::scan_files(
-                    &path,
-                    show_ignored,
-                    show_hidden,
-                );
-                ActionResult::Ok(Some(
-                    serde_json::to_value(files).expect("BUG: FileEntry must serialize"),
-                ))
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::ReadFile {
-            project_id,
-            relative_path,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                let canonical = match resolve_project_file(&p.path, &relative_path) {
-                    Ok(c) => c,
-                    Err(e) => return ActionResult::Err(e),
-                };
-                match std::fs::read_to_string(&canonical) {
-                    Ok(content) => {
-                        ActionResult::Ok(Some(serde_json::json!({ "content": content })))
-                    }
-                    Err(e) => ActionResult::Err(format!("Cannot read file: {}", e)),
-                }
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::FileSize {
-            project_id,
-            relative_path,
-        } => match ws.project(&project_id) {
-            Some(p) => {
-                let canonical = match resolve_project_file(&p.path, &relative_path) {
-                    Ok(c) => c,
-                    Err(e) => return ActionResult::Err(e),
-                };
-                match std::fs::metadata(&canonical) {
-                    Ok(m) => ActionResult::Ok(Some(serde_json::json!({ "size": m.len() }))),
-                    Err(e) => ActionResult::Err(format!("Cannot read file: {}", e)),
-                }
-            }
-            None => ActionResult::Err(format!("project not found: {}", project_id)),
-        },
-        ActionRequest::SearchContent {
-            project_id,
-            query,
-            case_sensitive,
-            mode,
-            max_results,
-            file_glob,
-            context_lines,
-        } => {
-            if let Some(ref glob) = file_glob
-                && (glob.contains("..") || glob.starts_with('/'))
-            {
-                return ActionResult::Err(
-                    "file_glob must not contain '..' or start with '/'".to_string(),
-                );
-            }
+        // Git and files only need the project's directory; the session
+        // server runs the same code for clients on other machines.
+        action @ (ActionRequest::GitStatus { .. }
+        | ActionRequest::GitDiffSummary { .. }
+        | ActionRequest::GitDiff { .. }
+        | ActionRequest::GitBranches { .. }
+        | ActionRequest::GitFileContents { .. }
+        | ActionRequest::GitCommitLog { .. }
+        | ActionRequest::GitListBranches { .. }
+        | ActionRequest::GitWorkingTreeStatus { .. }
+        | ActionRequest::GitStageFile { .. }
+        | ActionRequest::GitUnstageFile { .. }
+        | ActionRequest::GitStageAll { .. }
+        | ActionRequest::GitUnstageAll { .. }
+        | ActionRequest::GitDiscardFile { .. }
+        | ActionRequest::GitCommit { .. }
+        | ActionRequest::GitUncommit { .. }
+        | ActionRequest::GitFetch { .. }
+        | ActionRequest::GitPull { .. }
+        | ActionRequest::GitPush { .. }
+        | ActionRequest::ListFiles { .. }
+        | ActionRequest::ReadFile { .. }
+        | ActionRequest::FileSize { .. }
+        | ActionRequest::SearchContent { .. }
+        | ActionRequest::RenameFile { .. }
+        | ActionRequest::DeleteFile { .. }
+        | ActionRequest::CreateFile { .. }
+        | ActionRequest::CreateDirectory { .. }) => {
+            let project_id = notmux_core::remote_project::server_action_project(&action)
+                .unwrap_or_default()
+                .to_string();
             match ws.project(&project_id) {
                 Some(p) => {
-                    let path = match std::path::Path::new(&p.path).canonicalize() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return ActionResult::Err(format!("Cannot resolve project path: {}", e));
-                        }
-                    };
-                    let search_mode = match mode.as_str() {
-                        "regex" => notmux_files::content_search::SearchMode::Regex,
-                        "fuzzy" => notmux_files::content_search::SearchMode::Fuzzy,
-                        _ => notmux_files::content_search::SearchMode::Literal,
-                    };
-                    let config = notmux_files::content_search::ContentSearchConfig {
-                        case_sensitive,
-                        mode: search_mode,
-                        max_results,
-                        file_glob,
-                        context_lines,
-                        show_ignored: false,
-                        show_hidden: false,
-                    };
-                    let cancelled = std::sync::atomic::AtomicBool::new(false);
-                    let mut results = Vec::new();
-                    notmux_files::content_search::search_content(
-                        &path,
-                        &query,
-                        &config,
-                        &cancelled,
-                        &mut |result| results.push(result),
-                    );
-                    ActionResult::Ok(Some(
-                        serde_json::to_value(results)
-                            .expect("BUG: FileSearchResult must serialize"),
-                    ))
+                    let path = p.path.clone();
+                    match super::path_actions::execute(action, &path) {
+                        Ok(value) => ActionResult::Ok(value),
+                        Err(e) => ActionResult::Err(e),
+                    }
                 }
                 None => ActionResult::Err(format!("project not found: {}", project_id)),
             }
@@ -711,108 +423,6 @@ fn execute_action_inner(
         | ActionRequest::StopAllServices { .. }
         | ActionRequest::ReloadServices { .. } => {
             ActionResult::Err("service actions must be handled via ServiceManager".to_string())
-        }
-        ActionRequest::RenameFile {
-            project_id,
-            relative_path,
-            new_name,
-        } => {
-            if let Err(e) = validate_leaf_name(&new_name) {
-                return ActionResult::Err(e);
-            }
-            let project_path = match ws.project(&project_id) {
-                Some(p) => p.path.clone(),
-                None => return ActionResult::Err(format!("project not found: {}", project_id)),
-            };
-            let old_path = match resolve_project_file(&project_path, &relative_path) {
-                Ok(c) => c,
-                Err(e) => return ActionResult::Err(e),
-            };
-            let parent = match old_path.parent() {
-                Some(p) => p,
-                None => return ActionResult::Err("cannot rename project root".to_string()),
-            };
-            let new_path = parent.join(&new_name);
-            if new_path.exists() {
-                return ActionResult::Err(format!("target already exists: {}", new_name));
-            }
-            match std::fs::rename(&old_path, &new_path) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(format!("Cannot rename: {}", e)),
-            }
-        }
-        ActionRequest::DeleteFile {
-            project_id,
-            relative_path,
-        } => {
-            let project_path = match ws.project(&project_id) {
-                Some(p) => p.path.clone(),
-                None => return ActionResult::Err(format!("project not found: {}", project_id)),
-            };
-            let target = match resolve_project_file(&project_path, &relative_path) {
-                Ok(c) => c,
-                Err(e) => return ActionResult::Err(e),
-            };
-            let project_root = match std::path::Path::new(&project_path).canonicalize() {
-                Ok(r) => r,
-                Err(e) => return ActionResult::Err(format!("Cannot resolve project path: {}", e)),
-            };
-            if target == project_root {
-                return ActionResult::Err("cannot delete project root".to_string());
-            }
-            let result = if target.is_dir() {
-                std::fs::remove_dir_all(&target)
-            } else {
-                std::fs::remove_file(&target)
-            };
-            match result {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(format!("Cannot delete: {}", e)),
-            }
-        }
-        ActionRequest::CreateFile {
-            project_id,
-            relative_path,
-        } => {
-            let project_path = match ws.project(&project_id) {
-                Some(p) => p.path.clone(),
-                None => return ActionResult::Err(format!("project not found: {}", project_id)),
-            };
-            let target = match resolve_new_project_file(&project_path, &relative_path) {
-                Ok(c) => c,
-                Err(e) => return ActionResult::Err(e),
-            };
-            if target.exists() {
-                return ActionResult::Err("target already exists".to_string());
-            }
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-            {
-                Ok(_) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(format!("Cannot create file: {}", e)),
-            }
-        }
-        ActionRequest::CreateDirectory {
-            project_id,
-            relative_path,
-        } => {
-            let project_path = match ws.project(&project_id) {
-                Some(p) => p.path.clone(),
-                None => return ActionResult::Err(format!("project not found: {}", project_id)),
-            };
-            let target = match resolve_new_project_file(&project_path, &relative_path) {
-                Ok(c) => c,
-                Err(e) => return ActionResult::Err(e),
-            };
-            if target.exists() {
-                return ActionResult::Err("target already exists".to_string());
-            }
-            match std::fs::create_dir(&target) {
-                Ok(()) => ActionResult::Ok(None),
-                Err(e) => ActionResult::Err(format!("Cannot create directory: {}", e)),
-            }
         }
         ActionRequest::RenameProject { project_id, name } => {
             if ws.project(&project_id).is_none() {
@@ -1331,7 +941,7 @@ pub fn spawn_uninitialized_terminals(
 fn find_first_terminal_id(node: &LayoutNode) -> Option<String> {
     match node {
         LayoutNode::Terminal { terminal_id, .. } => terminal_id.clone(),
-        LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => None,
+        LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => None,
         LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
             children.iter().find_map(find_first_terminal_id)
         }
@@ -1366,7 +976,7 @@ fn clear_slot_snapshot_before_close(project_path: &str, slot_id: &str) {
 
 /// Canonicalize a relative path within a project directory and verify it doesn't
 /// escape the project root (path traversal protection).
-fn resolve_project_file(
+pub(crate) fn resolve_project_file(
     project_path: &str,
     relative_path: &str,
 ) -> Result<std::path::PathBuf, String> {
@@ -1386,7 +996,7 @@ fn resolve_project_file(
 /// Resolve a new (possibly non-existent) target path inside a project. The parent
 /// must exist and canonicalize inside the project root. The leaf filename is then
 /// joined back on — so the target itself does not need to exist yet.
-fn resolve_new_project_file(
+pub(crate) fn resolve_new_project_file(
     project_path: &str,
     relative_path: &str,
 ) -> Result<std::path::PathBuf, String> {
@@ -1413,7 +1023,7 @@ fn resolve_new_project_file(
 }
 
 /// Reject names that would escape a directory or traverse paths.
-fn validate_leaf_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_leaf_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("name must not be empty".to_string());
     }
@@ -1438,7 +1048,7 @@ fn collect_uninitialized_terminals_with_shell(
         } => {
             result.push((current_path, shell_type.clone()));
         }
-        LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } => {}
+        LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => {}
         LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
             for (i, child) in children.iter().enumerate() {
                 let mut child_path = current_path.clone();

@@ -1,57 +1,35 @@
 use gpui::*;
-use notmux_core::client::{ConnectionStatus, RemoteConnectionConfig};
 use notmux_ui::theme::sidebar_theme as theme;
 use notmux_ui::tokens::{ui_text_md, ui_text_ms, ui_text_sm, ui_text_xl};
+use std::collections::HashMap;
 
-use crate::sidebar::Sidebar;
-
-/// Owned snapshot of a single connection for rendering.
-struct ConnectionSnapshot {
-    config: RemoteConnectionConfig,
-    status: ConnectionStatus,
-}
+use crate::sidebar::{RemoteHostSnapshot, RemoteHostStatus, Sidebar};
 
 impl Sidebar {
-    /// Render the REMOTE section (header + connection status headers).
-    /// Remote projects are now rendered as regular workspace projects inside auto-created folders,
-    /// so this section only needs connection management UI.
-    pub fn render_remote_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_remote = self.get_remote_connections.is_some();
-
-        if !has_remote {
+    /// Render the REMOTE section: per SSH host its connection state and,
+    /// below it, the host's projects and its "Terminals" entry (rendered
+    /// like the workspace's projects, handed in as `rows` by connection id).
+    pub fn render_remote_section(
+        &self,
+        mut rows: HashMap<String, Vec<AnyElement>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(ref get_hosts) = self.get_remote_connections else {
             return div().into_any_element();
-        }
-
-        // Snapshot connection data via callback
-        let snapshots: Vec<ConnectionSnapshot> =
-            if let Some(ref get_connections) = self.get_remote_connections {
-                (get_connections)(cx)
-                    .into_iter()
-                    .map(|s| ConnectionSnapshot {
-                        config: s.config,
-                        status: s.status,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-        if snapshots.is_empty() {
-            return div()
-                .child(self.render_remote_header(cx))
-                .into_any_element();
-        }
+        };
+        let hosts = (get_hosts)(cx);
 
         let mut children: Vec<AnyElement> = Vec::new();
         children.push(self.render_remote_header(cx).into_any_element());
-
-        for snap in &snapshots {
-            children.push(
-                self.render_connection_header(&snap.config, &snap.status, false, cx)
-                    .into_any_element(),
-            );
+        for host in &hosts {
+            let collapsed = self.collapsed_connections.get(&host.id).copied().unwrap_or(false);
+            children.push(self.render_connection_header(host, collapsed, cx).into_any_element());
+            if let Some(host_rows) = rows.remove(&host.id)
+                && !collapsed
+            {
+                children.extend(host_rows);
+            }
         }
-
         div().children(children).into_any_element()
     }
 
@@ -118,43 +96,29 @@ impl Sidebar {
 
     fn render_connection_header(
         &self,
-        config: &RemoteConnectionConfig,
-        status: &ConnectionStatus,
-        _is_collapsed: bool,
+        host: &RemoteHostSnapshot,
+        collapsed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = theme(cx);
-        let name = config.name.clone();
-        let host_port = format!("{}:{}", config.host, config.port);
-
-        // Status dot color
-        let status_color = match status {
-            ConnectionStatus::Connected => t.term_green,
-            ConnectionStatus::Connecting
-            | ConnectionStatus::Pairing
-            | ConnectionStatus::Reconnecting { .. } => t.term_yellow,
-            ConnectionStatus::Disconnected => t.text_muted,
-            ConnectionStatus::Error(_) => t.term_red,
+        let status_color = match host.status {
+            RemoteHostStatus::Connected => t.term_green,
+            RemoteHostStatus::Connecting | RemoteHostStatus::Reconnecting => t.term_yellow,
+            RemoteHostStatus::Error(_) => t.term_red,
+        };
+        let status_text = match &host.status {
+            RemoteHostStatus::Connecting => "Connecting...".to_string(),
+            RemoteHostStatus::Reconnecting => "Reconnecting...".to_string(),
+            RemoteHostStatus::Connected => "Connected".to_string(),
+            RemoteHostStatus::Error(message) => format!("Error: {message}"),
         };
 
-        let status_text = match status {
-            ConnectionStatus::Connecting => "Connecting...",
-            ConnectionStatus::Pairing => "Pairing...",
-            ConnectionStatus::Reconnecting { .. } => "Reconnecting...",
-            ConnectionStatus::Disconnected => "Disconnected",
-            ConnectionStatus::Error(_) => "Error",
-            ConnectionStatus::Connected => "Connected",
-        };
-
-        let conn_id_for_ctx = config.id.clone();
-        let conn_name_for_ctx = config.name.clone();
-        let is_pairing = matches!(
-            status,
-            ConnectionStatus::Pairing | ConnectionStatus::Error(_) | ConnectionStatus::Disconnected
-        );
+        let id_for_ctx = host.id.clone();
+        let name_for_ctx = host.host.clone();
+        let id_for_toggle = host.id.clone();
 
         div()
-            .id(ElementId::Name(format!("remote-conn-{}", config.id).into()))
+            .id(ElementId::Name(format!("remote-conn-{}", host.id).into()))
             .h(px(32.0))
             .px(px(12.0))
             .flex()
@@ -162,15 +126,18 @@ impl Sidebar {
             .gap(px(6.0))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(t.bg_hover)))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.collapsed_connections.insert(id_for_toggle.clone(), !collapsed);
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                     this.request_broker.update(cx, |broker, cx| {
                         broker.push_overlay_request(
                             notmux_workspace::requests::OverlayRequest::RemoteConnectionContextMenu {
-                                connection_id: conn_id_for_ctx.clone(),
-                                connection_name: conn_name_for_ctx.clone(),
-                                is_pairing,
+                                connection_id: id_for_ctx.clone(),
+                                connection_name: name_for_ctx.clone(),
                                 position: event.position,
                             },
                             cx,
@@ -190,16 +157,20 @@ impl Sidebar {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(ui_text_md(cx))
                     .text_color(rgb(t.text_primary))
-                    .child(name),
+                    .child(host.host.clone()),
             )
             .child(
                 div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(ui_text_sm(cx))
                     .text_color(rgb(t.text_muted))
-                    .child(format!("{} — {}", host_port, status_text)),
+                    .child(status_text),
             )
     }
-
 }

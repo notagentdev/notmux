@@ -134,6 +134,11 @@ impl CopyState {
         self.anchor.is_some()
     }
 
+    /// A finished search is active (esc clears it first).
+    pub fn searched(&self) -> bool {
+        self.last_search.is_some()
+    }
+
     pub fn handle(&mut self, key: &KeyEvent, term: &Terminal) -> Outcome {
         let snap = Snapshot::of(term);
         if let Some((mut field, forward)) = self.search.take() {

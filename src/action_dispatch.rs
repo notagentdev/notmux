@@ -3,7 +3,7 @@
 //! The `ActionDispatcher` enum encapsulates the local-vs-remote routing decision.
 //! Callers simply call `dispatcher.dispatch(action, cx)` without any conditionals.
 
-use crate::remote_client::manager::RemoteConnectionManager;
+use crate::remote_hosts::RemoteHosts;
 use crate::services::manager::ServiceManager;
 use crate::terminal::backend::TerminalBackend;
 use crate::views::root::TerminalsRegistry;
@@ -26,7 +26,7 @@ pub fn dispatcher_for_project(
     backend: &Option<Arc<dyn TerminalBackend>>,
     terminals: &TerminalsRegistry,
     service_manager: &Option<Entity<ServiceManager>>,
-    remote_manager: &Option<Entity<RemoteConnectionManager>>,
+    remote_manager: &Option<Entity<RemoteHosts>>,
     cx: &gpui::App,
 ) -> Option<ActionDispatcher> {
     let ws = workspace.read(cx);
@@ -64,13 +64,14 @@ pub enum ActionDispatcher {
         terminals: TerminalsRegistry,
         service_manager: Option<Entity<ServiceManager>>,
     },
-    /// Remote project — send actions via HTTP to the remote server.
+    /// Remote project — pane changes go to the host's session server as
+    /// layout operations, the rest to the host (over SSH).
     /// Visual/presentation actions (split sizes, minimize, fullscreen, active tab, focus)
     /// are executed locally on the client workspace to avoid server round-trips
     /// and to survive state syncs.
     Remote {
         connection_id: String,
-        manager: Entity<RemoteConnectionManager>,
+        manager: Entity<RemoteHosts>,
         workspace: Entity<Workspace>,
     },
 }
@@ -228,23 +229,14 @@ impl ActionDispatcher {
                         });
                         return;
                     }
-                    ActionRequest::CreateTerminal { project_id } => {
-                        // Record pending focus — the actual focus will happen when
-                        // the next state sync brings the new terminal into the
-                        // client's layout (see sync_remote_projects_into_workspace).
-                        let pid = project_id.clone();
-                        workspace.update(cx, |ws, _cx| {
-                            ws.queue_pending_remote_focus(&pid);
-                        });
-                        // Don't return — action proceeds to be sent to server below
-                    }
                     _ => {}
                 }
 
-                let action = strip_remote_ids(action, connection_id);
+                // New panes get the focus once the host's tree shows them
+                // (see `RemoteHosts::sync_workspace`).
                 let cid = connection_id.clone();
                 manager.update(cx, |rm, cx| {
-                    rm.send_action(&cid, action, cx);
+                    rm.dispatch(&cid, action, cx);
                 });
             }
         }
@@ -343,7 +335,7 @@ impl notmux_views_terminal::ActionDispatch for ActionDispatcher {
 }
 
 /// Strip the `remote:{connection_id}:` prefix from terminal and project IDs before sending to server.
-fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest {
+pub(crate) fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> ActionRequest {
     let s = |id: &str| strip_prefix(id, connection_id);
     match action {
         ActionRequest::SendText { terminal_id, text } => ActionRequest::SendText {

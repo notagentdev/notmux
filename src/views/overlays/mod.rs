@@ -34,7 +34,6 @@ pub mod pairing_dialog;
 pub mod project_switcher;
 pub mod remote_connect_dialog;
 pub mod remote_context_menu;
-pub mod remote_pair_dialog;
 pub mod rename_directory_dialog;
 pub mod session_manager;
 pub mod settings_panel;

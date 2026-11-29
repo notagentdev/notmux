@@ -1,4 +1,3 @@
-use notmux_core::client::RemoteConnectionConfig;
 pub use notmux_core::types::DiffViewMode;
 use notmux_terminal::session_backend::SessionBackend;
 use notmux_terminal::shell_config::ShellType;
@@ -226,7 +225,7 @@ impl Default for FileExplorerSettings {
 }
 
 /// Current settings schema version - increment when making breaking changes
-pub const SETTINGS_VERSION: u32 = 8;
+pub const SETTINGS_VERSION: u32 = 9;
 
 /// The default theme name (notagent theme system).
 fn default_theme() -> String {
@@ -347,6 +346,10 @@ fn expand_env_vars(value: &str) -> String {
     out
 }
 
+fn default_session_backend() -> SessionBackend {
+    SessionBackend::Server
+}
+
 /// App settings (persisted separately from workspace)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -450,8 +453,9 @@ pub struct AppSettings {
     pub show_shell_selector: bool,
 
     // Session persistence settings
-    /// Session backend for terminal persistence (tmux/screen/none/auto)
-    #[serde(default)]
+    /// Session backend for terminal persistence (server/tmux/screen/dtach/none/auto);
+    /// the session server by default, where agent orchestration runs.
+    #[serde(default = "default_session_backend")]
     pub session_backend: SessionBackend,
 
     // File opener settings
@@ -520,10 +524,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
-    /// Saved remote connections for the client feature
-    #[serde(default)]
-    pub remote_connections: Vec<RemoteConnectionConfig>,
-
     /// Persisted main window size
     #[serde(default)]
     pub window: WindowSettings,
@@ -562,7 +562,7 @@ impl Default for AppSettings {
             option_as_meta: false,
             default_shell: ShellType::default(),
             show_shell_selector: false,
-            session_backend: SessionBackend::None,
+            session_backend: SessionBackend::Server,
             file_opener: default_file_opener(),
             hooks: HooksConfig::default(),
             diff_view_mode: DiffViewMode::default(),
@@ -579,7 +579,6 @@ impl Default for AppSettings {
             codex_integration: false,
             idle_timeout_secs: default_idle_timeout_secs(),
             worktree: WorktreeConfig::default(),
-            remote_connections: Vec::new(),
             window: WindowSettings::default(),
         }
     }
@@ -979,6 +978,17 @@ fn migrate_settings(mut settings: AppSettings) -> AppSettings {
         settings.version = 8;
     }
 
+    // v8 -> v9: the session server is the default backend (agent
+    // orchestration runs there, as in notherdr). The old default `None`
+    // becomes `Server`; an explicit tmux/screen/dtach choice stays.
+    if settings.version == 8 {
+        log::info!("Migrating settings from v8 to v9 (session server as default backend)");
+        if settings.session_backend == SessionBackend::None {
+            settings.session_backend = SessionBackend::Server;
+        }
+        settings.version = 9;
+    }
+
     // Ensure version is current
     if settings.version < SETTINGS_VERSION {
         log::warn!(
@@ -996,10 +1006,6 @@ fn migrate_settings(mut settings: AppSettings) -> AppSettings {
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Save app settings to disk.
-///
-/// `remote_connections` are managed separately via `update_remote_connections()`,
-/// so this function preserves whatever is on disk rather than overwriting with
-/// the (potentially stale) in-memory copy.
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     save_settings_locked(settings)
@@ -1012,16 +1018,7 @@ fn save_settings_locked(settings: &AppSettings) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    // Preserve remote_connections from disk (they are managed out-of-band
-    // by update_remote_connections and not kept in SettingsState's in-memory copy).
-    let mut to_save = settings.clone();
-    if let Ok(content) = std::fs::read_to_string(&path)
-        && let Ok(on_disk) = serde_json::from_str::<AppSettings>(&content)
-    {
-        to_save.remote_connections = on_disk.remote_connections;
-    }
-
-    let content = serde_json::to_string_pretty(&to_save)?;
+    let content = serde_json::to_string_pretty(settings)?;
 
     // Atomic write: write to temp file, set permissions, then rename
     let tmp_path = path.with_extension("json.tmp");
@@ -1033,75 +1030,6 @@ fn save_settings_locked(settings: &AppSettings) -> Result<()> {
     }
     std::fs::rename(&tmp_path, &path)?;
     Ok(())
-}
-
-/// Atomically load, update, and save the `remote_connections` field in settings.
-///
-/// Uses a process-level mutex to prevent concurrent read-modify-write races.
-/// On Unix, also uses file locking (flock) for cross-process safety.
-pub fn update_remote_connections<F>(updater: F) -> Result<()>
-where
-    F: FnOnce(&mut Vec<RemoteConnectionConfig>),
-{
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    let path = get_settings_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::io::{Read, Seek, Write};
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-
-        // Acquire exclusive file lock
-        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
-
-        let mut content = String::new();
-        file.read_to_string(&mut content)?;
-
-        let mut settings: AppSettings = if content.is_empty() {
-            AppSettings::default()
-        } else {
-            serde_json::from_str(&content).unwrap_or_default()
-        };
-
-        updater(&mut settings.remote_connections);
-
-        let new_content = serde_json::to_string_pretty(&settings)?;
-        file.seek(std::io::SeekFrom::Start(0))?;
-        file.set_len(0)?;
-        file.write_all(new_content.as_bytes())?;
-
-        // Set restrictive permissions
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-
-        // Lock is released automatically when `file` is dropped
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        let path = get_settings_path();
-        let mut settings: AppSettings = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-            .unwrap_or_default();
-        updater(&mut settings.remote_connections);
-
-        let content = serde_json::to_string_pretty(&settings)?;
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, &content)?;
-        std::fs::rename(&tmp_path, &path)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1321,12 +1249,25 @@ mod tests {
     }
 
     #[test]
-    fn migrate_v4_auto_session_backend_to_none() {
+    fn migrate_v4_auto_session_backend_to_the_server() {
+        // Auto became None in v5, and the old default None became the
+        // session server in v9.
         let json = r#"{"version": 4, "session_backend": "Auto"}"#;
         let settings: AppSettings = serde_json::from_str(json).unwrap();
         let migrated = migrate_settings(settings);
         assert_eq!(migrated.version, SETTINGS_VERSION);
-        assert_eq!(migrated.session_backend, SessionBackend::None);
+        assert_eq!(migrated.session_backend, SessionBackend::Server);
+    }
+
+    #[test]
+    fn migrate_v8_default_backend_to_the_server_and_keep_explicit_ones() -> Result<(), String> {
+        let none: AppSettings =
+            serde_json::from_str(r#"{"version": 8, "session_backend": "None"}"#).map_err(|e| e.to_string())?;
+        assert_eq!(migrate_settings(none).session_backend, SessionBackend::Server);
+        let tmux: AppSettings =
+            serde_json::from_str(r#"{"version": 8, "session_backend": "Tmux"}"#).map_err(|e| e.to_string())?;
+        assert_eq!(migrate_settings(tmux).session_backend, SessionBackend::Tmux);
+        Ok(())
     }
 
     #[test]

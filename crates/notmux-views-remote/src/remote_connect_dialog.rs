@@ -1,11 +1,11 @@
-//! Remote connection dialog overlay.
+//! Add a remote machine: an SSH host (as `ssh` understands it — `user@host`
+//! or an ssh-config alias) and, optionally, the path of `notmux` there.
+//! The app reaches it with `ssh <host> <notmux> server bridge`, as
+//! `notmux tui --ssh <host> [--remote-command <path>]` does.
 
 use crate::Cancel;
 use gpui::prelude::*;
 use gpui::*;
-use std::sync::Arc;
-use notmux_core::client::RemoteConnectionConfig;
-use notmux_remote_client::RemoteConnectionManager;
 use notmux_ui::button::{button, button_primary};
 use notmux_ui::input::{input_container, labeled_input};
 use notmux_ui::modal::{modal_backdrop, modal_content, modal_header};
@@ -13,36 +13,29 @@ use notmux_ui::simple_input::{SimpleInput, SimpleInputState};
 use notmux_ui::theme::theme;
 use notmux_ui::tokens::{ui_text_md, ui_text_ms, ui_text_sm};
 
+/// `notmux` on the host's PATH.
+const DEFAULT_REMOTE_COMMAND: &str = "notmux";
+
 pub struct RemoteConnectDialog {
-    remote_manager: Entity<RemoteConnectionManager>,
     focus_handle: FocusHandle,
-    name_input: Entity<SimpleInputState>,
     host_input: Entity<SimpleInputState>,
-    port_input: Entity<SimpleInputState>,
-    code_input: Entity<SimpleInputState>,
-    status: ConnectionDialogStatus,
+    command_input: Entity<SimpleInputState>,
+    status: DialogStatus,
     initial_focus_done: bool,
 }
 
 #[derive(Clone)]
-enum ConnectionDialogStatus {
+enum DialogStatus {
     Idle,
     Testing,
     TestSuccess(String),
-    TestFailed(String),
-    Connecting,
-    ConnectFailed(String),
-}
-
-impl ConnectionDialogStatus {
-    fn is_busy(&self) -> bool {
-        matches!(self, Self::Testing | Self::Connecting)
-    }
+    Failed(String),
 }
 
 pub enum RemoteConnectDialogEvent {
     Close,
-    Connected { config: RemoteConnectionConfig },
+    /// Add this machine and connect to it.
+    Add { host: String, remote_command: String },
 }
 
 impl notmux_ui::overlay::CloseEvent for RemoteConnectDialogEvent {
@@ -54,84 +47,61 @@ impl notmux_ui::overlay::CloseEvent for RemoteConnectDialogEvent {
 impl EventEmitter<RemoteConnectDialogEvent> for RemoteConnectDialog {}
 
 impl RemoteConnectDialog {
-    pub fn new(remote_manager: Entity<RemoteConnectionManager>, cx: &mut Context<Self>) -> Self {
-        let name_input = cx.new(|cx| SimpleInputState::new(cx).placeholder("Connection name..."));
-        let host_input = cx.new(|cx| SimpleInputState::new(cx).placeholder("hostname or IP..."));
-        let port_input = cx.new(|cx| {
-            let mut s = SimpleInputState::new(cx);
-            s.set_value("19100", cx);
-            s.placeholder("19100")
-        });
-        let code_input =
-            cx.new(|cx| SimpleInputState::new(cx).placeholder("Pairing code from remote..."));
-
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let host_input = cx.new(|cx| SimpleInputState::new(cx).placeholder("user@host or ssh-config alias..."));
+        let command_input =
+            cx.new(|cx| SimpleInputState::new(cx).placeholder("notmux (path on the host, optional)"));
         Self {
-            remote_manager,
             focus_handle: cx.focus_handle(),
-            name_input,
             host_input,
-            port_input,
-            code_input,
-            status: ConnectionDialogStatus::Idle,
+            command_input,
+            status: DialogStatus::Idle,
             initial_focus_done: false,
         }
     }
 
     fn close(&self, cx: &mut Context<Self>) {
-        if !self.status.is_busy() {
-            cx.emit(RemoteConnectDialogEvent::Close);
-        }
+        cx.emit(RemoteConnectDialogEvent::Close);
     }
 
-    fn runtime(&self, cx: &Context<Self>) -> Arc<tokio::runtime::Runtime> {
-        self.remote_manager.read(cx).runtime()
+    fn values(&self, cx: &Context<Self>) -> (String, String) {
+        let host = self.host_input.read(cx).value().trim().to_string();
+        let command = self.command_input.read(cx).value().trim().to_string();
+        (host, command)
     }
 
+    /// Reach the host's session server once and report its version.
     fn test_connection(&mut self, cx: &mut Context<Self>) {
-        let host = self.host_input.read(cx).value().to_string();
-        let port = self.port_input.read(cx).value().to_string();
-
+        let (host, command) = self.values(cx);
         if host.is_empty() {
-            self.status = ConnectionDialogStatus::TestFailed("Host is required".to_string());
+            self.status = DialogStatus::Failed("Enter a host".to_string());
             cx.notify();
             return;
         }
-
-        self.status = ConnectionDialogStatus::Testing;
+        let command = if command.is_empty() {
+            DEFAULT_REMOTE_COMMAND.to_string()
+        } else {
+            command
+        };
+        self.status = DialogStatus::Testing;
         cx.notify();
-
-        let port_num: u16 = port.parse().unwrap_or(19100);
-        let runtime = self.runtime(cx);
-
+        let test = cx.background_executor().spawn(async move {
+            let (client, ssh) = notmux_terminal::pty_server::client::connect_over_ssh(
+                &host,
+                &command,
+                "notmux-app (test)",
+                env!("CARGO_PKG_VERSION"),
+                Box::new(|_| {}),
+            )?;
+            let version = client.identity().version;
+            ssh.close();
+            anyhow::Ok(version)
+        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = runtime
-                .spawn(async move {
-                    let client = reqwest::Client::new();
-                    let url = format!("http://{}:{}/health", host, port_num);
-                    client
-                        .get(&url)
-                        .timeout(std::time::Duration::from_secs(5))
-                        .send()
-                        .await
-                })
-                .await;
-
-            let status = match result {
-                Ok(Ok(resp)) if resp.status().is_success() => {
-                    let body = resp.text().await.unwrap_or_default();
-                    let version = serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(String::from))
-                        .unwrap_or_else(|| "unknown".to_string());
-                    ConnectionDialogStatus::TestSuccess(version)
-                }
-                Ok(Ok(resp)) => {
-                    ConnectionDialogStatus::TestFailed(format!("HTTP {}", resp.status()))
-                }
-                Ok(Err(e)) => ConnectionDialogStatus::TestFailed(format!("{}", e)),
-                Err(e) => ConnectionDialogStatus::TestFailed(format!("{}", e)),
+            let status = match test.await {
+                Ok(version) => DialogStatus::TestSuccess(version),
+                Err(e) => DialogStatus::Failed(format!("{e:#}")),
             };
-
             let _ = this.update(cx, |this, cx| {
                 this.status = status;
                 cx.notify();
@@ -140,156 +110,14 @@ impl RemoteConnectDialog {
         .detach();
     }
 
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        let name = self.name_input.read(cx).value().to_string();
-        let host = self.host_input.read(cx).value().to_string();
-        let port_str = self.port_input.read(cx).value().to_string();
-        let code = self.code_input.read(cx).value().to_string();
-
-        if host.is_empty() || code.is_empty() {
-            self.status = ConnectionDialogStatus::ConnectFailed(
-                "Host and pairing code are required".to_string(),
-            );
+    fn add(&mut self, cx: &mut Context<Self>) {
+        let (host, remote_command) = self.values(cx);
+        if host.is_empty() {
+            self.status = DialogStatus::Failed("Enter a host".to_string());
             cx.notify();
             return;
         }
-
-        let port: u16 = port_str.parse().unwrap_or(19100);
-        let name = if name.is_empty() {
-            format!("{}:{}", host, port)
-        } else {
-            name
-        };
-
-        self.status = ConnectionDialogStatus::Connecting;
-        cx.notify();
-
-        let config = RemoteConnectionConfig {
-            id: uuid::Uuid::new_v4().to_string(),
-            name,
-            host: host.clone(),
-            port,
-            saved_token: None,
-            token_obtained_at: None,
-        };
-
-        let runtime = self.runtime(cx);
-        let base_url = format!("http://{}:{}", host, port);
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let health_result = runtime
-                .spawn({
-                    let base_url = base_url.clone();
-                    async move {
-                        let client = reqwest::Client::new();
-                        client
-                            .get(format!("{}/health", base_url))
-                            .timeout(std::time::Duration::from_secs(5))
-                            .send()
-                            .await
-                    }
-                })
-                .await;
-
-            match health_result {
-                Ok(Ok(resp)) if resp.status().is_success() => {}
-                Ok(Ok(resp)) => {
-                    let msg = format!("Server returned HTTP {}", resp.status());
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                        cx.notify();
-                    });
-                    return;
-                }
-                Ok(Err(e)) => {
-                    let msg = format!("Cannot reach server: {}", e);
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                        cx.notify();
-                    });
-                    return;
-                }
-                Err(e) => {
-                    let msg = format!("Internal error: {}", e);
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                        cx.notify();
-                    });
-                    return;
-                }
-            }
-
-            let pair_result = runtime
-                .spawn({
-                    let base_url = base_url.clone();
-                    let code = code.clone();
-                    async move {
-                        let client = reqwest::Client::new();
-                        let pair_body = serde_json::json!({ "code": code });
-                        client
-                            .post(format!("{}/v1/pair", base_url))
-                            .json(&pair_body)
-                            .timeout(std::time::Duration::from_secs(10))
-                            .send()
-                            .await
-                    }
-                })
-                .await;
-
-            #[derive(serde::Deserialize)]
-            struct PairResp {
-                token: String,
-                #[allow(dead_code)]
-                expires_in: u64,
-            }
-
-            match pair_result {
-                Ok(Ok(resp)) if resp.status().is_success() => match resp.json::<PairResp>().await {
-                    Ok(pair_resp) => {
-                        let mut config = config;
-                        config.saved_token = Some(pair_resp.token);
-                        let _ = this.update(cx, |_this, cx| {
-                            cx.emit(RemoteConnectDialogEvent::Connected { config });
-                        });
-                    }
-                    Err(e) => {
-                        let msg = format!("Invalid pair response: {}", e);
-                        let _ = this.update(cx, |this, cx| {
-                            this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                            cx.notify();
-                        });
-                    }
-                },
-                Ok(Ok(resp)) => {
-                    let status_code = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    let msg = if status_code.as_u16() == 401 || status_code.as_u16() == 400 {
-                        "Invalid pairing code".to_string()
-                    } else {
-                        format!("Pairing failed: HTTP {} - {}", status_code, body)
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                        cx.notify();
-                    });
-                }
-                Ok(Err(e)) => {
-                    let msg = format!("Pairing request failed: {}", e);
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                        cx.notify();
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("Internal error: {}", e);
-                    let _ = this.update(cx, |this, cx| {
-                        this.status = ConnectionDialogStatus::ConnectFailed(msg);
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
+        cx.emit(RemoteConnectDialogEvent::Add { host, remote_command });
     }
 }
 
@@ -297,48 +125,32 @@ impl Render for RemoteConnectDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let focus_handle = self.focus_handle.clone();
-        let is_busy = self.status.is_busy();
+        let is_busy = matches!(self.status, DialogStatus::Testing);
 
         if !self.initial_focus_done {
             self.initial_focus_done = true;
-            self.name_input.update(cx, |input, cx| {
+            self.host_input.update(cx, |input, cx| {
                 input.focus(window, cx);
             });
         }
 
         let status_element = match &self.status {
-            ConnectionDialogStatus::Idle => div().into_any_element(),
-            ConnectionDialogStatus::Testing => div()
+            DialogStatus::Idle => div().into_any_element(),
+            DialogStatus::Testing => div()
                 .text_size(ui_text_ms(cx))
                 .text_color(rgb(t.text_secondary))
-                .child("Testing connection...")
+                .child("Connecting over SSH...")
                 .into_any_element(),
-            ConnectionDialogStatus::TestSuccess(version) => div()
+            DialogStatus::TestSuccess(version) => div()
                 .text_size(ui_text_ms(cx))
                 .text_color(rgb(t.term_green))
-                .child(format!("Server reachable (v{})", version))
+                .child(format!("NotMux server reachable (v{})", version))
                 .into_any_element(),
-            ConnectionDialogStatus::TestFailed(err) => div()
+            DialogStatus::Failed(err) => div()
                 .text_size(ui_text_ms(cx))
                 .text_color(rgb(t.term_red))
                 .child(format!("Failed: {}", err))
                 .into_any_element(),
-            ConnectionDialogStatus::Connecting => div()
-                .text_size(ui_text_ms(cx))
-                .text_color(rgb(t.text_secondary))
-                .child("Connecting...")
-                .into_any_element(),
-            ConnectionDialogStatus::ConnectFailed(err) => div()
-                .text_size(ui_text_ms(cx))
-                .text_color(rgb(t.term_red))
-                .child(format!("Failed: {}", err))
-                .into_any_element(),
-        };
-
-        let connect_label = if matches!(self.status, ConnectionDialogStatus::Connecting) {
-            "Connecting..."
-        } else {
-            "Connect"
         };
 
         modal_backdrop("remote-connect-backdrop", &t)
@@ -348,19 +160,17 @@ impl Render for RemoteConnectDialog {
             .on_action(cx.listener(|this, _: &Cancel, _, cx| {
                 this.close(cx);
             }))
-            .when(!is_busy, |el| {
-                el.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.close(cx);
-                    }),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close(cx);
+                }),
+            )
             .child(
                 modal_content("remote-connect-modal", &t)
                     .w(px(450.0))
                     .child(modal_header(
-                        "Connect to Remote NotMux",
+                        "Connect to Remote NotMux over SSH",
                         None::<&str>,
                         &t,
                         cx,
@@ -373,13 +183,6 @@ impl Render for RemoteConnectDialog {
                             .flex_col()
                             .gap(px(12.0))
                             .child(
-                                labeled_input("Name:", &t).child(
-                                    input_container(&t, None).child(
-                                        SimpleInput::new(&self.name_input).text_size(ui_text_md(cx)),
-                                    ),
-                                ),
-                            )
-                            .child(
                                 labeled_input("Host:", &t).child(
                                     input_container(&t, None).child(
                                         SimpleInput::new(&self.host_input).text_size(ui_text_md(cx)),
@@ -387,11 +190,20 @@ impl Render for RemoteConnectDialog {
                                 ),
                             )
                             .child(
-                                labeled_input("Port:", &t).child(
+                                labeled_input("notmux on the host:", &t).child(
                                     input_container(&t, None).child(
-                                        SimpleInput::new(&self.port_input).text_size(ui_text_md(cx)),
+                                        SimpleInput::new(&self.command_input).text_size(ui_text_md(cx)),
                                     ),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_text_sm(cx))
+                                    .text_color(rgb(t.text_muted))
+                                    .child(
+                                        "Runs `ssh <host> notmux server bridge` (key or agent login, no password prompt). \
+                                         The machine is also listed for `notmux tui`.",
+                                    ),
                             )
                             .child(
                                 div()
@@ -410,45 +222,20 @@ impl Render for RemoteConnectDialog {
                                     .child(status_element),
                             )
                             .child(
-                                labeled_input("Pairing Code:", &t).child(
-                                    input_container(&t, None).child(
-                                        SimpleInput::new(&self.code_input).text_size(ui_text_md(cx)),
-                                    ),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(ui_text_sm(cx))
-                                    .text_color(rgb(t.text_muted))
-                                    .child(
-                                        "Enter the pairing code shown on the remote machine's status bar",
-                                    ),
-                            )
-                            .child(
                                 div()
                                     .flex()
                                     .gap(px(8.0))
                                     .justify_end()
-                                    .child(
-                                        button("cancel-connect-btn", "Cancel", &t)
-                                            .when(!is_busy, |el| {
-                                                el.on_click(
-                                                    cx.listener(|this, _, _window, cx| {
-                                                        this.close(cx);
-                                                    }),
-                                                )
-                                            })
-                                            .when(is_busy, |el| el.opacity(0.5)),
-                                    )
-                                    .child(
-                                        button_primary("confirm-connect-btn", connect_label, &t)
-                                            .when(!is_busy, |el| {
-                                                el.on_click(cx.listener(|this, _, _window, cx| {
-                                                    this.connect(cx);
-                                                }))
-                                            })
-                                            .when(is_busy, |el| el.opacity(0.5)),
-                                    ),
+                                    .child(button("cancel-connect-btn", "Cancel", &t).on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.close(cx);
+                                        },
+                                    )))
+                                    .child(button_primary("confirm-connect-btn", "Connect", &t).on_click(
+                                        cx.listener(|this, _, _window, cx| {
+                                            this.add(cx);
+                                        }),
+                                    )),
                             ),
                     ),
             )

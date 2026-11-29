@@ -1,8 +1,10 @@
+mod agent_automation;
 mod agent_commands;
 mod agent_session;
 mod browser_commands;
 mod commands;
 mod hooks;
+mod pane_commands;
 pub mod plugin_commands;
 pub mod server_commands;
 mod terminal_commands;
@@ -44,11 +46,19 @@ pub fn try_handle_cli() -> Option<i32> {
         "wait-output" => terminal_commands::cli_wait_output(rest),
         "agent-explain" => commands::cli_agent_explain(rest),
         "add-project" => terminal_commands::cli_add_project(rest),
+        // notherdr's `events --follow --json`: the agents' events, one JSON
+        // line each; without `--json` the app's event log as before.
+        "events" if rest.iter().any(|a| a == "--json") && rest.iter().any(|a| a == "--follow" || a == "-f") => {
+            agent_automation::follow_events()
+        }
         "events" => terminal_commands::cli_events(rest),
         "notify" => commands::cli_notify(rest),
         "clear-notification" => commands::cli_clear_notification(rest),
         "agent-status" => commands::cli_agent_status(rest),
         "browser" => browser_commands::cli_browser(rest),
+        "orchestrate" => agent_commands::cli_orchestrate(rest),
+        "pane" => pane_commands::cli_pane(rest),
+        "layout" => pane_commands::cli_layout(rest),
         "agent" => agent_commands::cli_agent(rest),
         "agent-session" => agent_session::cli_agent_session(rest),
         "hooks" => hooks::cli_hooks(rest),
@@ -95,8 +105,11 @@ fn print_help() {
     eprintln!("  service stop <name> [project]      Stop a service");
     eprintln!("  service restart <name> [project]   Restart a service");
     eprintln!("  notify [--title <t>] [--body <b>]  Send a notification to the current or specified terminal");
-    eprintln!("  agent <command> …                  Orchestrate agents: register, lead, spawn, assign, next, finish, …;");
-    eprintln!("                                     see `notmux agent help`");
+    eprintln!("  orchestrate <command> …            Orchestrate agents: register, lead, spawn, assign, next, finish, …;");
+    eprintln!("                                     see `notmux orchestrate help`");
+    eprintln!("  pane <command> …                   Arrange panes (list, layout, move, swap, split, resize, focus, close);");
+    eprintln!("                                     see `notmux pane help`");
+    eprintln!("  layout <export|apply> …            A project's whole pane tree as JSON");
     eprintln!("  agent-session <record|end> --kind <agent>  Persist a restorable agent session (called by hooks)");
     eprintln!("  hooks setup [claude|codex|shell]  Install agent notification hooks");
     eprintln!("  hooks uninstall [agent]           Remove agent notification hooks");

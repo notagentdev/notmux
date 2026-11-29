@@ -305,19 +305,57 @@ pub fn uninstall_shell() -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve the notagent agent dir — where notagent (v2) reads its user-level
-/// `hooks.json` from (`crates/notagent/src/config.rs::get_agent_dir`):
-/// `$NOTAGENT_CODING_AGENT_DIR` (tilde-expanded) or `~/.notagent/agent`.
-pub fn notagent_agent_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("NOTAGENT_CODING_AGENT_DIR")
-        && !dir.is_empty()
-    {
-        if let Some(rest) = dir.strip_prefix("~/") {
-            return home_dir().map(|h| h.join(rest));
+/// notagent and notagent-lite share the `hooks.json` contract; they differ in
+/// where it lives and in the events they raise (as in notherdr's
+/// `integration/notagent.rs`).
+pub struct NotagentFlavor {
+    /// Agent kind and notification title.
+    pub label: &'static str,
+    /// Environment variable that overrides the agent dir.
+    dir_env: &'static str,
+    /// Directory under `$HOME` that holds `agent/`.
+    home_dir: &'static str,
+    /// Whether the agent raises `PermissionRequest`/`PermissionResult`.
+    permission_events: bool,
+}
+
+/// notagent (v2): `crates/notagent/src/config.rs::get_agent_dir`.
+pub const NOTAGENT: NotagentFlavor = NotagentFlavor {
+    label: "notagent",
+    dir_env: "NOTAGENT_CODING_AGENT_DIR",
+    home_dir: ".notagent",
+    permission_events: true,
+};
+
+/// notagent-lite: `src/config/paths.ts::getAgentDir`; its hook events
+/// (`src/hooks/load.ts`) have no permission pair.
+pub const NOTAGENT_LITE: NotagentFlavor = NotagentFlavor {
+    label: "notagent-lite",
+    dir_env: "NOTAGENT_LITE_AGENT_DIR",
+    home_dir: ".notagent-lite",
+    permission_events: false,
+};
+
+impl NotagentFlavor {
+    /// Where the agent reads its user-level `hooks.json` from: the override
+    /// (tilde-expanded) or `~/<home_dir>/agent`.
+    pub fn agent_dir(&self) -> Option<PathBuf> {
+        if let Ok(dir) = std::env::var(self.dir_env)
+            && !dir.is_empty()
+        {
+            if let Some(rest) = dir.strip_prefix("~/") {
+                return home_dir().map(|h| h.join(rest));
+            }
+            return Some(PathBuf::from(dir));
         }
-        return Some(PathBuf::from(dir));
+        home_dir().map(|h| h.join(self.home_dir).join("agent"))
     }
-    home_dir().map(|h| h.join(".notagent").join("agent"))
+}
+
+/// Resolve the notagent agent dir: `$NOTAGENT_CODING_AGENT_DIR`
+/// (tilde-expanded) or `~/.notagent/agent`.
+pub fn notagent_agent_dir() -> Option<PathBuf> {
+    NOTAGENT.agent_dir()
 }
 
 /// Whether a `hooks.json` command is one notmux wrote. Every notmux hook
@@ -390,36 +428,57 @@ fn write_notagent_hooks(hooks_path: &PathBuf, doc: NotagentHooksDoc) -> Result<(
 /// intentional exit from a terminal disconnect and would break auto-resume.
 /// Only runs if `~/.notagent` already exists.
 pub fn install_notagent() -> Result<(), String> {
-    let agent_dir = notagent_agent_dir().ok_or("HOME not set")?;
-    // notagent creates the agent dir lazily; its parent (`~/.notagent`) is
-    // what marks an existing setup.
+    install_flavor(&NOTAGENT)
+}
+
+/// notagent-lite's hooks, the same contract as notagent's minus the
+/// permission events. Only runs if `~/.notagent-lite` already exists.
+pub fn install_notagent_lite() -> Result<(), String> {
+    install_flavor(&NOTAGENT_LITE)
+}
+
+fn install_flavor(flavor: &NotagentFlavor) -> Result<(), String> {
+    let agent_dir = flavor.agent_dir().ok_or("HOME not set")?;
+    // The agent creates its agent dir lazily; its parent (`~/.notagent`,
+    // `~/.notagent-lite`) is what marks an existing setup.
     let set_up = agent_dir.exists() || agent_dir.parent().is_some_and(|p| p.exists());
     if !set_up {
         log::info!(
-            "notagent not set up ({} missing); skipping",
+            "{} not set up ({} missing); skipping",
+            flavor.label,
             agent_dir.display()
         );
         return Ok(());
     }
-    install_notagent_at(&agent_dir, &notmux_binary())
+    install_flavor_at(flavor, &agent_dir, &notmux_binary())
 }
 
 /// The installer body, parameterized for tests: writes `hooks.json`, the
 /// orchestration skill and the two NotMux modes under `agent_dir`.
 pub fn install_notagent_at(agent_dir: &std::path::Path, exe: &str) -> Result<(), String> {
+    install_flavor_at(&NOTAGENT, agent_dir, exe)
+}
+
+/// [`install_notagent_at`] for notagent-lite.
+pub fn install_notagent_lite_at(agent_dir: &std::path::Path, exe: &str) -> Result<(), String> {
+    install_flavor_at(&NOTAGENT_LITE, agent_dir, exe)
+}
+
+fn install_flavor_at(flavor: &NotagentFlavor, agent_dir: &std::path::Path, exe: &str) -> Result<(), String> {
     std::fs::create_dir_all(agent_dir)
         .map_err(|e| format!("Failed to create {}: {e}", agent_dir.display()))?;
 
+    let label = flavor.label;
     let gated = |body: &str| format!("[ -n \"$NOTMUX_SURFACE_ID\" ] && {body} >/dev/null 2>&1 || true");
     let group = |parts: &[String]| format!("{{ {}; }}", parts.join("; "));
-    let notify = |body: &str| format!("\"{exe}\" notify --title notagent --body \"{body}\"");
+    let notify = |body: &str| format!("\"{exe}\" notify --title {label} --body \"{body}\"");
     // Needs-input badges also report the agent as blocked.
     let notify_blocked =
-        |body: &str| format!("\"{exe}\" notify --title notagent --body \"{body}\" --state blocked");
+        |body: &str| format!("\"{exe}\" notify --title {label} --body \"{body}\" --state blocked");
     let status = |state: &str| format!("\"{exe}\" agent-status {state}");
     // `agent-session` reads the payload from stdin, so it runs first in a group.
     let session = |action: &str| {
-        format!("\"{exe}\" agent-session {action} --kind notagent --pid \"$PPID\"")
+        format!("\"{exe}\" agent-session {action} --kind {label} --pid \"$PPID\"")
     };
 
     let entries: [(&str, String); 7] = [
@@ -474,6 +533,10 @@ pub fn install_notagent_at(agent_dir: &std::path::Path, exe: &str) -> Result<(),
             .is_some_and(is_notmux_hook_command)
     });
     for (event, command) in entries {
+        // notagent-lite rejects unknown events, so it gets no permission pair.
+        if !flavor.permission_events && event.starts_with("Permission") {
+            continue;
+        }
         doc.entries.push(serde_json::json!({
             "event": event,
             "command": command,
@@ -494,13 +557,22 @@ pub fn install_notagent_at(agent_dir: &std::path::Path, exe: &str) -> Result<(),
         "timeout_ms": 15_000,
     }));
     write_notagent_hooks(&hooks_path, doc)?;
-    log::info!("Installed notagent hooks -> {}", hooks_path.display());
+    log::info!("Installed {label} hooks -> {}", hooks_path.display());
     Ok(())
 }
 
 /// Remove the notagent hooks written by [`install_notagent`].
 pub fn uninstall_notagent() -> Result<(), String> {
-    let agent_dir = notagent_agent_dir().ok_or("HOME not set")?;
+    uninstall_flavor(&NOTAGENT)
+}
+
+/// Remove the notagent-lite hooks written by [`install_notagent_lite`].
+pub fn uninstall_notagent_lite() -> Result<(), String> {
+    uninstall_flavor(&NOTAGENT_LITE)
+}
+
+fn uninstall_flavor(flavor: &NotagentFlavor) -> Result<(), String> {
+    let agent_dir = flavor.agent_dir().ok_or("HOME not set")?;
     let hooks_path = agent_dir.join("hooks.json");
     if let Ok(content) = std::fs::read_to_string(&hooks_path)
         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content)
@@ -517,7 +589,7 @@ pub fn uninstall_notagent() -> Result<(), String> {
             write_notagent_hooks(&hooks_path, doc)?;
         }
     }
-    log::info!("Removed notagent hooks <- {}", agent_dir.display());
+    log::info!("Removed {} hooks <- {}", flavor.label, agent_dir.display());
     Ok(())
 }
 
@@ -594,11 +666,22 @@ pub fn install_kimi() -> Result<(), String> {
     let idle_cmd = format!(
         "[ -n \"$NOTMUX_SURFACE_ID\" ] && \"{exe}\" agent-status idle >/dev/null 2>&1 || true"
     );
+    // Session restore, as notherdr's kimi hook: SessionStart carries the
+    // `session_id` (read from the stdin payload; `$PPID` is the kimi
+    // process), and a finished turn confirms it. `confirm` reads stdin, so it
+    // runs first in the group.
+    let record_cmd = format!(
+        "[ -n \"$NOTMUX_SURFACE_ID\" ] && \"{exe}\" agent-session record --kind kimi --pid \"$PPID\" >/dev/null 2>&1 || true"
+    );
+    let stop_cmd = format!(
+        "[ -n \"$NOTMUX_SURFACE_ID\" ] && {{ \"{exe}\" agent-session confirm --kind kimi --pid \"$PPID\"; \"{exe}\" notify --title \"Kimi Code\" --body \"Turn complete\"; }} >/dev/null 2>&1 || true"
+    );
 
-    let entries: [(&str, Option<&str>, String); 8] = [
+    let entries: [(&str, Option<&str>, String); 9] = [
+        ("SessionStart", None, record_cmd),
         // A new prompt marks the agent working and clears stale badges.
         ("UserPromptSubmit", None, working_cmd.clone()),
-        ("Stop", None, notify("Turn complete")),
+        ("Stop", None, stop_cmd),
         ("StopFailure", None, notify("Turn failed")),
         // User pressed Esc: no badge, just stop the spinner (`Stop` does not
         // fire on interrupts).
@@ -1137,6 +1220,9 @@ pub fn install_all() -> Vec<String> {
     if let Err(e) = install_notagent() {
         errors.push(e);
     }
+    if let Err(e) = install_notagent_lite() {
+        errors.push(e);
+    }
     if let Err(e) = install_opencode() {
         errors.push(e);
     }
@@ -1168,6 +1254,9 @@ pub fn uninstall_all() -> Vec<String> {
         errors.push(e);
     }
     if let Err(e) = uninstall_notagent() {
+        errors.push(e);
+    }
+    if let Err(e) = uninstall_notagent_lite() {
         errors.push(e);
     }
     if let Err(e) = uninstall_opencode() {

@@ -81,6 +81,9 @@ pub struct LaunchRequest<'a> {
     pub executable: Option<&'a str>,
     /// Generic only: program and arguments.
     pub argv: &'a [String],
+    /// Claude and Codex only: arguments appended to the adapter's own flags
+    /// (checked by `validate_agent_args`).
+    pub agent_args: &'a [String],
     /// Search path for executables.
     pub search_path: &'a str,
     pub vendor: &'a VendorPaths,
@@ -126,7 +129,8 @@ pub trait Harness: Send + Sync {
 
 pub fn adapter_for(kind: HarnessKind) -> Box<dyn Harness> {
     match kind {
-        HarnessKind::Notagent => Box::new(notagent::Notagent),
+        HarnessKind::Notagent => Box::new(notagent::Notagent { kind: HarnessKind::Notagent }),
+        HarnessKind::NotagentLite => Box::new(notagent::Notagent { kind: HarnessKind::NotagentLite }),
         HarnessKind::Claude => Box::new(claude::Claude),
         HarnessKind::Codex => Box::new(codex::Codex),
         HarnessKind::Generic => Box::new(generic::Generic),
@@ -281,8 +285,17 @@ pub fn task_document(req: &LaunchRequest<'_>, task: &str, prelude: Option<&str>)
 pub fn pointer_prompt(task_file: &Path) -> String {
     format!(
         "Your assignment from the NotMux orchestrator is in {}. Read that file completely, then carry it out. \
-         When you are done, report with `notmux agent finish` exactly as the file describes.",
+         When you are done, report with `notmux orchestrate finish` exactly as the file describes.",
         task_file.display()
+    )
+}
+
+/// The first prompt for a root that starts from its bootstrap document
+/// (notagent-lite, as in notherdr).
+pub fn root_pointer_prompt(prompt_file: &Path) -> String {
+    format!(
+        "Read {} completely before doing anything else; it describes your role as NotMux orchestrator.",
+        prompt_file.display()
     )
 }
 
@@ -362,6 +375,7 @@ mod tests {
             bootstrap: "",
             executable: None,
             argv: &[],
+            agent_args: &[],
             search_path: "",
             vendor: &vendor,
             cancel: &NEVER_CANCELLED,

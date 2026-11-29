@@ -6,7 +6,7 @@ mod sidebar;
 mod terminal_actions;
 
 use crate::git::watcher::GitStatusWatcher;
-use crate::remote_client::manager::RemoteConnectionManager;
+use crate::remote_hosts::RemoteHosts;
 use crate::services::manager::ServiceManager;
 use crate::settings::settings;
 use crate::terminal::backend::{LocalBackend, TerminalBackend};
@@ -16,6 +16,7 @@ use crate::views::layout::split_pane::{ActiveDrag, new_active_drag};
 use crate::views::overlay_manager::OverlayManager;
 use crate::views::panels::project_column::ProjectColumn;
 use crate::views::panels::sidebar::Sidebar;
+use crate::views::panels::resource_bar::ResourceBar;
 use crate::views::panels::status_bar::{StatusBar, StatusBarRight};
 use crate::views::panels::toast::ToastOverlay;
 use crate::views::sidebar_controller::SidebarController;
@@ -77,6 +78,8 @@ pub struct RootView {
     /// Status bar entity
     status_bar: Entity<StatusBar>,
     status_bar_right: Entity<StatusBarRight>,
+    /// CPU, memory and disk below the terminals (notherdr's resource bar).
+    resource_bar: Entity<ResourceBar>,
     /// Centralized overlay manager
     overlay_manager: Entity<OverlayManager>,
     /// Toast notification overlay
@@ -96,7 +99,7 @@ pub struct RootView {
     hscroll_dragging: bool,
     hscroll_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// Remote connection manager (set after creation)
-    remote_manager: Option<Entity<RemoteConnectionManager>>,
+    remote_manager: Option<Entity<RemoteHosts>>,
     /// Git status watcher (set by NotMux after creation)
     git_watcher: Option<Entity<GitStatusWatcher>>,
     /// Whether the pane switcher overlay is active
@@ -198,6 +201,8 @@ impl RootView {
             sb
         });
         let status_bar_right = cx.new(|cx| StatusBarRight::new(status_bar.clone(), cx));
+        let resource_server = pty_manager.server().cloned();
+        let resource_bar = cx.new(|cx| ResourceBar::new(resource_server, cx));
 
         // Create overlay manager
         let overlay_manager =
@@ -279,6 +284,7 @@ impl RootView {
             title_bar,
             status_bar,
             status_bar_right,
+            resource_bar,
             overlay_manager,
             toast_overlay,
             active_drag: new_active_drag(),
@@ -501,16 +507,11 @@ impl RootView {
         self.sync_project_columns(cx);
     }
 
-    /// Set the remote connection manager (called after creation by NotMux).
-    pub fn set_remote_manager(
-        &mut self,
-        manager: Entity<RemoteConnectionManager>,
-        cx: &mut Context<Self>,
-    ) {
-        // Observe remote manager and sync remote projects into workspace
-        let workspace = self.workspace.clone();
-        cx.observe(&manager, move |this, rm, cx| {
-            Self::sync_remote_projects_into_workspace(&workspace, &rm, cx);
+    /// Set the remote machine manager (called after creation by NotMux).
+    pub fn set_remote_manager(&mut self, manager: Entity<RemoteHosts>, cx: &mut Context<Self>) {
+        // The manager puts the hosts' projects into the workspace; columns
+        // follow.
+        cx.observe(&manager, move |this, _, cx| {
             this.sync_project_columns(cx);
             cx.notify();
         })
@@ -524,20 +525,7 @@ impl RootView {
             let rm_for_fs = manager.clone();
             let workspace_for_fs = self.workspace.clone();
             self.sidebar.update(cx, |sidebar, _cx| {
-                // Get remote connections callback
-                sidebar.set_remote_connections(Box::new(move |cx| {
-                    rm_for_connections
-                        .read(cx)
-                        .connections()
-                        .iter()
-                        .map(|(config, status, _state)| {
-                            notmux_views_sidebar::RemoteConnectionSnapshot {
-                                config: (*config).clone(),
-                                status: (*status).clone(),
-                            }
-                        })
-                        .collect()
-                }));
+                sidebar.set_remote_connections(Box::new(move |cx| rm_for_connections.read(cx).snapshots()));
 
                 // Send remote action callback
                 sidebar.set_send_remote_action(Box::new(move |conn_id, action, cx| {
@@ -548,21 +536,7 @@ impl RootView {
 
                 // Get remote folder callback
                 sidebar.set_get_remote_folder(Box::new(move |conn_id, prefixed_project_id, cx| {
-                    let server_project_id =
-                        notmux_core::client::strip_prefix(prefixed_project_id, conn_id);
-                    rm_for_folder
-                        .read(cx)
-                        .connections()
-                        .iter()
-                        .find(|(config, _, _)| config.id == conn_id)
-                        .and_then(|(_, _, state)| state.as_ref())
-                        .and_then(|state| {
-                            state
-                                .folders
-                                .iter()
-                                .find(|f| f.project_ids.contains(&server_project_id))
-                                .map(|f| f.id.clone())
-                        })
+                    rm_for_folder.read(cx).folder_of(conn_id, prefixed_project_id)
                 }));
 
                 sidebar.set_project_fs_builder(Box::new(move |project_id, cx| {
@@ -570,16 +544,10 @@ impl RootView {
                     let project = ws.project(project_id)?;
                     if project.is_remote {
                         let conn_id = project.connection_id.as_ref()?;
-                        let rm = rm_for_fs.read(cx);
-                        let connections = rm.connections();
-                        let (config, _, _) =
-                            connections.iter().find(|(c, _, _)| c.id == *conn_id)?;
-                        let token = config.saved_token.as_ref()?.clone();
-                        let actual_id = notmux_core::client::strip_prefix(project_id, conn_id);
+                        let transport = rm_for_fs.read(cx).transport_for(conn_id)?;
+                        let actual_id = crate::remote_hosts::view::strip(conn_id, project_id)?.to_string();
                         Some(Arc::new(notmux_files::project_fs::RemoteProjectFs::new(
-                            config.host.clone(),
-                            config.port,
-                            token,
+                            transport,
                             actual_id,
                             project.name.clone(),
                         )))
@@ -650,311 +618,6 @@ impl RootView {
                     dispatcher.dispatch(action, cx);
                 }
             }));
-        });
-    }
-
-    /// Sync remote connection state into workspace as materialized ProjectData entries.
-    fn sync_remote_projects_into_workspace(
-        workspace: &Entity<Workspace>,
-        rm: &Entity<RemoteConnectionManager>,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::workspace::settings::HooksConfig;
-        use crate::workspace::state::{FolderData, LayoutNode, ProjectData};
-        use notmux_core::client::RemoteConnectionConfig;
-
-        // Snapshot all connection data into owned structures to release the borrow on cx
-        struct ConnSnapshot {
-            config: RemoteConnectionConfig,
-            state: Option<notmux_core::api::StateResponse>,
-        }
-        let snapshots: Vec<ConnSnapshot> = {
-            let rm_read = rm.read(cx);
-            rm_read
-                .connections()
-                .iter()
-                .map(|(config, _status, state)| ConnSnapshot {
-                    config: (*config).clone(),
-                    state: state.cloned(),
-                })
-                .collect()
-        };
-
-        let mut expected_remote_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let active_conn_ids: std::collections::HashSet<String> =
-            snapshots.iter().map(|s| s.config.id.clone()).collect();
-
-        // Collect old terminal IDs for projects pending focus, so we can detect new ones after sync.
-        let old_terminal_ids: std::collections::HashMap<String, Vec<String>> =
-            workspace.update(cx, |ws, _cx| {
-                ws.remote_sync
-                    .pending_focus()
-                    .iter()
-                    .map(|pid| {
-                        let ids = ws
-                            .project(pid)
-                            .and_then(|p| p.layout.as_ref())
-                            .map(|l| l.collect_terminal_ids())
-                            .unwrap_or_default();
-                        (pid.clone(), ids)
-                    })
-                    .collect()
-            });
-
-        for snap in &snapshots {
-            let conn_id = &snap.config.id;
-
-            if let Some(ref state) = snap.state {
-                // Build the server folder lookup
-                let server_folder_map: std::collections::HashMap<&str, &notmux_core::api::ApiFolder> =
-                    state.folders.iter().map(|f| (f.id.as_str(), f)).collect();
-
-                // Build prefixed project_order and folder entries that mirror the server structure
-                let mut remote_order: Vec<String> = Vec::new();
-                let mut remote_folders: Vec<FolderData> = Vec::new();
-
-                if !state.project_order.is_empty() {
-                    for order_id in &state.project_order {
-                        if let Some(sf) = server_folder_map.get(order_id.as_str()) {
-                            // This is a folder — create a prefixed FolderData
-                            let prefixed_folder_id = format!("remote:{}:{}", conn_id, sf.id);
-                            let prefixed_project_ids: Vec<String> = sf
-                                .project_ids
-                                .iter()
-                                .map(|pid| format!("remote:{}:{}", conn_id, pid))
-                                .collect();
-                            remote_folders.push(FolderData {
-                                id: prefixed_folder_id.clone(),
-                                name: sf.name.clone(),
-                                project_ids: prefixed_project_ids,
-                                collapsed: false,
-                                folder_color: sf.folder_color,
-                            });
-                            remote_order.push(prefixed_folder_id);
-                        } else {
-                            // This is a top-level project
-                            remote_order.push(format!("remote:{}:{}", conn_id, order_id));
-                        }
-                    }
-                } else {
-                    // Old server without project_order: put all projects as top-level
-                    for api_project in &state.projects {
-                        remote_order.push(format!("remote:{}:{}", conn_id, api_project.id));
-                    }
-                };
-
-                for api_project in &state.projects {
-                    let prefixed_id = format!("remote:{}:{}", conn_id, api_project.id);
-                    expected_remote_ids.insert(prefixed_id.clone());
-
-                    let layout = api_project
-                        .layout
-                        .as_ref()
-                        .map(|l| LayoutNode::from_api_prefixed(l, &format!("remote:{}", conn_id)));
-
-                    let terminal_names: std::collections::HashMap<String, String> = api_project
-                        .terminal_names
-                        .iter()
-                        .map(|(k, v)| (format!("remote:{}:{}", conn_id, k), v.clone()))
-                        .collect();
-
-                    let project_color = api_project.folder_color;
-                    let conn_id_owned = conn_id.clone();
-
-                    // Build remote services with prefixed terminal IDs
-                    let remote_services: Vec<notmux_core::api::ApiServiceInfo> = api_project
-                        .services
-                        .iter()
-                        .map(|s| {
-                            let mut svc = s.clone();
-                            svc.terminal_id = s
-                                .terminal_id
-                                .as_ref()
-                                .map(|tid| format!("remote:{}:{}", conn_id, tid));
-                            svc
-                        })
-                        .collect();
-                    let remote_host = Some(snap.config.host.clone());
-                    let remote_git_status = api_project.git_status.clone();
-
-                    workspace.update(cx, |ws, _cx| {
-                        if let Some(existing) =
-                            ws.data.projects.iter_mut().find(|p| p.id == prefixed_id)
-                        {
-                            existing.name = api_project.name.clone();
-                            existing.path = api_project.path.clone();
-                            // Merge server layout with locally-preserved visual state
-                            // (split sizes, minimized, detached, active_tab).
-                            existing.layout = match (&existing.layout, &layout) {
-                                (Some(local), Some(server)) => {
-                                    Some(LayoutNode::merge_visual_state(server, local))
-                                }
-                                _ => layout,
-                            };
-                            existing.terminal_names = terminal_names;
-                            existing.folder_color = project_color;
-                            existing.worktree_info = api_project.worktree_info.as_ref().map(|wt| {
-                                crate::workspace::state::WorktreeMetadata {
-                                    parent_project_id: format!(
-                                        "remote:{}:{}",
-                                        conn_id, wt.parent_project_id
-                                    ),
-                                    color_override: wt.color_override,
-                                    main_repo_path: String::new(),
-                                    worktree_path: String::new(),
-                                    branch_name: String::new(),
-                                }
-                            });
-                            existing.worktree_ids = api_project
-                                .worktree_ids
-                                .iter()
-                                .map(|id| format!("remote:{}:{}", conn_id, id))
-                                .collect();
-                            // Don't overwrite show_in_overview — it's client-side state
-                            // (the user may have toggled visibility locally).
-                        } else {
-                            let worktree_info = api_project.worktree_info.as_ref().map(|wt| {
-                                crate::workspace::state::WorktreeMetadata {
-                                    parent_project_id: format!(
-                                        "remote:{}:{}",
-                                        conn_id, wt.parent_project_id
-                                    ),
-                                    color_override: wt.color_override,
-                                    main_repo_path: String::new(),
-                                    worktree_path: String::new(),
-                                    branch_name: String::new(),
-                                }
-                            });
-                            let worktree_ids: Vec<String> = api_project
-                                .worktree_ids
-                                .iter()
-                                .map(|id| format!("remote:{}:{}", conn_id, id))
-                                .collect();
-                            ws.data.projects.push(ProjectData {
-                                id: prefixed_id.clone(),
-                                name: api_project.name.clone(),
-                                path: api_project.path.clone(),
-                                layout,
-                                terminal_names,
-                                hidden_terminals: std::collections::HashMap::new(),
-                                worktree_info,
-                                worktree_ids,
-                                folder_color: project_color,
-                                hooks: HooksConfig::default(),
-                                is_remote: true,
-                                connection_id: Some(conn_id_owned),
-                                service_terminals: std::collections::HashMap::new(),
-                                default_shell: None,
-                                hook_terminals: std::collections::HashMap::new(),
-                                pinned_slots: Vec::new(),
-                                pinned_layout: None,
-                                managed_runs: Default::default(),
-                            });
-                        }
-                        // Update the transient remote snapshot regardless of create/update path.
-                        let snapshot = ws.remote_sync.snapshot_mut(&prefixed_id);
-                        snapshot.services = remote_services;
-                        snapshot.host = remote_host;
-                        snapshot.git_status = remote_git_status;
-                    });
-                }
-
-                // Sync remote folders and project_order into workspace
-                let remote_prefix = format!("remote:{}:", conn_id);
-                workspace.update(cx, |ws, _cx| {
-                    // Remove old remote folders for this connection
-                    ws.data
-                        .folders
-                        .retain(|f| !f.id.starts_with(&remote_prefix));
-                    // Remove old remote entries from project_order for this connection
-                    ws.data
-                        .project_order
-                        .retain(|id| !id.starts_with(&remote_prefix));
-
-                    // Add new remote folders
-                    for rf in remote_folders {
-                        // Preserve collapsed state from previous sync
-                        ws.data.folders.push(rf);
-                    }
-
-                    // Add new remote project_order entries
-                    ws.data.project_order.extend(remote_order);
-                });
-            } else {
-                // No state (disconnected/connecting) — remove materialized projects and folders
-                let prefix = format!("remote:{}:", conn_id);
-                workspace.update(cx, |ws, _cx| {
-                    ws.data.projects.retain(|p| !p.id.starts_with(&prefix));
-                    ws.data.folders.retain(|f| !f.id.starts_with(&prefix));
-                    ws.data.project_order.retain(|id| !id.starts_with(&prefix));
-                });
-            }
-        }
-
-        // Remove stale remote projects/folders from connections that no longer exist
-        workspace.update(cx, |ws, _cx| {
-            ws.data.projects.retain(|p| {
-                if p.is_remote {
-                    expected_remote_ids.contains(&p.id)
-                } else {
-                    true
-                }
-            });
-            ws.data.folders.retain(|f| {
-                if f.id.starts_with("remote:") {
-                    // Remote folder IDs are "remote:{conn_id}:{folder_id}"
-                    // Extract conn_id (second segment)
-                    let rest = f.id.strip_prefix("remote:").unwrap_or("");
-                    let conn_id = rest.split(':').next().unwrap_or("");
-                    active_conn_ids.contains(conn_id)
-                } else {
-                    true
-                }
-            });
-            let valid_ids: std::collections::HashSet<&str> = ws
-                .data
-                .projects
-                .iter()
-                .map(|p| p.id.as_str())
-                .chain(ws.data.folders.iter().map(|f| f.id.as_str()))
-                .collect();
-            ws.data
-                .project_order
-                .retain(|id| valid_ids.contains(id.as_str()));
-        });
-
-        // Focus newly appeared terminals for projects that had a pending CreateTerminal.
-        if !old_terminal_ids.is_empty() {
-            workspace.update(cx, |ws, cx| {
-                let pending: Vec<String> = ws.drain_pending_remote_focus();
-                for pid in pending {
-                    let old_ids = match old_terminal_ids.get(&pid) {
-                        Some(ids) => ids,
-                        None => continue,
-                    };
-                    let new_ids = match ws.project(&pid).and_then(|p| p.layout.as_ref()) {
-                        Some(layout) => layout.collect_terminal_ids(),
-                        None => continue,
-                    };
-                    // Find the first terminal ID that wasn't in the old set
-                    let old_set: std::collections::HashSet<&str> =
-                        old_ids.iter().map(|s| s.as_str()).collect();
-                    if let Some(new_tid) = new_ids.iter().find(|id| !old_set.contains(id.as_str()))
-                        && let Some(path) = ws
-                            .project(&pid)
-                            .and_then(|p| p.layout.as_ref())
-                            .and_then(|l| l.find_terminal_path(new_tid))
-                    {
-                        ws.set_focused_terminal(pid.clone(), path, cx);
-                    }
-                }
-            });
-        }
-
-        // Notify UI without bumping data_version (remote changes shouldn't trigger auto-save)
-        workspace.update(cx, |ws, cx| {
-            ws.notify_ui_only(cx);
         });
     }
 

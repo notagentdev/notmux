@@ -21,7 +21,8 @@ fn collect_terminal_keys(
         }
         notmux_workspace::state::LayoutNode::Terminal { .. }
         | notmux_workspace::state::LayoutNode::Editor { .. }
-        | notmux_workspace::state::LayoutNode::Browser { .. } => {}
+        | notmux_workspace::state::LayoutNode::Browser { .. }
+        | notmux_workspace::state::LayoutNode::Board { .. } => {}
         notmux_workspace::state::LayoutNode::Split { children, .. }
         | notmux_workspace::state::LayoutNode::Tabs { children, .. } => {
             for (i, child) in children.iter().enumerate() {
@@ -51,7 +52,8 @@ fn collect_terminal_snapshot_keys(
             }
         }
         notmux_workspace::state::LayoutNode::Editor { .. }
-        | notmux_workspace::state::LayoutNode::Browser { .. } => {}
+        | notmux_workspace::state::LayoutNode::Browser { .. }
+        | notmux_workspace::state::LayoutNode::Board { .. } => {}
     }
 }
 
@@ -66,19 +68,17 @@ pub fn save_terminal_snapshot(
     let cwd = terminal
         .shell_pid()
         .and_then(notmux_terminal::process::read_process_cwd);
-    let (bytes, stats) =
-        terminal.capture_scrollback_snapshot(&dir, key, max_lines, cwd.as_deref(), reason);
+    let (bytes, stats) = terminal.capture_scrollback_snapshot(max_lines, cwd.as_deref(), reason);
 
     log::info!(
-        "Scrollback snapshot capture key={} reason={:?} size={} cols={} rows={} pending={} replay={} restored={} restored_from_snapshot={} had_input={} gen={} resize_stable={}",
+        "Scrollback snapshot capture key={} reason={:?} size={} cols={} rows={} pending={} restored={} restored_from_snapshot={} had_input={} gen={} resize_stable={}",
         key,
         reason,
         bytes.len(),
         stats.cols,
         stats.rows,
         stats.pending_output_len,
-        stats.replay_buffer_len,
-        stats.restored_replay_buffer_len,
+        stats.restored_history_len,
         stats.restored_from_snapshot,
         stats.had_user_input,
         stats.content_generation,

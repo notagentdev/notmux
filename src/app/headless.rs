@@ -213,19 +213,7 @@ impl HeadlessApp {
         // Agent detection + lifecycle event drain (shared with the GUI)
         super::agent_detection::spawn_agent_detection(terminals.clone(), workspace.clone(), cx);
 
-        // Agent orchestration store; launched processes die with the app
-        // unless they live in the session server.
-        match crate::orchestration::install_for(&pty_manager) {
-            Ok(runtime) => {
-                let pty = pty_manager.clone();
-                runtime.set_process_killer(Arc::new(move |terminal_id: &str| pty.kill(terminal_id)));
-                crate::orchestration::install_background_parts(crate::orchestration::BackgroundParts {
-                    backend: Arc::new(LocalBackend::new(pty_manager.clone())),
-                    terminals: terminals.clone(),
-                });
-            }
-            Err(e) => log::error!("agent orchestration unavailable: {e}"),
-        }
+        // Agent orchestration runs in the session server, not here.
 
         // Start remote command bridge loop (shared with GUI)
         let local_backend: Arc<dyn TerminalBackend> = Arc::new(LocalBackend::new(pty_manager));
@@ -314,6 +302,8 @@ impl HeadlessApp {
 
                 // Process first event (broadcasting handled by PtyOutputSink in reader threads)
                 match &event {
+                    // Worker panes are shown by the desktop app and the TUI.
+                    PtyEvent::Orchestration { .. } => {}
                     PtyEvent::Data { terminal_id, data } => {
                         let terminals_guard = terminals.lock();
                         if let Some(terminal) = terminals_guard.get(terminal_id) {
@@ -338,6 +328,7 @@ impl HeadlessApp {
                 // Drain any additional pending events (batch processing)
                 while let Ok(event) = pty_events.try_recv() {
                     match &event {
+                        PtyEvent::Orchestration { .. } => {}
                         PtyEvent::Data { terminal_id, data } => {
                             let terminals_guard = terminals.lock();
                             if let Some(terminal) = terminals_guard.get(terminal_id) {
@@ -362,9 +353,6 @@ impl HeadlessApp {
 
                 if !exit_events.is_empty() {
                     cx.update(|cx| {
-                        // Managed agent runs record their exit off this thread.
-                        crate::orchestration::record_exits_in_background(exit_events.clone());
-
                         // Let service manager handle service terminals
                         let service_tids: HashSet<String> = service_manager.update(cx, |sm, cx| {
                             let mut handled = HashSet::new();

@@ -141,6 +141,9 @@ pub enum PtyEvent {
         terminal_id: String,
         exit_code: Option<u32>,
     },
+    /// An event of the session server's agent orchestration (JSON), or
+    /// `None` after a reconnect: the app should ask for the current state.
+    Orchestration { body: Option<String> },
 }
 
 /// Shared shutdown coordination between reader/writer threads
@@ -300,6 +303,19 @@ struct ServerTerminal {
     /// Re-attached to an already running process; the server replays its
     /// recent output.
     reattached: bool,
+    /// Started again from the server's restorable state (after a server
+    /// restart or stop): the server resumes its agent itself.
+    restored: bool,
+}
+
+/// What the session server knows about a terminal id.
+enum ServerAttach {
+    /// Running: attached.
+    Live,
+    /// Restorable after a server restart or stop; start it again under its id.
+    Restorable,
+    /// Unknown, or ended (and forgotten).
+    Absent,
 }
 
 impl PtyManager {
@@ -390,9 +406,13 @@ impl PtyManager {
             // output where it stopped (e.g. after a server upgrade).
             ClientEvent::Reconnected => {
                 log::info!("reconnected to the notmux session server");
+                let _ = tx.send_blocking(PtyEvent::Orchestration { body: None });
             }
             ClientEvent::Disconnected => {
                 log::warn!("disconnected from the notmux session server");
+            }
+            ClientEvent::Extension { body } => {
+                let _ = tx.send_blocking(PtyEvent::Orchestration { body: Some(body) });
             }
         };
         match server.connect_or_start("notmux-app", on_event) {
@@ -426,7 +446,18 @@ impl PtyManager {
         if self.server_terminals.lock().contains_key(terminal_id) {
             return true;
         }
-        self.reattach_on_server(&server, terminal_id).unwrap_or(false)
+        matches!(
+            self.reattach_on_server(&server, terminal_id, false),
+            Ok(ServerAttach::Live)
+        )
+    }
+
+    /// See `TerminalBackend::server_resumes_agents`.
+    pub fn server_resumes_agents(&self, terminal_id: &str) -> bool {
+        self.server_terminals
+            .lock()
+            .get(terminal_id)
+            .is_some_and(|t| t.restored)
     }
 
     /// See `TerminalBackend::replays_history_on_reattach`.
@@ -476,18 +507,24 @@ impl PtyManager {
                 pid: info.pid,
                 managed,
                 reattached: false,
+                restored: false,
             },
         );
         Ok(())
     }
 
-    /// Re-attach to a terminal the server still runs. `Ok(false)`: it is
-    /// unknown or has exited, and the caller starts a new one.
+    /// Re-attach to a terminal the server still runs. `Absent`: it is
+    /// unknown or has exited, and the caller starts a new one. A terminal
+    /// the server restored after a restart or a stop is kept when
+    /// `keep_restorable` is set (`Restorable`): the caller starts it again
+    /// under its id, so the server continues its history and resumes its
+    /// agent. Otherwise it is forgotten.
     fn reattach_on_server(
         &self,
         server: &crate::pty_server::ServerClient,
         terminal_id: &str,
-    ) -> Result<bool> {
+        keep_restorable: bool,
+    ) -> Result<ServerAttach> {
         match server.attach(terminal_id)? {
             Some(info) if !info.exited => {
                 self.server_terminals.lock().insert(
@@ -496,15 +533,17 @@ impl PtyManager {
                         pid: info.pid,
                         managed: info.managed,
                         reattached: true,
+                        restored: false,
                     },
                 );
-                Ok(true)
+                Ok(ServerAttach::Live)
             }
+            Some(info) if info.dormant && keep_restorable => Ok(ServerAttach::Restorable),
             Some(_) => {
                 server.forget(terminal_id);
-                Ok(false)
+                Ok(ServerAttach::Absent)
             }
-            None => Ok(false),
+            None => Ok(ServerAttach::Absent),
         }
     }
 
@@ -577,16 +616,24 @@ impl PtyManager {
                 if self.terminals.lock().contains_key(id) {
                     return Ok(id.to_string());
                 }
+                let mut restoring = false;
                 if let Some(server) = self.live_server() {
                     if self.server_terminals.lock().contains_key(id) {
                         return Ok(id.to_string());
                     }
-                    if self.reattach_on_server(&server, id)? {
-                        return Ok(id.to_string());
+                    match self.reattach_on_server(&server, id, true)? {
+                        ServerAttach::Live => return Ok(id.to_string()),
+                        ServerAttach::Restorable => restoring = true,
+                        ServerAttach::Absent => {}
                     }
                 }
                 // Try to reconnect or create with this ID
                 self.create_terminal_with_id(id, cwd, shell, env)?;
+                if restoring
+                    && let Some(terminal) = self.server_terminals.lock().get_mut(id)
+                {
+                    terminal.restored = true;
+                }
                 Ok(id.to_string())
             }
             None => self.create_terminal_with_shell_and_env(cwd, shell, env),
@@ -750,30 +797,7 @@ impl PtyManager {
         if self.terminals.lock().contains_key(terminal_id) {
             anyhow::bail!("terminal {terminal_id} already exists");
         }
-        if !std::path::Path::new(cwd).is_dir() {
-            anyhow::bail!("working directory {cwd} does not exist");
-        }
-        if !executable.is_file() {
-            anyhow::bail!("executable {} does not exist", executable.display());
-        }
-        for (key, _) in reserved_env {
-            if !MANAGED_ENV.contains(&key.as_str()) {
-                anyhow::bail!("{key} is not a reserved orchestration variable");
-            }
-        }
-
-        let mut cmd = CommandBuilder::new(executable);
-        for arg in args {
-            cmd.arg(arg);
-        }
-        cmd.cwd(cwd);
-        Self::set_terminal_env(&mut cmd, terminal_id, env);
-        for key in INHERITED_AGENT_SESSION_ENV {
-            cmd.env_remove(key);
-        }
-        for (key, value) in reserved_env {
-            cmd.env(key, value);
-        }
+        let cmd = Self::managed_command(terminal_id, executable, args, cwd, env, reserved_env)?;
 
         if let Some(server) = self.live_server() {
             if self.server_terminals.lock().contains_key(terminal_id) {
@@ -1048,6 +1072,64 @@ impl PtyManager {
     }
 
     /// Set common terminal environment variables on a command.
+    /// The command of a managed launch (an executable started directly, no
+    /// shell): checked working directory and executable, the terminal
+    /// environment, no inherited agent session, the run's reserved
+    /// variables. Shared by the app and the session server.
+    pub fn managed_command(
+        terminal_id: &str,
+        executable: &std::path::Path,
+        args: &[String],
+        cwd: &str,
+        env: &HashMap<String, String>,
+        reserved_env: &[(String, String)],
+    ) -> Result<CommandBuilder> {
+        if !std::path::Path::new(cwd).is_dir() {
+            anyhow::bail!("working directory {cwd} does not exist");
+        }
+        if !executable.is_file() {
+            anyhow::bail!("executable {} does not exist", executable.display());
+        }
+        for (key, _) in reserved_env {
+            if !MANAGED_ENV.contains(&key.as_str()) {
+                anyhow::bail!("{key} is not a reserved orchestration variable");
+            }
+        }
+        let mut cmd = CommandBuilder::new(executable);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(cwd);
+        Self::set_terminal_env(&mut cmd, terminal_id, env);
+        for key in INHERITED_AGENT_SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        for (key, value) in reserved_env {
+            cmd.env(key, value);
+        }
+        Ok(cmd)
+    }
+
+    /// The command of a plain shell pane (no session backend): `shell` in
+    /// `cwd` with the terminal environment. Used by the session server for
+    /// panes it opens itself (`notmux pane split`).
+    pub fn shell_command(
+        terminal_id: &str,
+        shell: &crate::shell_config::ShellType,
+        cwd: &str,
+        env: &HashMap<String, String>,
+    ) -> Result<CommandBuilder> {
+        if !std::path::Path::new(cwd).is_dir() {
+            anyhow::bail!("working directory {cwd} does not exist");
+        }
+        let mut cmd = shell.build_command(cwd);
+        Self::set_terminal_env(&mut cmd, terminal_id, env);
+        for key in INHERITED_AGENT_SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        Ok(cmd)
+    }
+
     fn set_terminal_env(
         cmd: &mut CommandBuilder,
         terminal_id: &str,

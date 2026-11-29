@@ -19,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Live workers (starting, running, or completed-but-live) one root may own.
-pub const MAX_WORKERS_PER_ROOT: usize = 4;
-/// Live workers across the whole NotMux instance.
-pub const MAX_WORKERS_PER_INSTANCE: usize = 8;
+pub const MAX_WORKERS_PER_ROOT: usize = 16;
+/// Live workers across the whole session server.
+pub const MAX_WORKERS_PER_INSTANCE: usize = 32;
+/// Worker starts a root may spend when `--budget` is not given (notherdr's).
+pub const DEFAULT_START_BUDGET: u32 = 16;
 /// Assignments that may wait on one worker while another one runs.
 pub const MAX_QUEUED_ASSIGNMENTS_PER_WORKER: usize = 16;
 /// Messages a recipient may hold unacknowledged before senders are refused.
@@ -70,11 +72,15 @@ pub enum HarnessKind {
     Claude,
     Codex,
     Generic,
+    // notherdr's wire label (`herdr orchestrate --harness notagent-lite`).
+    #[serde(rename = "notagent-lite")]
+    NotagentLite,
 }
 
 impl HarnessKind {
-    pub const ALL: [HarnessKind; 4] = [
+    pub const ALL: [HarnessKind; 5] = [
         HarnessKind::Notagent,
+        HarnessKind::NotagentLite,
         HarnessKind::Claude,
         HarnessKind::Codex,
         HarnessKind::Generic,
@@ -83,6 +89,7 @@ impl HarnessKind {
     pub fn as_str(self) -> &'static str {
         match self {
             HarnessKind::Notagent => "notagent",
+            HarnessKind::NotagentLite => "notagent-lite",
             HarnessKind::Claude => "claude",
             HarnessKind::Codex => "codex",
             HarnessKind::Generic => "generic",
@@ -92,6 +99,7 @@ impl HarnessKind {
     pub fn parse(s: &str) -> Option<HarnessKind> {
         match s.trim().to_ascii_lowercase().as_str() {
             "notagent" => Some(HarnessKind::Notagent),
+            "notagent-lite" => Some(HarnessKind::NotagentLite),
             "claude" | "claude-code" => Some(HarnessKind::Claude),
             "codex" => Some(HarnessKind::Codex),
             "generic" | "exec" => Some(HarnessKind::Generic),
@@ -429,6 +437,17 @@ pub struct RunRecord {
     /// kill). Capacity stays reserved while this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_error: Option<String>,
+    /// Claude/Codex: the extra launch arguments the run was started with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_args: Vec<String>,
+    /// The worker runs in a pane the caller created (`spawn --pane`): the
+    /// run only borrowed it, and its shell stays when the agent exits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pane_adopted: bool,
+    /// Workers only: the queue is paused from the board. The current
+    /// assignment runs on; queued ones wait until the queue resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_paused: bool,
 }
 
 /// One assignment on one worker.
@@ -488,6 +507,8 @@ pub enum EventKind {
     MessageSent { message_id: String, sender_id: String, recipient_id: String },
     MessageAcknowledged { message_id: String },
     RootFinished { state: RootState },
+    /// A ticket was planned on the board of the root's project.
+    TicketPlanned { ticket_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,13 +541,103 @@ pub struct Caller {
     pub terminal_id: Option<String>,
 }
 
-/// Body of `POST /v1/agents`.
+/// One agent request with its caller, as the CLI sends it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentEnvelope {
     #[serde(default)]
     pub caller: Caller,
     pub request: AgentRequest,
+}
+
+/// What a client asks the session server's orchestration (the body of a
+/// server `Extension` request).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerRequest {
+    /// An agent request of the CLI.
+    Agent { envelope: AgentEnvelope },
+    /// Every pane the orchestration opened that is still live, with the
+    /// state of every run: a client that (re)connects shows them.
+    Panes,
+    /// An agent automation request (`notmux agent …`); `caller_terminal`
+    /// resolves `self`.
+    Automation {
+        request: crate::automation::AutomationRequest,
+        #[serde(default)]
+        caller_terminal: Option<String>,
+    },
+    /// A project's kanban board (`notmux board`, `notmux orchestrate
+    /// ticket …`, the board panes).
+    Board {
+        #[serde(default)]
+        caller: Caller,
+        request: crate::board::BoardRequest,
+    },
+}
+
+/// The server's answer to a [`ServerRequest`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerResponse {
+    Ok { response: AgentResponse },
+    Error { error: AgentError },
+    Panes { panes: Vec<PanePlacement>, runs: Vec<RunView> },
+    /// An automation result (`{ "result": … }` on the CLI).
+    Automation { result: serde_json::Value },
+    AutomationError { error: crate::automation::AutomationError },
+    Board { board: crate::board::Board },
+    Ticket { ticket: crate::board::TicketRecord },
+}
+
+/// A pane the orchestration opened for a launched run (a worker, or a root
+/// started with `lead`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanePlacement {
+    pub project_id: String,
+    pub slot_id: String,
+    pub terminal_id: String,
+    pub run_id: String,
+    pub name: String,
+    /// The run's working directory.
+    #[serde(default)]
+    pub cwd: String,
+    /// The root's terminal (workers): clients that place panes beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_terminal_id: Option<String>,
+    /// Take focus when shown (a root opened with `lead`).
+    #[serde(default)]
+    pub focus: bool,
+}
+
+/// A run with the state of its current (or newest) assignment, as panes
+/// show it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunView {
+    pub run: RunRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<AssignmentState>,
+}
+
+/// What the session server tells every client about the orchestration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OrchestrationEvent {
+    /// Show this run's terminal as a pane.
+    PaneInserted { placement: PanePlacement },
+    /// Close the pane of this slot (a stopped worker, a failed launch).
+    PaneRemoved {
+        project_id: String,
+        slot_id: String,
+        terminal_id: Option<String>,
+    },
+    /// A run's state changed.
+    Run { view: RunView },
+    /// `agent focus`: show and focus this terminal.
+    Focus { terminal_id: String },
+    /// A project's planned tickets changed; boards ask again. (Assignment
+    /// changes arrive as `Run` events of the project's runs.)
+    Board { project_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,6 +680,15 @@ pub enum AgentRequest {
         argv: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completion: Option<CompletionMode>,
+        /// Only for Claude and Codex: arguments appended to the adapter's own
+        /// launch flags (model, effort, …), never one the protocol depends on
+        /// (see [`validate_agent_args`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agent_args: Vec<String>,
+        /// Start in this existing idle shell terminal instead of opening a
+        /// pane; the layout is not changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
     },
     /// Root only: queue another assignment on an existing worker.
     Assign {
@@ -718,6 +838,8 @@ impl AgentRequest {
                 executable,
                 argv,
                 completion,
+                agent_args,
+                pane_id,
             } => {
                 validate_uuid("request_id", request_id)?;
                 validate_name(name)?;
@@ -728,11 +850,13 @@ impl AgentRequest {
                 if let Some(executable) = executable {
                     validate_non_empty("executable", executable)?;
                 }
-                for arg in argv {
-                    if arg.contains('\0') {
-                        return Err(AgentError::usage("argv must not contain NUL"));
-                    }
+                if let Some(pane) = pane_id {
+                    validate_non_empty("pane", pane)?;
                 }
+                if argv.iter().chain(agent_args).any(|arg| arg.contains('\0')) {
+                    return Err(AgentError::usage("arguments must not contain NUL"));
+                }
+                validate_agent_args(*harness, agent_args)?;
                 match harness {
                     HarnessKind::Generic => {
                         if argv.is_empty() {
@@ -910,6 +1034,11 @@ pub enum AgentErrorCode {
     StorageFailed,
     Unsupported,
     NotFound,
+    /// `spawn --pane`: no such terminal.
+    PaneNotFound,
+    /// `spawn --pane`: the terminal hosts a run or an agent, or its shell is
+    /// not waiting at its prompt.
+    PaneBusy,
 }
 
 impl AgentErrorCode {
@@ -933,6 +1062,8 @@ impl AgentErrorCode {
             AgentErrorCode::StorageFailed => "storage_failed",
             AgentErrorCode::Unsupported => "unsupported",
             AgentErrorCode::NotFound => "not_found",
+            AgentErrorCode::PaneNotFound => "pane_not_found",
+            AgentErrorCode::PaneBusy => "pane_busy",
         }
     }
 }
@@ -1038,6 +1169,80 @@ pub fn validate_text(field: &str, value: &str, max_bytes: usize) -> Result<(), A
     Ok(())
 }
 
+/// Flags the Claude adapter sets itself, and flags that would take the
+/// session away from the protocol (resume, print mode, permission prompts).
+/// notherdr's list.
+pub const CLAUDE_PROTECTED_FLAGS: &[&str] = &[
+    "--session-id",
+    "--settings",
+    "--append-system-prompt-file",
+    "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "--permission-mode",
+    "--resume",
+    "-r",
+    "--continue",
+    "-c",
+    "--print",
+    "-p",
+];
+
+/// Flags the Codex adapter sets itself, and approval or sandbox flags that
+/// conflict with the bypass flag. notherdr's list, plus `--no-daemon`, which
+/// the NotMux adapter sets.
+pub const CODEX_PROTECTED_FLAGS: &[&str] = &[
+    "-C",
+    "--cd",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--yolo",
+    "--ask-for-approval",
+    "-a",
+    "--sandbox",
+    "-s",
+    "--full-auto",
+    "--no-daemon",
+];
+
+fn matches_flag(arg: &str, flag: &str) -> bool {
+    if arg == flag {
+        return true;
+    }
+    if flag.starts_with("--") {
+        arg.strip_prefix(flag).is_some_and(|rest| rest.starts_with('='))
+    } else {
+        // A short flag can carry its value attached (`-C/tmp`).
+        !arg.starts_with("--") && arg.starts_with(flag)
+    }
+}
+
+/// Extra agent arguments are only for the Claude and Codex adapters, and
+/// never replace a flag the protocol depends on.
+pub fn validate_agent_args(harness: HarnessKind, args: &[String]) -> Result<(), AgentError> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    let protected = match harness {
+        HarnessKind::Claude => CLAUDE_PROTECTED_FLAGS,
+        HarnessKind::Codex => CODEX_PROTECTED_FLAGS,
+        HarnessKind::Notagent | HarnessKind::NotagentLite | HarnessKind::Generic => {
+            return Err(AgentError::usage(
+                "extra agent arguments are only accepted for the claude and codex harnesses",
+            ));
+        }
+    };
+    let found = args
+        .iter()
+        .find_map(|arg| protected.iter().find(|flag| matches_flag(arg, flag)).map(|flag| (arg, *flag)));
+    if let Some((arg, flag)) = found {
+        let shown = if arg == flag { flag.to_string() } else { format!("{arg} ({flag})") };
+        return Err(AgentError::usage(format!(
+            "agent argument {shown} is controlled by the {} adapter and cannot be passed",
+            harness.as_str()
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_budget(total: u32) -> Result<(), AgentError> {
     if total == 0 {
         Err(AgentError::usage("total_start_budget must be positive"))
@@ -1102,6 +1307,8 @@ mod tests {
             executable: None,
             argv: vec![],
             completion: None,
+            agent_args: vec![],
+            pane_id: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["op"], "spawn");
@@ -1153,6 +1360,9 @@ mod tests {
             trust_writes: vec![],
             files: RunFiles::default(),
             cleanup_error: None,
+            agent_args: Vec::new(),
+            pane_adopted: false,
+            queue_paused: false,
         };
         let json = serde_json::to_value(&run).unwrap();
         assert_eq!(json["role"], "worker");
@@ -1181,6 +1391,36 @@ mod tests {
     }
 
     #[test]
+    fn agent_args_reject_protocol_flags_and_other_harnesses() {
+        let args = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        for allowed in [
+            args(&["--model", "claude-opus-5-5", "--effort", "medium"]),
+            args(&["--model=claude-fable-5-2", "--effort=high"]),
+            args(&["--append-system-prompt", "extra"]),
+        ] {
+            assert!(validate_agent_args(HarnessKind::Claude, &allowed).is_ok(), "{allowed:?}");
+        }
+        for allowed in [args(&["-m", "gpt-6.1-sol", "-c", "model_reasoning_effort=medium"]), args(&["--search"])] {
+            assert!(validate_agent_args(HarnessKind::Codex, &allowed).is_ok(), "{allowed:?}");
+        }
+        for (harness, rejected) in [
+            (HarnessKind::Claude, args(&["--session-id", "x"])),
+            (HarnessKind::Claude, args(&["--settings=/tmp/s.json"])),
+            (HarnessKind::Claude, args(&["--append-system-prompt-file", "f"])),
+            (HarnessKind::Claude, args(&["-p"])),
+            (HarnessKind::Codex, args(&["-C/tmp"])),
+            (HarnessKind::Codex, args(&["--sandbox", "read-only"])),
+            (HarnessKind::Codex, args(&["--no-daemon"])),
+            (HarnessKind::Notagent, args(&["--model", "x"])),
+            (HarnessKind::Generic, args(&["--model", "x"])),
+        ] {
+            let e = validate_agent_args(harness, &rejected);
+            assert!(matches!(e, Err(AgentError { code: AgentErrorCode::Usage, .. })), "{harness:?} {rejected:?}");
+        }
+        assert!(validate_agent_args(HarnessKind::Notagent, &[]).is_ok());
+    }
+
+    #[test]
     fn generic_spawn_needs_argv_and_others_refuse_it() {
         let base = AgentRequest::Spawn {
             request_id: ID.into(),
@@ -1191,6 +1431,8 @@ mod tests {
             executable: None,
             argv: vec![],
             completion: None,
+            agent_args: vec![],
+            pane_id: None,
         };
         assert_eq!(base.validate().unwrap_err().code, AgentErrorCode::Usage);
         let AgentRequest::Spawn { mut argv, .. } = base.clone() else {
@@ -1206,6 +1448,8 @@ mod tests {
             executable: None,
             argv: argv.clone(),
             completion: Some(CompletionMode::ExitCode),
+            agent_args: vec![],
+            pane_id: None,
         };
         assert!(ok.validate().is_ok());
         let bad = AgentRequest::Spawn {
@@ -1217,6 +1461,8 @@ mod tests {
             executable: None,
             argv,
             completion: None,
+            agent_args: vec![],
+            pane_id: None,
         };
         assert!(bad.validate().is_err());
         let bad_completion = AgentRequest::Spawn {
@@ -1228,6 +1474,8 @@ mod tests {
             executable: None,
             argv: vec![],
             completion: Some(CompletionMode::ExitCode),
+            agent_args: vec![],
+            pane_id: None,
         };
         assert!(bad_completion.validate().is_err());
     }

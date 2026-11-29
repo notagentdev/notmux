@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-notmux-core = { path = "../notmux-core", features = ["blocking-http"] }
+notmux-core = { path = "../notmux-core" }
 notmux-markdown = { path = "../notmux-markdown" }
 notmux-ui = { path = "../notmux-ui" }
 

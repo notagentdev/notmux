@@ -8,6 +8,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::theme::TerminalColors;
+
 /// Map an emulator color to the outer terminal's palette, so the user's
 /// own theme applies.
 pub fn map_color(color: TermColor) -> Color {
@@ -38,8 +40,45 @@ pub fn map_color(color: TermColor) -> Color {
     }
 }
 
-fn cell_style(fg: TermColor, bg: TermColor, flags: Flags) -> Style {
-    let mut style = Style::default().fg(map_color(fg)).bg(map_color(bg));
+/// Map an emulator color through the app's terminal palette (the TUI with
+/// the NotMux theme), else to the outer terminal's palette.
+pub fn map_color_with(color: TermColor, colors: Option<&TerminalColors>, background: bool) -> Color {
+    let Some(colors) = colors else {
+        return map_color(color);
+    };
+    let TermColor::Named(named) = color else {
+        return map_color(color);
+    };
+    let index = match named {
+        NamedColor::Black | NamedColor::DimBlack => 0,
+        NamedColor::Red | NamedColor::DimRed => 1,
+        NamedColor::Green | NamedColor::DimGreen => 2,
+        NamedColor::Yellow | NamedColor::DimYellow => 3,
+        NamedColor::Blue | NamedColor::DimBlue => 4,
+        NamedColor::Magenta | NamedColor::DimMagenta => 5,
+        NamedColor::Cyan | NamedColor::DimCyan => 6,
+        NamedColor::White | NamedColor::DimWhite => 7,
+        NamedColor::BrightBlack => 8,
+        NamedColor::BrightRed => 9,
+        NamedColor::BrightGreen => 10,
+        NamedColor::BrightYellow => 11,
+        NamedColor::BrightBlue => 12,
+        NamedColor::BrightMagenta => 13,
+        NamedColor::BrightCyan => 14,
+        NamedColor::BrightWhite => 15,
+        NamedColor::Background => return colors.background,
+        NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
+            return colors.foreground;
+        }
+        _ => return if background { colors.background } else { colors.foreground },
+    };
+    colors.ansi[index]
+}
+
+fn cell_style(fg: TermColor, bg: TermColor, flags: Flags, colors: Option<&TerminalColors>) -> Style {
+    let mut style = Style::default()
+        .fg(map_color_with(fg, colors, false))
+        .bg(map_color_with(bg, colors, true));
     let mut modifiers = Modifier::empty();
     if flags.contains(Flags::BOLD) {
         modifiers |= Modifier::BOLD;
@@ -71,6 +110,7 @@ pub fn draw_terminal(
     area: Rect,
     buf: &mut Buffer,
     selection: Color,
+    colors: Option<&TerminalColors>,
 ) -> Option<Position> {
     terminal.with_content(|term| {
         let content = term.renderable_content();
@@ -96,7 +136,7 @@ pub fn draw_terminal(
             };
             if let Some(target) = buf.cell_mut((area.x + col, area.y + row)) {
                 target.set_char(ch);
-                let mut style = cell_style(cell.fg, cell.bg, cell.flags);
+                let mut style = cell_style(cell.fg, cell.bg, cell.flags, colors);
                 if selected.is_some_and(|range| range.contains(indexed.point)) {
                     style = style.bg(selection);
                 }
@@ -149,9 +189,24 @@ mod tests {
             TermColor::Named(NamedColor::Foreground),
             TermColor::Named(NamedColor::Background),
             Flags::BOLD | Flags::INVERSE | Flags::UNDERLINE,
+            None,
         );
         assert!(style.add_modifier.contains(Modifier::BOLD));
         assert!(style.add_modifier.contains(Modifier::REVERSED));
+        // With the app's palette, named colors come from it.
+        let colors = TerminalColors {
+            ansi: [Color::Rgb(1, 1, 1); 16],
+            foreground: Color::Rgb(2, 2, 2),
+            background: Color::Rgb(3, 3, 3),
+        };
+        let themed = cell_style(
+            TermColor::Named(NamedColor::Red),
+            TermColor::Named(NamedColor::Background),
+            Flags::empty(),
+            Some(&colors),
+        );
+        assert_eq!(themed.fg, Some(Color::Rgb(1, 1, 1)));
+        assert_eq!(themed.bg, Some(Color::Rgb(3, 3, 3)));
         assert!(style.add_modifier.contains(Modifier::UNDERLINED));
     }
 }
