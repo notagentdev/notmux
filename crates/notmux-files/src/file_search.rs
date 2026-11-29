@@ -67,6 +67,7 @@ pub struct FileSearchDialog {
     filter_popover_open: bool,
     filter_button_bounds: Option<Bounds<Pixels>>,
     loading: bool,
+    fs: std::sync::Arc<dyn crate::project_fs::ProjectFs>,
 }
 
 impl FileSearchDialog {
@@ -118,25 +119,7 @@ impl FileSearchDialog {
         )
         .detach();
 
-        // Load files asynchronously to avoid blocking the UI thread (important for remote projects)
-        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            let files = cx
-                .background_executor()
-                .spawn(async move { fs.list_files(false, false) })
-                .await;
-            let _ = entity.update(cx, |this, cx| {
-                this.files = files;
-                this.loading = false;
-                this.filter_files(cx);
-                if restored_index < this.filtered_files.len() {
-                    this.selected_index = restored_index;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-
-        Self {
+        let mut dialog = Self {
             focus_handle,
             scroll_handle,
             search_input,
@@ -150,7 +133,41 @@ impl FileSearchDialog {
             filter_popover_open: false,
             filter_button_bounds: None,
             loading: true,
-        }
+            fs,
+        };
+        dialog.load_files(Some(restored_index), cx);
+        dialog
+    }
+
+    /// Load files asynchronously with the current filter options.
+    /// Runs off the UI thread (important for remote projects).
+    fn load_files(&mut self, restore_index: Option<usize>, cx: &mut Context<Self>) {
+        let fs = self.fs.clone();
+        let show_ignored = self.show_ignored;
+        let show_hidden = self.show_hidden;
+        self.loading = true;
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { fs.list_files(show_ignored, show_hidden) })
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                // Drop stale results if the filters changed during the scan.
+                if this.show_ignored != show_ignored || this.show_hidden != show_hidden {
+                    return;
+                }
+                this.files = files;
+                this.loading = false;
+                this.filter_files(cx);
+                if let Some(index) = restore_index {
+                    if index < this.filtered_files.len() {
+                        this.selected_index = index;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Scan files in the project directory using the `ignore` crate.
@@ -228,7 +245,7 @@ impl FileSearchDialog {
             "hidden" => self.show_hidden = !self.show_hidden,
             _ => {}
         }
-        // TODO: re-scan with filter options (requires ProjectFs enhancement for remote support)
+        self.load_files(None, cx);
         cx.notify();
     }
 
