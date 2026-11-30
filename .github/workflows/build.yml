@@ -105,6 +105,13 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/notmux.exe LICENSE dist/
+      - name: Add third-party licenses
+        shell: bash
+        run: |
+          mkdir -p dist/licenses
+          cp vendor/sum_tree/LICENSE-APACHE dist/licenses/sum_tree.txt
+          cp crates/notmux-terminal/src/agent_manifests/LICENSE-APACHE dist/licenses/herdr.txt
+          cp crates/notmux-terminal/src/agent_manifests/README.md dist/licenses/herdr-origin.md
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

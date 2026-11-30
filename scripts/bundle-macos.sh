@@ -214,6 +214,9 @@ echo "APPL????" > "$CONTENTS_DIR/PkgInfo"
 cp "$PROJECT_ROOT/LICENSE" "$RESOURCES_DIR/LICENSE"
 mkdir -p "$RESOURCES_DIR/licenses"
 cp "$PROJECT_ROOT/vendor/sum_tree/LICENSE-APACHE" "$RESOURCES_DIR/licenses/sum_tree.txt"
+# herdr's agent detection manifests and engine (Apache-2.0).
+cp "$PROJECT_ROOT/crates/notmux-terminal/src/agent_manifests/LICENSE-APACHE" "$RESOURCES_DIR/licenses/herdr.txt"
+cp "$PROJECT_ROOT/crates/notmux-terminal/src/agent_manifests/README.md" "$RESOURCES_DIR/licenses/herdr-origin.md"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
 find "$APP_BUNDLE" -name '._*' -delete
 
