@@ -280,21 +280,43 @@ fn hook_commands_report_agent_states_to_the_server() -> Result<()> {
             .find(|t| t.terminal_id == "t-agent")
             .and_then(|t| t.agent_state)
     };
+    // What the server lists for the terminal, for a failure message.
+    let listed = |client: &ServerClient| -> String {
+        match client.list() {
+            Ok(list) => list
+                .into_iter()
+                .find(|t| t.terminal_id == "t-agent")
+                .map(|t| {
+                    format!(
+                        "pid {:?}, foreground {:?} ({:?}), kind {:?}, state {:?}, exited {}",
+                        t.pid, t.foreground, t.foreground_pid, t.agent_kind, t.agent_state, t.exited
+                    )
+                })
+                .unwrap_or_else(|| "not listed".into()),
+            Err(e) => format!("no listing: {e:#}"),
+        }
+    };
     let hook = |args: &[&str]| -> Result<()> {
-        let status = Command::new(BINARY)
+        let out = Command::new(BINARY)
             .args(args)
             .env("NOTMUX_CONFIG_DIR", &config)
             .env("NOTMUX_TERMINAL_ID", "t-agent")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        anyhow::ensure!(status.success(), "notmux {args:?} failed: {status}");
+            .stdin(Stdio::null())
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "notmux {args:?} failed: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         Ok(())
     };
     hook(&["agent-status", "working"])?;
-    wait_until("working", || state(&client).as_deref() == Some("working"))?;
+    wait_until("working", || state(&client).as_deref() == Some("working"))
+        .with_context(|| format!("listed: {}\nserver log:\n{}", listed(&client), server.log()))?;
     hook(&["notify", "--title", "notagent-lite", "--body", "Turn complete"])?;
-    wait_until("done", || state(&client).as_deref() == Some("done"))?;
+    wait_until("done", || state(&client).as_deref() == Some("done"))
+        .with_context(|| format!("listed: {}\nserver log:\n{}", listed(&client), server.log()))?;
     client.kill("t-agent");
     Ok(())
 }
