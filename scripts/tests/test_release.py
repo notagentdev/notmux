@@ -18,15 +18,16 @@ class InstallerTests(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.home = self.base / "home"
         self.binary = self.home / ".local/bin/notmux"
+        self.app_binary = self.home / ".local/bin/notmux-app"
         self.binary.parent.mkdir(parents=True)
         self.binary.write_text("old installation")
         self.archive = self.base / "release.tar.gz"
         with tarfile.open(self.archive, "w:gz") as archive:
-            data = b"new installation"
-            item = tarfile.TarInfo("notmux")
-            item.mode = 0o755
-            item.size = len(data)
-            archive.addfile(item, io.BytesIO(data))
+            for name, data in [("notmux", b"new installation"), ("notmux-app", b"new app")]:
+                item = tarfile.TarInfo(name)
+                item.mode = 0o755
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
         self.sums = self.base / "SHA256SUMS"
         self.sums.write_text(
             hashlib.sha256(self.archive.read_bytes()).hexdigest()
@@ -78,6 +79,7 @@ esac
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.binary.read_text(), "new installation")
+        self.assertEqual(self.app_binary.read_text(), "new app")
 
     def test_wrong_or_missing_checksum_preserves_previous_installation(self):
         for content in ["0" * 64 + "  notmux-linux-x64.tar.gz\n", ""]:

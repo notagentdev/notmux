@@ -10,7 +10,9 @@ $ErrorActionPreference = "Stop"
 
 $Repo = "notagentdev/notmux"
 $InstallDir = "$env:LOCALAPPDATA\Programs\NotMux"
-$BinName = "notmux.exe"
+# The desktop app and the CLI (TUI, session server) beside it.
+$BinName = "notmux-app.exe"
+$CliName = "notmux.exe"
 
 # Get version
 if (-not $Version) {
@@ -60,10 +62,11 @@ if ((Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash -ne $ExpectedHash) {
 Write-Host "Extracting..."
 Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
 
-# Find the extracted executable (may be in a subdirectory)
+# Find the extracted executables (may be in a subdirectory)
 $ExePath = Get-ChildItem -Path $TempDir -Recurse -Filter $BinName | Select-Object -First 1
-if (-not $ExePath) {
-    Write-Error "Could not find $BinName in extracted archive."
+$CliPath = Get-ChildItem -Path $TempDir -Recurse -Filter $CliName | Select-Object -First 1
+if (-not $ExePath -or -not $CliPath) {
+    Write-Error "Could not find $BinName and $CliName in extracted archive."
     exit 1
 }
 
@@ -74,6 +77,7 @@ if (Test-Path $InstallDir) {
 }
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 Copy-Item -Path $ExePath.FullName -Destination $InstallDir
+Copy-Item -Path $CliPath.FullName -Destination $InstallDir
 
 # Add to PATH (user scope)
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -101,9 +105,11 @@ Remove-Item -Recurse -Force $TempDir
 Write-Host ""
 Write-Host "NotMux installed successfully!" -ForegroundColor Green
 Write-Host ""
-Write-Host "  Location: $InstallDir\$BinName"
+Write-Host "  TUI:      $InstallDir\$CliName"
+Write-Host "  Desktop:  $InstallDir\$BinName"
 Write-Host "  Shortcut: $ShortcutPath"
 Write-Host ""
-Write-Host "Launch from Start Menu or run: notmux"
+Write-Host "Run the TUI with: notmux"
+Write-Host "Launch the desktop app from the Start Menu or with: notmux-app"
 Write-Host ""
 Write-Host "Note: You may need to restart your terminal for PATH changes to take effect."

@@ -89,11 +89,11 @@ if [ "$OS" = "darwin" ]; then
 
   step "Extracting"
   ditto -x -k "$TMP_DIR/$ARTIFACT.zip" "$TMP_DIR"
-  [[ -x "$TMP_DIR/NotMux.app/Contents/MacOS/notmux" ]] || err "Archive does not contain NotMux.app."
+  [[ -x "$TMP_DIR/NotMux.app/Contents/MacOS/notmux-app" && -x "$TMP_DIR/NotMux.app/Contents/MacOS/notmux" ]] || err "Archive does not contain NotMux.app."
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TMP_DIR/NotMux.app/Contents/Info.plist")" == dev.notmux.app ]] || err "Unexpected app identifier."
   codesign --verify --deep --strict "$TMP_DIR/NotMux.app" || err "Invalid app signature."
   spctl --assess --type execute "$TMP_DIR/NotMux.app" || err "App is not approved by Gatekeeper."
-  if pgrep -f '^/Applications/NotMux.app/Contents/MacOS/notmux([[:space:]]|$)' >/dev/null; then
+  if pgrep -f '^/Applications/NotMux.app/Contents/MacOS/notmux(-app)?([[:space:]]|$)' >/dev/null; then
     err "Quit NotMux before installing the update."
   fi
 
@@ -107,11 +107,33 @@ if [ "$OS" = "darwin" ]; then
   mv "$STAGING/NotMux.app" /Applications/NotMux.app || err "Installation failed; restoring previous app."
   rm -rf "$STAGING/previous.app"
 
+  # Put both binaries on PATH, as herdr-app's CLI link: a link to a NotMux
+  # bundle is renewed, anything else at that place is left alone.
+  INSTALL_DIR="${HOME}/.local/bin"
+  mkdir -p "$INSTALL_DIR"
+  step "Linking notmux and notmux-app into $INSTALL_DIR"
+  for name in notmux notmux-app; do
+    target="/Applications/NotMux.app/Contents/MacOS/$name"
+    link="$INSTALL_DIR/$name"
+    if [[ -L "$link" && "$(readlink "$link")" == *NotMux.app/Contents/MacOS/"$name" ]]; then
+      ln -sfn "$target" "$link"
+    elif [[ -e "$link" || -L "$link" ]]; then
+      printf "  ${RED}warning:${RESET} %s exists and is not a NotMux link; left unchanged.\n" "$link"
+    else
+      ln -s "$target" "$link"
+    fi
+  done
+
   done_msg "Installed to /Applications/NotMux.app"
   echo ""
-  info "Launch from Applications, Spotlight, or run:"
-  printf "  ${BOLD}open /Applications/NotMux.app${RESET}\n"
+  info "TUI:     notmux        ($INSTALL_DIR/notmux)"
+  info "Desktop: notmux-app    ($INSTALL_DIR/notmux-app), Applications or Spotlight"
   echo ""
+  if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
+    printf "  ${DIM}Note: Add %s to your PATH:${RESET}\n" "$INSTALL_DIR"
+    printf "  ${BOLD}export PATH=\"\$HOME/.local/bin:\$PATH\"${RESET}\n"
+    echo ""
+  fi
 
 else
   ARTIFACT="notmux-linux-x64"
@@ -122,9 +144,10 @@ else
   INSTALL_DIR="${HOME}/.local/bin"
   mkdir -p "$INSTALL_DIR"
 
-  step "Installing binary to $INSTALL_DIR"
-  mv "$TMP_DIR/notmux" "$INSTALL_DIR/"
-  chmod +x "$INSTALL_DIR/notmux"
+  [[ -f "$TMP_DIR/notmux" && -f "$TMP_DIR/notmux-app" ]] || err "Archive does not contain notmux and notmux-app."
+  step "Installing notmux and notmux-app to $INSTALL_DIR"
+  mv "$TMP_DIR/notmux" "$TMP_DIR/notmux-app" "$INSTALL_DIR/"
+  chmod +x "$INSTALL_DIR/notmux" "$INSTALL_DIR/notmux-app"
 
   step "Installing icons and desktop entry"
 
@@ -156,8 +179,8 @@ else
 
   done_msg "Installed successfully"
   echo ""
-  info "Binary:  $INSTALL_DIR/notmux"
-  info "Desktop: $DESKTOP_DIR/notmux.desktop"
+  info "TUI:     $INSTALL_DIR/notmux"
+  info "Desktop: $INSTALL_DIR/notmux-app ($DESKTOP_DIR/notmux.desktop)"
   echo ""
 
   if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
@@ -166,7 +189,7 @@ else
     echo ""
   fi
 
-  info "Launch from your application menu or run:"
-  printf "  ${BOLD}notmux${RESET}\n"
+  info "Run the TUI with notmux, the desktop app from your application menu or with:"
+  printf "  ${BOLD}notmux-app${RESET}\n"
   echo ""
 fi
