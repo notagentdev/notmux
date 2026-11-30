@@ -1,0 +1,28 @@
+[package]
+name = "notmux-orchestration"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Orchestration, agent automation and the session server's host. No GPUI:
+# the `notmux` CLI binary runs the session server.
+[dependencies]
+notmux-core = { path = "../notmux-core", features = ["client"] }
+notmux-terminal = { path = "../notmux-terminal" }
+notmux-layout = { path = "../notmux-layout" }
+notmux-state = { path = "../notmux-state" }
+notmux-config = { path = "../notmux-config" }
+notmux-agent-hooks = { path = "../notmux-agent-hooks" }
+notmux-git = { path = "../notmux-git" }
+notmux-search = { path = "../notmux-search" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.10", features = ["v4"] }
+log = "0.4"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+sha2 = "0.10"
+portable-pty = "0.9"
+
+[dev-dependencies]
+tempfile = "3"

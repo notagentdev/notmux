@@ -1,0 +1,15 @@
+[package]
+name = "notmux-search"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# File listing and content search without GPUI, so the session server in the
+# `notmux` CLI binary can answer them. `notmux-files` re-exports both.
+[dependencies]
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+serde = { version = "1", features = ["derive"] }

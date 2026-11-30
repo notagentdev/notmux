@@ -1,6 +1,6 @@
 pub mod clipboard;
 pub mod code_view;
-pub mod content_search;
+pub use notmux_search::content_search;
 pub mod content_search_dialog;
 pub mod dir_listing;
 pub mod file_search;

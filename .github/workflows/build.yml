@@ -40,10 +40,13 @@ jobs:
         run: cd web && bun install --frozen-lockfile && bun run build
       - name: Test installer guardrails (offline)
         run: python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
+      # notmux = the app (notmux-app); notmux-cli = the `notmux` CLI, its
+      # end-to-end tests and the session server; notmux-orchestration = the
+      # server's orchestration (all three were one package before 0.3.1).
       - name: Check compilation
-        run: cargo check --locked --release
+        run: cargo check --locked --release -p notmux -p notmux-cli
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked -p notmux -p notmux-cli -p notmux-orchestration
 
   # macOS is signed and notarized on the release Mac, not on hosted runners.
   # Mobile releases are disabled until the companion app is ready.
@@ -88,13 +91,13 @@ jobs:
       - name: Build web client
         run: cd web && bun install --frozen-lockfile && bun run build
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }} -p notmux -p notmux-cli
       - name: Prepare artifact (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist/icons
-          cp target/${{ matrix.target }}/release/notmux dist/
-          chmod +x dist/notmux
+          cp target/${{ matrix.target }}/release/notmux-app target/${{ matrix.target }}/release/notmux dist/
+          chmod +x dist/notmux-app dist/notmux
           cp assets/app-icon-16.png assets/app-icon-32.png assets/app-icon-48.png \
              assets/app-icon-64.png assets/app-icon-128.png assets/app-icon-256.png \
              assets/app-icon-512.png dist/icons/
@@ -104,7 +107,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/notmux.exe LICENSE dist/
+          cp target/${{ matrix.target }}/release/notmux-app.exe target/${{ matrix.target }}/release/notmux.exe LICENSE dist/
       - name: Add third-party licenses
         shell: bash
         run: |

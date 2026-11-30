@@ -1,6 +1,11 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
+/// The desktop app's binary.
+const APP_BINARY: &str = if cfg!(windows) { "notmux-app.exe" } else { "notmux-app" };
+/// The CLI, TUI and session server's binary, next to the app's.
+const CLI_BINARY: &str = if cfg!(windows) { "notmux.exe" } else { "notmux" };
+
 /// Extract the archive and replace the binary, or the complete signed macOS app.
 pub fn install_update(archive_path: &Path) -> Result<PathBuf> {
     let current_exe = std::env::current_exe().context("failed to get current exe path")?;
@@ -18,11 +23,16 @@ pub fn install_update(archive_path: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     macos::install_app(&current_exe, &extract_dir)?;
 
+    // Both binaries ship side by side: the running `notmux-app` and the
+    // `notmux` CLI next to it.
     #[cfg(not(target_os = "macos"))]
     {
-        let new_binary = find_binary(&extract_dir)?;
-        validate_binary(&new_binary)?;
-        replace_binary(&current_exe, &new_binary)?;
+        let new_app = find_binary(&extract_dir, APP_BINARY)?;
+        let new_cli = find_binary(&extract_dir, CLI_BINARY)?;
+        validate_binary(&new_app)?;
+        validate_binary(&new_cli)?;
+        replace_binary(&current_exe, &new_app)?;
+        replace_binary(&current_exe.with_file_name(CLI_BINARY), &new_cli)?;
     }
 
     let _ = std::fs::remove_dir_all(&extract_dir);
@@ -62,12 +72,18 @@ pub fn cleanup_old_binary() {
         if let Ok(app) = macos::app_bundle(&exe) {
             let _ = std::fs::remove_dir_all(app.with_extension("app.old"));
         }
-        let old_path = exe.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
-        if old_path.exists() {
-            match std::fs::remove_file(&old_path) {
-                Ok(()) => log::info!("Cleaned up old binary: {:?}", old_path),
-                Err(e) => log::warn!("Failed to clean up old binary {:?}: {}", old_path, e),
-            }
+        for binary in [exe.clone(), exe.with_file_name(CLI_BINARY)] {
+            remove_old_binary(&binary);
+        }
+    }
+}
+
+fn remove_old_binary(exe: &Path) {
+    let old_path = exe.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
+    if old_path.exists() {
+        match std::fs::remove_file(&old_path) {
+            Ok(()) => log::info!("Cleaned up old binary: {:?}", old_path),
+            Err(e) => log::warn!("Failed to clean up old binary {:?}: {}", old_path, e),
         }
     }
 }
@@ -174,12 +190,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn find_binary(dir: &Path) -> Result<PathBuf> {
-    #[cfg(unix)]
-    let binary_name = "notmux";
-    #[cfg(windows)]
-    let binary_name = "notmux.exe";
-
+fn find_binary(dir: &Path, binary_name: &str) -> Result<PathBuf> {
     find_binary_recursive(dir, binary_name, 3)
         .with_context(|| format!("could not find '{}' in extracted archive", binary_name))
 }
@@ -215,6 +226,19 @@ fn replace_binary(current: &Path, new_binary: &Path) -> Result<()> {
     let old_path = target.with_extension(if cfg!(windows) { "exe.old" } else { "old" });
 
     let _ = std::fs::remove_file(&old_path);
+
+    // A binary this installation does not have yet is only added.
+    if !target.exists() {
+        std::fs::copy(new_binary, &target).context("failed to add new binary")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+                .context("failed to set executable permission")?;
+        }
+        log::info!("Added binary at {:?}", target);
+        return Ok(());
+    }
 
     #[cfg(windows)]
     {
@@ -323,7 +347,8 @@ mod macos {
                 .context("failed to stage app bundle")?;
             anyhow::ensure!(status.success(), "failed to copy app bundle");
             verify_app(&staged_app, &team)?;
-            validate_binary(&staged_app.join("Contents/MacOS/notmux"))?;
+            validate_binary(&staged_app.join("Contents/MacOS").join(APP_BINARY))?;
+            validate_binary(&staged_app.join("Contents/MacOS").join(CLI_BINARY))?;
             replace_bundle(current, &staged_app)
         })();
         let _ = std::fs::remove_dir_all(&staging);

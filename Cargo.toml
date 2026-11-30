@@ -1,7 +1,13 @@
 [workspace]
-members = [".", "mobile/native", "crates/notmux-core", "crates/notmux-git", "crates/notmux-views-git", "crates/notmux-views-services", "crates/notmux-views-sidebar", "crates/notmux-views-terminal", "crates/notmux-terminal", "crates/notmux-tui", "crates/notmux-layout", "crates/notmux-state", "crates/notmux-hooks", "crates/notmux-workspace", "crates/notmux-ui", "crates/notmux-files", "crates/notmux-markdown", "crates/notmux-extensions", "crates/notmux-ext-claude", "crates/notmux-ext-codex", "crates/notmux-ext-updater", "crates/notmux-services", "crates/notmux-views-remote", "crates/notmux-theme", "crates/notagent-theme"]
+members = [".", "mobile/native", "crates/notmux-core", "crates/notmux-git", "crates/notmux-views-git", "crates/notmux-views-services", "crates/notmux-views-sidebar", "crates/notmux-views-terminal", "crates/notmux-terminal", "crates/notmux-tui", "crates/notmux-layout", "crates/notmux-state", "crates/notmux-hooks", "crates/notmux-agent-hooks", "crates/notmux-config", "crates/notmux-search", "crates/notmux-orchestration", "crates/notmux-cli", "crates/notmux-workspace", "crates/notmux-ui", "crates/notmux-files", "crates/notmux-markdown", "crates/notmux-extensions", "crates/notmux-ext-claude", "crates/notmux-ext-codex", "crates/notmux-ext-updater", "crates/notmux-services", "crates/notmux-views-remote", "crates/notmux-theme", "crates/notagent-theme"]
 exclude = ["vendor/sum_tree"]
 resolver = "2"
+
+# The release version of both binaries, `notmux-app` and `notmux` (they
+# check each other's version at the session server's hello).
+# scripts/tag-version bumps this first `version =` line.
+[workspace.package]
+version = "0.3.0"
 
 # Keep GPUI's sum_tree implementation without Zed's GPL profiling dependencies.
 [patch."https://github.com/zed-industries/zed"]
@@ -9,12 +15,14 @@ sum_tree = { path = "vendor/sum_tree" }
 
 [package]
 name = "notmux"
-version = "0.3.0"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 
+# The desktop app. The CLI, TUI and session server are the `notmux` binary
+# of crates/notmux-cli.
 [[bin]]
-name = "notmux"
+name = "notmux-app"
 path = "src/main.rs"
 
 [dependencies]
@@ -36,6 +44,9 @@ notmux-theme = { path = "crates/notmux-theme" }
 notmux-files = { path = "crates/notmux-files" }
 notmux-markdown = { path = "crates/notmux-markdown" }
 notmux-hooks = { path = "crates/notmux-hooks" }
+notmux-orchestration = { path = "crates/notmux-orchestration" }
+notmux-cli = { path = "crates/notmux-cli" }
+notmux-config = { path = "crates/notmux-config" }
 
 # Extension system
 notmux-extensions = { path = "crates/notmux-extensions" }

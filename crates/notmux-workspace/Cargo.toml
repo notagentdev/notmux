@@ -10,6 +10,7 @@ notmux-terminal = { path = "../notmux-terminal" }
 notmux-git = { path = "../notmux-git" }
 notmux-layout = { path = "../notmux-layout" }
 notmux-state = { path = "../notmux-state" }
+notmux-config = { path = "../notmux-config" }
 notmux-hooks = { path = "../notmux-hooks" }
 notmux-theme = { path = "../notmux-theme" }
 

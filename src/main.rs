@@ -5,9 +5,8 @@ mod macros;
 mod action_dispatch;
 mod app;
 mod assets;
-mod cli;
 mod elements;
-mod event_log;
+use notmux_cli::event_log;
 mod git;
 mod keybindings;
 mod native_notify;
@@ -350,7 +349,7 @@ fn create_pty_manager(
     backend: crate::terminal::session_backend::SessionBackend,
 ) -> (PtyManager, async_channel::Receiver<crate::terminal::pty_manager::PtyEvent>) {
     if backend == crate::terminal::session_backend::SessionBackend::Server {
-        return PtyManager::new_with_server(&cli::server_commands::app_server());
+        return PtyManager::new_with_server(&notmux_cli::server_commands::app_server());
     }
     PtyManager::new(backend)
 }
@@ -408,13 +407,8 @@ fn run_headless(listen_addr: IpAddr) {
 fn main() {
     // Handle --version before initializing anything (used by updater validation)
     if std::env::args().any(|a| a == "--version") {
-        println!("notmux {}", env!("CARGO_PKG_VERSION"));
+        println!("notmux-app {}", env!("CARGO_PKG_VERSION"));
         return;
-    }
-
-    // Handle CLI subcommands before GPUI init
-    if let Some(exit_code) = cli::try_handle_cli() {
-        std::process::exit(exit_code);
     }
 
     // Agent sessions updated at/after this instant ran during THIS app run —

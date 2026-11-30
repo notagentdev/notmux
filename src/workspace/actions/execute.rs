@@ -435,7 +435,7 @@ fn execute_action_inner(
             project_id,
             new_name,
         } => {
-            if let Err(e) = validate_leaf_name(&new_name) {
+            if let Err(e) = super::path_actions::validate_leaf_name(&new_name) {
                 return ActionResult::Err(e);
             }
             let current_path = match ws.project(&project_id) {
@@ -978,65 +978,6 @@ fn clear_slot_snapshot_before_close(project_path: &str, slot_id: &str) {
     crate::terminal::snapshot_persist::clear_slot_snapshot(project_path, slot_id);
 }
 
-/// Canonicalize a relative path within a project directory and verify it doesn't
-/// escape the project root (path traversal protection).
-pub(crate) fn resolve_project_file(
-    project_path: &str,
-    relative_path: &str,
-) -> Result<std::path::PathBuf, String> {
-    let full_path = std::path::Path::new(project_path).join(relative_path);
-    let canonical = full_path
-        .canonicalize()
-        .map_err(|e| format!("Cannot read file: {}", e))?;
-    let project_root = std::path::Path::new(project_path)
-        .canonicalize()
-        .map_err(|e| format!("Cannot resolve project path: {}", e))?;
-    if !canonical.starts_with(&project_root) {
-        return Err("path traversal not allowed".to_string());
-    }
-    Ok(canonical)
-}
-
-/// Resolve a new (possibly non-existent) target path inside a project. The parent
-/// must exist and canonicalize inside the project root. The leaf filename is then
-/// joined back on — so the target itself does not need to exist yet.
-pub(crate) fn resolve_new_project_file(
-    project_path: &str,
-    relative_path: &str,
-) -> Result<std::path::PathBuf, String> {
-    if relative_path.is_empty() {
-        return Err("relative_path must not be empty".to_string());
-    }
-    let full_path = std::path::Path::new(project_path).join(relative_path);
-    let parent = full_path
-        .parent()
-        .ok_or_else(|| "relative_path has no parent".to_string())?;
-    let file_name = full_path
-        .file_name()
-        .ok_or_else(|| "relative_path has no file name".to_string())?;
-    let parent_canonical = parent
-        .canonicalize()
-        .map_err(|e| format!("Cannot resolve parent directory: {}", e))?;
-    let project_root = std::path::Path::new(project_path)
-        .canonicalize()
-        .map_err(|e| format!("Cannot resolve project path: {}", e))?;
-    if !parent_canonical.starts_with(&project_root) {
-        return Err("path traversal not allowed".to_string());
-    }
-    Ok(parent_canonical.join(file_name))
-}
-
-/// Reject names that would escape a directory or traverse paths.
-pub(crate) fn validate_leaf_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("name must not be empty".to_string());
-    }
-    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
-        return Err("name must not contain path separators".to_string());
-    }
-    Ok(())
-}
-
 /// Recursively collect paths to all Terminal nodes with `terminal_id: None`.
 /// Collect uninitialized terminals in a layout tree, returning their paths and shell types.
 fn collect_uninitialized_terminals_with_shell(
@@ -1060,79 +1001,5 @@ fn collect_uninitialized_terminals_with_shell(
                 collect_uninitialized_terminals_with_shell(child, child_path, result);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod path_guard_tests {
-    use super::{resolve_new_project_file, resolve_project_file, validate_leaf_name};
-    use std::fs;
-
-    fn mktmp() -> std::path::PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "notmux-exec-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir_all(&base).unwrap();
-        base
-    }
-
-    #[test]
-    fn resolve_project_file_rejects_traversal() {
-        let root = mktmp();
-        let outside = root.parent().unwrap().join("outside.txt");
-        fs::write(&outside, "x").unwrap();
-        let root_str = root.to_str().unwrap();
-        let rel = format!("../{}", outside.file_name().unwrap().to_string_lossy());
-        let err = resolve_project_file(root_str, &rel).unwrap_err();
-        assert!(err.contains("path traversal"), "got: {}", err);
-        fs::remove_file(&outside).ok();
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn resolve_project_file_ok_inside() {
-        let root = mktmp();
-        let inner = root.join("a.txt");
-        fs::write(&inner, "x").unwrap();
-        let out = resolve_project_file(root.to_str().unwrap(), "a.txt").unwrap();
-        assert!(out.ends_with("a.txt"));
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn resolve_new_project_file_parent_must_exist_inside_root() {
-        let root = mktmp();
-        // Parent exists (root), leaf doesn't.
-        let out = resolve_new_project_file(root.to_str().unwrap(), "new.txt").unwrap();
-        assert_eq!(out, root.canonicalize().unwrap().join("new.txt"));
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn resolve_new_project_file_rejects_parent_traversal() {
-        let root = mktmp();
-        let err = resolve_new_project_file(root.to_str().unwrap(), "../evil.txt").unwrap_err();
-        assert!(err.contains("path traversal"), "got: {}", err);
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn resolve_new_project_file_rejects_missing_parent() {
-        let root = mktmp();
-        let err = resolve_new_project_file(root.to_str().unwrap(), "nope/new.txt").unwrap_err();
-        assert!(err.contains("parent"), "got: {}", err);
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn validate_leaf_name_rules() {
-        assert!(validate_leaf_name("ok.txt").is_ok());
-        assert!(validate_leaf_name("").is_err());
-        assert!(validate_leaf_name(".").is_err());
-        assert!(validate_leaf_name("..").is_err());
-        assert!(validate_leaf_name("a/b").is_err());
-        assert!(validate_leaf_name("a\\b").is_err());
     }
 }

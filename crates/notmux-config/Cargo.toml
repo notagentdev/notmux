@@ -1,0 +1,20 @@
+[package]
+name = "notmux-config"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Settings, workspace persistence and sessions without GPUI, so the `notmux`
+# CLI and session server can read them.
+[dependencies]
+notmux-core = { path = "../notmux-core" }
+notmux-terminal = { path = "../notmux-terminal" }
+notmux-layout = { path = "../notmux-layout" }
+notmux-state = { path = "../notmux-state" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+dirs = "5.0"
+anyhow = "1.0"
+libc = "0.2"

@@ -8,6 +8,7 @@ license = "MIT"
 notmux-core = { path = "../notmux-core" }
 notmux-markdown = { path = "../notmux-markdown" }
 notmux-ui = { path = "../notmux-ui" }
+notmux-search = { path = "../notmux-search" }
 
 gpui = { git = "https://github.com/zed-industries/zed", package = "gpui" }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", package = "gpui-component" }

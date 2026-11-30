@@ -5255,6 +5255,8 @@ dependencies = [
  "hmac",
  "libc",
  "log",
+ "notmux-cli",
+ "notmux-config",
  "notmux-core",
  "notmux-ext-claude",
  "notmux-ext-codex",
@@ -5265,6 +5267,7 @@ dependencies = [
  "notmux-hooks",
  "notmux-layout",
  "notmux-markdown",
+ "notmux-orchestration",
  "notmux-services",
  "notmux-terminal",
  "notmux-theme",
@@ -5300,6 +5303,63 @@ dependencies = [
  "two-face",
  "uuid",
  "winresource",
+]
+
+[[package]]
+name = "notmux-agent-hooks"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "notmux-core",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "notmux-cli"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "env_logger",
+ "hmac",
+ "libc",
+ "log",
+ "notmux-agent-hooks",
+ "notmux-config",
+ "notmux-core",
+ "notmux-layout",
+ "notmux-orchestration",
+ "notmux-terminal",
+ "notmux-tui",
+ "rand 0.8.6",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "notmux-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs 5.0.1",
+ "libc",
+ "log",
+ "notmux-core",
+ "notmux-layout",
+ "notmux-state",
+ "notmux-terminal",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5392,6 +5452,7 @@ dependencies = [
  "log",
  "notmux-core",
  "notmux-markdown",
+ "notmux-search",
  "notmux-theme",
  "notmux-ui",
  "nucleo-matcher",
@@ -5421,6 +5482,7 @@ dependencies = [
  "gpui",
  "libc",
  "log",
+ "notmux-agent-hooks",
  "notmux-core",
  "notmux-git",
  "notmux-state",
@@ -5454,6 +5516,40 @@ dependencies = [
  "notmux-core",
  "notmux-ui",
  "pulldown-cmark",
+]
+
+[[package]]
+name = "notmux-orchestration"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "notmux-agent-hooks",
+ "notmux-config",
+ "notmux-core",
+ "notmux-git",
+ "notmux-layout",
+ "notmux-search",
+ "notmux-state",
+ "notmux-terminal",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "notmux-search"
+version = "0.1.0"
+dependencies = [
+ "grep-matcher",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "nucleo-matcher",
+ "serde",
 ]
 
 [[package]]
@@ -5658,6 +5754,7 @@ dependencies = [
  "gpui",
  "libc",
  "log",
+ "notmux-config",
  "notmux-core",
  "notmux-git",
  "notmux-hooks",

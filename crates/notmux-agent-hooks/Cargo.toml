@@ -1,0 +1,15 @@
+[package]
+name = "notmux-agent-hooks"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Agent hook installation without GPUI, so the `notmux` CLI and session
+# server can use it. `notmux-hooks` re-exports it as `agent_hooks`.
+[dependencies]
+notmux-core = { path = "../notmux-core" }
+log = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+toml_edit = "0.22"
+tempfile = "3"

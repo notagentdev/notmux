@@ -1,15 +1,11 @@
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Token time-to-live in seconds (14 days).
 pub const TOKEN_TTL_SECS: u64 = 14 * 24 * 3600;
@@ -458,19 +454,9 @@ fn check_file_pair_code(code: &str, path: &std::path::Path) -> bool {
     constant_time_eq(file_code.trim().as_bytes(), code.as_bytes())
 }
 
-/// Domain-separated proof of access to the owner's protected app secret.
-/// Never persist this as a remote token or send it off the loopback interface.
-pub fn local_cli_token(secret: &[u8]) -> String {
-    let proof = compute_hmac(secret, b"notmux/local-cli/v1");
-    format!("local-{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(proof))
-}
-
-/// Compute HMAC-SHA256.
-pub fn compute_hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC key length is always valid");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
+pub use notmux_cli::local_auth::{
+    compute_hmac, generate_pairing_code, local_cli_token, pair_code_path, secret_path,
+};
 
 /// Constant-time comparison using the `subtle` crate.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -479,33 +465,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.ct_eq(b).into()
-}
-
-/// Path to the file-based pairing code (written by `notmux pair` CLI).
-pub fn pair_code_path() -> std::path::PathBuf {
-    crate::workspace::persistence::config_dir().join("pair_code")
-}
-
-/// Generate a pairing code: "XXXX-XXXX" from base32 alphabet (A-Z, 2-7).
-pub fn generate_pairing_code() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut rng = rand::thread_rng();
-    let mut code = String::with_capacity(9);
-
-    for i in 0..8 {
-        if i == 4 {
-            code.push('-');
-        }
-        let idx = rng.gen_range(0..ALPHABET.len());
-        code.push(ALPHABET[idx] as char);
-    }
-
-    code
-}
-
-/// Path to the app secret file.
-pub fn secret_path() -> std::path::PathBuf {
-    crate::workspace::persistence::config_dir().join("remote_secret")
 }
 
 /// Load existing app secret or generate a new one.
@@ -680,10 +639,31 @@ mod tests {
         )
     }
 
+    // Run the actual hook commands in a separate process so NOTMUX_CONFIG_DIR
+    // never races other tests or touches the user's configuration.
+    #[test]
+    fn isolated_hook_command() {
+        let Ok(command) = std::env::var("NOTMUX_TEST_HOOK_COMMAND") else {
+            return;
+        };
+        assert!(std::env::var_os("NOTMUX_CONFIG_DIR").is_some());
+        let args: &[&str] = match command.as_str() {
+            "working" => &["agent-status", "working", "--terminal", "hook-test"],
+            "stop" => &[
+                "notify", "--title", "Claude Code", "--body", "Turn complete", "--terminal-id", "hook-test",
+            ],
+            other => panic!("unexpected hook command: {other}"),
+        };
+        let args: Vec<String> = std::iter::once("notmux").chain(args.iter().copied()).map(String::from).collect();
+        let status = notmux_cli::run_args(&args);
+        let expected = i32::from(std::env::var("NOTMUX_TEST_EXPECT_FAILURE").as_deref() == Ok("1"));
+        assert_eq!(status, expected, "unexpected hook result");
+    }
+
     async fn run_hook(directory: PathBuf, command: &'static str, expect_failure: bool) {
         let output = tokio::task::spawn_blocking(move || {
             std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "cli::tests::isolated_hook_command", "--nocapture"])
+                .args(["--exact", "remote::auth::tests::isolated_hook_command", "--nocapture"])
                 .env("NOTMUX_CONFIG_DIR", directory)
                 .env("NOTMUX_TEST_HOOK_COMMAND", command)
                 .env("NOTMUX_TEST_EXPECT_FAILURE", if expect_failure { "1" } else { "0" })
@@ -703,6 +683,12 @@ mod tests {
             "{command} hook failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+        // A filter that matches nothing would pass without running the hook.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{command}: the isolated hook test did not run:\n{}",
+            String::from_utf8_lossy(&output.stdout),
         );
     }
 

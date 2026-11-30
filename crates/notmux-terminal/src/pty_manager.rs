@@ -1184,9 +1184,11 @@ pub fn build_terminal_env(
     // so a nested notmux never leaks the outer instance's slot into panes
     // that didn't set one.
     env.entry("NOTMUX_SLOT_ID".to_string()).or_default();
-    if let Ok(exe) = std::env::current_exe() {
-        env.insert("NOTMUX_BINARY_PATH".to_string(), exe.to_string_lossy().to_string());
-    }
+    // The CLI, not the app: hooks and agents call `$NOTMUX_BINARY_PATH <command>`.
+    env.insert(
+        "NOTMUX_BINARY_PATH".to_string(),
+        notmux_core::process::notmux_binary().to_string_lossy().to_string(),
+    );
     if let Some(shim_dir) = agent_hook_shim_dir() {
         let current_path = env.get("PATH").cloned().unwrap_or_default();
         env.insert(

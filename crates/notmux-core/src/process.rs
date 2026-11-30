@@ -1,3 +1,18 @@
+/// The file name of the `notmux` CLI binary (CLI, TUI and session server).
+pub const CLI_BINARY: &str = if cfg!(windows) { "notmux.exe" } else { "notmux" };
+
+/// The `notmux` CLI binary: this executable when it is the CLI, else the
+/// `notmux` next to it. The `notmux-app` GUI ships it beside itself (app
+/// bundle, Linux archive, Windows folder, `target/<profile>`), so hooks and
+/// the session server never start the GUI.
+pub fn notmux_binary() -> std::path::PathBuf {
+    match std::env::current_exe() {
+        Ok(exe) if exe.file_name().is_some_and(|name| name == CLI_BINARY) => exe,
+        Ok(exe) => exe.with_file_name(CLI_BINARY),
+        Err(_) => std::path::PathBuf::from(CLI_BINARY),
+    }
+}
+
 /// Create a [`std::process::Command`] that does **not** flash a console
 /// window on Windows.  On other platforms this is identical to
 /// `std::process::Command::new(program)`.

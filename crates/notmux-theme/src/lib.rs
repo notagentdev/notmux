@@ -22,9 +22,7 @@ pub use bridge::{git_theme, sidebar_theme, terminal_theme};
 pub use gpui_helpers::{GlobalThemeProvider, ansi_to_hsla, theme, with_alpha};
 pub use gpui_theme::GpuiTheme;
 
-/// The default theme name used on first launch (no prior settings) and as
-/// fallback when a persisted theme fails to load — same as notagent.
-pub const DEFAULT_THEME_NAME: &str = "dark";
+pub use notmux_core::theme::DEFAULT_THEME_NAME;
 
 /// Load a theme by name into a [`GpuiTheme`].
 ///

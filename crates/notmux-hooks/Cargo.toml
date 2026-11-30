@@ -9,6 +9,7 @@ notmux-core = { path = "../notmux-core", features = ["client"] }
 notmux-terminal = { path = "../notmux-terminal" }
 notmux-git = { path = "../notmux-git" }
 notmux-state = { path = "../notmux-state" }
+notmux-agent-hooks = { path = "../notmux-agent-hooks" }
 
 gpui = { git = "https://github.com/zed-industries/zed", package = "gpui" }
 

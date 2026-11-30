@@ -17,7 +17,9 @@ CREATE_PKG=false
 RELEASE=false
 APP_NAME="NotMux"
 BUNDLE_ID="dev.notmux.app"
-BIN_NAME="notmux"
+# The app's executable (CFBundleExecutable) and the CLI beside it.
+BIN_NAME="notmux-app"
+CLI_NAME="notmux"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -105,8 +107,8 @@ fi
 
 # Build if not skipping
 if [[ "$SKIP_BUILD" == false ]]; then
-    echo "==> Building release binary..."
-    cargo build --locked --release --target "$TARGET"
+    echo "==> Building release binaries (notmux-app, notmux)..."
+    cargo build --locked --release --target "$TARGET" -p notmux -p notmux-cli
 fi
 
 # Verify binary exists (check target-specific path first, then default)
@@ -126,6 +128,12 @@ if [[ ! -f "$BINARY_PATH" ]]; then
         exit 1
     fi
     echo "    Using default release binary"
+fi
+CLI_PATH="$(dirname "$BINARY_PATH")/$CLI_NAME"
+if [[ ! -f "$CLI_PATH" ]]; then
+    echo "Error: CLI binary not found: $CLI_PATH" >&2
+    echo "Build it with: cargo build --release -p notmux-cli" >&2
+    exit 1
 fi
 
 # Setup paths
@@ -149,9 +157,10 @@ mkdir -p "$MACOS_DIR"
 mkdir -p "$RESOURCES_DIR"
 
 # Copy binary
-echo "==> Copying binary..."
+echo "==> Copying binaries..."
 cp "$BINARY_PATH" "$MACOS_DIR/$BIN_NAME"
-chmod +x "$MACOS_DIR/$BIN_NAME"
+cp "$CLI_PATH" "$MACOS_DIR/$CLI_NAME"
+chmod +x "$MACOS_DIR/$BIN_NAME" "$MACOS_DIR/$CLI_NAME"
 
 # Create Info.plist with version
 echo "==> Creating Info.plist..."
@@ -222,6 +231,8 @@ find "$APP_BUNDLE" -name '._*' -delete
 
 if [[ "$RELEASE" == true ]]; then
     echo "==> Developer ID signing with hardened runtime..."
+    # The bundle's signature covers only its main executable: sign the CLI first.
+    codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$MACOS_DIR/$CLI_NAME"
     codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$APP_BUNDLE"
     codesign --verify --deep --strict "$APP_BUNDLE"
     NOTARY_ZIP="$DIST_DIR/notmux-notary-$ASSET_ARCH.zip"
@@ -243,6 +254,7 @@ if [[ "$RELEASE" == true ]]; then
     rm -f "$NOTARY_ZIP" "$NOTARY_RESULT"
 else
     echo "==> Ad-hoc code signing (development only)..."
+    codesign --force --sign - "$MACOS_DIR/$CLI_NAME"
     codesign --force --sign - "$MACOS_DIR/$BIN_NAME"
     codesign --force --sign - "$APP_BUNDLE"
 fi

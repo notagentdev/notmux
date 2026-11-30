@@ -11,7 +11,7 @@
 //!   to this machine's server.
 
 pub mod link;
-pub mod machines;
+pub use notmux_cli::machines;
 pub mod manager;
 pub mod ops;
 pub mod serve;
