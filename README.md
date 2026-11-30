@@ -6,6 +6,9 @@
 
 A fast, native terminal multiplexer built in Rust with GPUI.
 Tabs, splits, detachable windows, command palette, and automatic workspace restore.
+An experimental session server keeps terminals and the coding agents in them
+running without a window, and `notmux tui` shows them in any terminal, on
+this machine and over SSH.
 
 ## Installation
 
@@ -49,7 +52,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 
 ### Multi-Project Workspace
 - **Project columns** - Manage multiple projects side-by-side with resizable columns
-- **Sidebar** - Collapsible project list with tree view of terminals, drag-and-drop reordering, and auto-hide mode
+- **Sidebar** - Collapsible project list with tree view of terminals, drag-and-drop reordering, and auto-hide mode; with the session server the order is shared with `notmux tui`
 - **Project metadata** - Rows show the current git branch and the listening ports of running services
 - **Folder colors** - Color-code projects (red, orange, yellow, green, blue, purple, pink)
 - **Project switcher** - Quick searchable project navigation overlay
@@ -69,6 +72,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Context menu** - Right-click for copy, paste, select all, and link actions
 
 ### Session Persistence
+- **NotMux session server (experimental)** - A backend that owns the terminals itself; see [Session Server](#session-server-experimental)
 - **Session backends** - Keep terminals alive across app restarts using dtach, tmux, or screen (Unix)
 - **dtach support** - Lightweight session persistence (preferred backend)
 - **Auto-detection** - Automatically selects the best available backend (dtach > tmux > screen)
@@ -122,7 +126,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 ### Agent State
 - **Lifecycle state per terminal** - Every terminal that hosts a coding agent carries a state: `working`, `blocked` (needs a decision), `done` (finished, not yet looked at), `idle`, or `unknown`
 - **Sidebar rollup** - Project rows show the most urgent state of their terminals, so a blocked agent in a project that is scrolled or collapsed out of view is still visible
-- **Hooks first, screen second** - Agent hooks (`notmux hooks setup`) report state authoritatively; for agents without hooks a rule-based reading of the visible screen fills in (Claude Code, Codex, Gemini CLI, OpenCode, Cursor)
+- **Hooks first, screen second** - Agent hooks (`notmux hooks setup`) report state authoritatively; for agents without hooks herdr's detection manifests read the visible screen (22 agents, among them Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Pi, Kimi Code, Antigravity, Qwen Code and GitHub Copilot)
 - **Scriptable** - `notmux wait --until blocked` blocks until an agent needs you, `notmux wait-output --regex` waits for screen text, `notmux agent-explain` shows how a state was determined, and every transition lands in the event log
 
 ### Notifications
@@ -136,7 +140,9 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Claude Code usage** - OAuth-based usage tracking (5-hour, 7-day rate limits, credits)
 - **Codex status & usage** - OpenAI Codex status monitoring with OAuth token refresh
 - Both integrations are opt-in via settings toggles
-- **Agent orchestration** - `notmux agent lead --harness notagent|claude|codex` opens an orchestrator pane that directs up to four worker panes; workers never spawn workers, agents start unattended with per-folder trust, and every task, result and message goes through `notmux agent`. See [docs/agent-orchestration.md](docs/agent-orchestration.md)
+- **Agent orchestration** - `notmux orchestrate lead --harness notagent|notagent-lite|claude|codex` opens an orchestrator pane that directs up to 16 live worker panes; workers never spawn workers, agents start unattended with per-folder trust, and every task, result and message goes through `notmux orchestrate`. See [docs/agent-orchestration.md](docs/agent-orchestration.md)
+- **Kanban board** - Every project has a board of its assignments (Planned, Queued, Running, Done, Failed, Cancelled); the user and the root plan tickets, and the board opens as a pane in the app and in `notmux tui` (`notmux orchestrate board`, `notmux pane board`)
+- **Agent automation** - `notmux agent list|read|prompt|wait|report|start` drives a recognized agent in a pane from scripts or another agent; it runs in the session server. See [docs/agent-automation.md](docs/agent-automation.md)
 
 ### Command-Line Interface
 The `notmux` binary doubles as a CLI for scripting the running app (authentication is automatic on first use):
@@ -150,9 +156,11 @@ notmux key ctrl-c                    # send a special key
 notmux split down                    # split the current pane
 notmux focus <terminal-id>           # focus a terminal
 notmux new-terminal [project]        # create a terminal
-notmux agent lead --harness claude   # open an orchestrator pane (see `notmux agent help`)
-notmux agent spawn --name w1 --harness codex --task "…"   # root: start a worker
-notmux agent list                    # runs of my group with states and budget
+notmux orchestrate lead --harness claude   # open an orchestrator pane (see `notmux orchestrate help`)
+notmux orchestrate spawn --name w1 --harness codex --task "…"   # root: start a worker
+notmux orchestrate list              # runs of my group with states and budget
+notmux orchestrate ticket add --title "…"   # plan a ticket on the project's board
+notmux agent prompt <agent> "…" --wait      # prompt an agent and wait for its turn
 notmux read -t <id>                  # print a terminal's visible content
 notmux terminals                     # …now with an agent-state column (working/blocked/done/idle)
 notmux wait -t <id> --until blocked  # block until the agent needs a decision (default: blocked,done,idle)
@@ -164,6 +172,10 @@ notmux notify --title "Done"         # send a notification (ring + badge + OS to
 notmux state                         # full workspace state as JSON
 notmux action '<json>'               # any raw ActionRequest
 notmux events --follow               # tail the event log
+notmux pane list                     # the panes of a project (also move, swap, split, resize)
+notmux server status                 # the session server (see below)
+notmux tui                           # terminal client (see below)
+notmux plugin list                   # plugins (see below)
 ```
 
 Every mutating action, notification, and terminal exit is appended to
@@ -171,6 +183,67 @@ Every mutating action, notification, and terminal exit is appended to
 can observe app activity.
 
 Inside a NotMux terminal, commands target that terminal automatically (`NOTMUX_TERMINAL_ID`). Output is tab-separated for grep/awk; pass `--json` for structured output. The same API is reachable over HTTP/WebSocket for remote instances.
+
+### Session Server (experimental)
+`notmux server` is a long-lived process that owns the terminals. Terminals and
+the agents in them keep running while no window is open, across app restarts,
+server upgrades and machine restarts. Pick **NotMux server (experimental)** as
+the session backend in Settings → Terminal, or start the app with
+`NOTMUX_SESSION_BACKEND=server`.
+
+- **Server-side screen** - The server runs its own emulator per terminal: it renders the screen, answers the program's queries, detects agents and their state, and keeps selection, scroll position and Kitty graphics per terminal for every client
+- **Many clients at once** - The app, any number of `notmux tui` windows and the CLI attach to the same server; pane layouts, focus and the sidebar order are shared between them
+- **Upgrades without stopping terminals** - `notmux server upgrade` hands every PTY to a server of the new version
+- **Restore after a restart** - The server saves its terminals and their rendered history; after a stop, crash or reboot they come back, and agent conversations are resumed (`claude --resume`, `codex resume`, …)
+- **Slow clients never stall the server** - A client that cannot keep up skips stale frames and gets the current screen once it catches up
+- **Without any window** - `notmux server spawn|send|keys|read|wait|kill` drive terminals from scripts; named sessions (`--session work`) are separate servers
+
+```bash
+notmux server status     # version, pid, socket, running and restorable terminals
+notmux server list       # terminals: id, pid, state, size, clients, command, cwd
+notmux server agents     # terminals running an agent, with its state
+notmux server upgrade    # move every terminal to a server of this version
+notmux server stop       # save and stop; the next start restores the terminals
+```
+
+macOS and Linux are complete and tested; Windows is compiled and tested on
+macOS but not yet run on a Windows machine. See
+[docs/session-server.md](docs/session-server.md).
+
+### Terminal Client: `notmux tui` (experimental)
+A terminal client for the session server, modelled on herdr's TUI. It runs in
+any terminal and organises the terminals of this machine and other machines in
+workspaces of tabs of split panes; detaching leaves every terminal running.
+
+- **Sidebar** - The NotMux projects (drag-and-drop to reorder), workspaces with their most urgent agent state, git branch and ahead/behind, and every agent
+- **herdr's keymap** - Prefix key, navigate, resize and copy modes, a go-to picker, rename dialogs, pane swap and border dragging, context menus and popups
+- **Agent attention** - The pane's frame flashes when an agent finishes or needs input (`flash_panes`, on by default); toasts, terminal or system notifications and sounds for background agents
+- **Kitty graphics**, a git panel, board panes, custom commands and plugins
+- **Config** - `tui.toml` with herdr's options; the focused pane's frame is optional (`show_focused_border`, off by default)
+
+```bash
+notmux tui                          # this machine (+ machines from tui-machines)
+notmux tui --ssh devbox             # another machine: ssh devbox notmux server bridge
+notmux tui --local --ssh a --ssh b  # several machines in one window
+```
+
+See [docs/tui.md](docs/tui.md).
+
+### Remote Machines over SSH
+- **Remote projects** - The app connects with `ssh <host> notmux server bridge` to the session server on another machine and shows that machine's projects and terminals next to the local ones
+- **Shared machine list** - The app and `notmux tui` read the same `tui-machines` file
+- **No open port** - SSH does authentication and encryption
+
+### Plugins
+Plugins follow herdr's plugin v1: a directory with a `notmux-plugin.toml`
+declaring actions, startup and event hooks, panes and link handlers. The whole
+`notmux` CLI is the plugin API.
+
+```bash
+notmux plugin install owner/repo    # clone from GitHub, build, register
+notmux plugin link ./my-plugin      # register a local directory
+notmux plugin list
+```
 
 ### Remote Control & Companion Apps
 - **Remote API** - Local HTTP/WebSocket server for remote terminal control (see `docs/remote.md`)
@@ -189,8 +262,8 @@ Inside a NotMux terminal, commands target that terminal automatically (`NOTMUX_T
 - **Linux** - Wayland maximize workaround, auto-detected shells
 - **Windows** - Custom titlebar, cmd/PowerShell/WSL support with distro detection
 
-### Status Bar
-- CPU usage, memory usage, and current time displayed at the bottom
+### Resource Bar
+- CPU, memory and disk usage of the machine the terminals run on, in one line below the terminals, in the app and in `notmux tui`; the values come from the session server when it is used
 
 ## Building
 
@@ -262,6 +335,10 @@ Custom themes (notagent JSON format) live in `~/.notagent/agent/themes/*.json` a
 | [Project Services](docs/services.md) | notmux.yaml, Docker Compose integration, auto-restart |
 | [Git Worktrees](docs/worktrees.md) | Worktree management, sync watcher, path templates |
 | [Remote Control API](docs/remote.md) | HTTP/WebSocket API, pairing, authentication |
+| [Session Server](docs/session-server.md) | The server that owns the terminals: CLI, upgrades, restore, SSH |
+| [notmux tui](docs/tui.md) | Terminal client: keys, `tui.toml`, plugins, named sessions |
+| [Agent Orchestration](docs/agent-orchestration.md) | Orchestrator and workers, assignments, messages, kanban board |
+| [Agent Automation](docs/agent-automation.md) | `notmux agent`: read, prompt and wait for agents from scripts |
 | [Mobile Client](docs/mobile-status.md) | Flutter + Rust FFI mobile companion app |
 
 ## Dependencies
@@ -279,7 +356,8 @@ Custom themes (notagent JSON format) live in `~/.notagent/agent/themes/*.json` a
 - NotMux is built on an [Okena](https://github.com/contember/okena) core (MIT) by Contember.
 - Thanks to [Zed](https://zed.dev) for [GPUI](https://www.gpui.rs), the UI framework NotMux is built on.
 - The embedded browser control's scriptable API is ported from [agent-browser](https://github.com/vercel-labs/agent-browser) by [Vercel Labs](https://github.com/vercel-labs) — thanks!
+- The session server, `notmux tui`, the agent automation commands and the plugin format follow [herdr](https://github.com/herdrdev/herdr). Its agent detection manifests and their engine are used under the Apache License 2.0 (see `crates/notmux-terminal/src/agent_manifests/`).
 
 ## License
 
-MIT
+MIT. Third-party licenses ship with every release in `licenses/` (macOS: `NotMux.app/Contents/Resources/licenses/`).

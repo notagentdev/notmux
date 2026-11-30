@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
 ### Added
 
 - Experimental session server (`notmux server`; Windows via ConPTY and a
@@ -40,6 +42,34 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   event and startup hooks, panes, link handlers). The layout is saved on the
   server; detaching leaves everything running; restored terminals resume their
   agent conversation. See `docs/tui.md`.
+- Agent automation after herdr's `herdr agent …`, run by the session server:
+  `notmux agent start|prompt|wait|read|send-keys|report|rename|focus|attach`
+  start an agent in an idle shell pane, prompt it, wait for its lifecycle or
+  its own report, and `notmux events --follow --json` streams the reports.
+  See `docs/agent-automation.md`.
+- Screen detection for 22 agents with herdr's detection manifests (among
+  them OpenCode, Pi, Kimi Code, Antigravity, Qwen Code, GitHub Copilot,
+  Cursor, Devin and Droid); the state an agent's own hooks report wins for
+  pi, kimi, opencode, kilo, omp, mastracode and notagent.
+- A kanban board for agent work in the app and the TUI.
+- Remote projects over SSH, replacing the remote pair dialog.
+- A resource bar in the app.
+
+### Changed
+
+- `clear` (and any erase-display) empties the scrollback instead of pushing
+  the last screen into it, as herdr does.
+- Restored scrollback stores rendered history instead of raw PTY bytes, so
+  restored sessions no longer replay prompt redraws and cursor jumps.
+
+### Fixed
+
+- A hidden terminal cursor rests in the focused pane instead of jumping into
+  the status bar.
+- A closed pane frees its agent's name at once.
+- Windows: the git panel bars and the title strip drag the window.
+- The file search re-scans when the ignored/hidden filters change.
+- Releases ship the third-party licenses (`licenses/`).
 
 ## [0.2.1] - 2026-10-25
 
