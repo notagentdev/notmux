@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
+### Changed
+
+- Two binaries, as herdr and herdr-desktop: `notmux` is the CLI, TUI and
+  session server without GPUI (it runs on headless hosts), and without a
+  command it starts the TUI. The desktop app is `notmux-app`, started from
+  the icon or with `notmux-app`; it ships `notmux` beside itself.
+
+### Fixed
+
+- The macOS installer puts `notmux` and `notmux-app` on `PATH`
+  (`~/.local/bin` links into `/Applications/NotMux.app`); before, `notmux`
+  was not found in a terminal after installing.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

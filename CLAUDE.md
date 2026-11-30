@@ -9,10 +9,12 @@ Cross-platform terminal multiplexer built with Rust and GPUI.
 ## Build Commands
 
 ```bash
-cargo build
-cargo run
-cargo test
+cargo build -p notmux -p notmux-cli   # notmux-app (GUI) and notmux (CLI, TUI, session server)
+cargo run                             # the desktop app; it starts the `notmux` beside it
+cargo test -p notmux -p notmux-cli -p notmux-orchestration
 ```
+
+Two binaries, as herdr and herdr-desktop: `notmux` (`crates/notmux-cli`, no GPUI) and `notmux-app` (root package). The session server runs in `notmux`; crates it needs must not depend on GPUI (`notmux-config`, `notmux-agent-hooks`, `notmux-search`, `notmux-orchestration`).
 
 On Windows, build from **x64 Native Tools Command Prompt for VS 2022** to avoid link.exe PATH conflicts with Git for Windows.
 

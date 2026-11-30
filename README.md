@@ -32,7 +32,7 @@ irm https://raw.githubusercontent.com/notagentdev/notmux/main/install.ps1 | iex
 
 **Windows builds are currently unsigned.** Windows may show an unknown-publisher or SmartScreen warning. Download only from the official [GitHub Releases](https://github.com/notagentdev/notmux/releases); the installer verifies SHA256 checksums, but these do not replace an Authenticode signature.
 
-Installers download the latest published GitHub Release and require a matching SHA256 checksum. On macOS, the signed and notarized app is installed to `/Applications/NotMux.app`; Linux uses `~/.local/bin/notmux`. On Windows, it installs to `%LOCALAPPDATA%\Programs\NotMux` with a Start Menu shortcut.
+NotMux has two binaries: `notmux` (CLI, TUI and session server; without a command it starts the TUI) and `notmux-app` (the desktop app). Installers download the latest published GitHub Release and require a matching SHA256 checksum. On macOS, the signed and notarized app is installed to `/Applications/NotMux.app`, which carries both binaries, and `~/.local/bin/notmux` and `~/.local/bin/notmux-app` link to them. Linux installs both to `~/.local/bin`. On Windows, both install to `%LOCALAPPDATA%\Programs\NotMux` (added to `PATH`) with a Start Menu shortcut to the app.
 
 Release targets are macOS Apple Silicon/Intel (when the corresponding ZIP is attached), Linux x86_64, and Windows x86_64. Mobile builds are experimental and are not currently released. Installation requires a published release; drafts are not available through these commands.
 
@@ -145,7 +145,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Agent automation** - `notmux agent list|read|prompt|wait|report|start` drives a recognized agent in a pane from scripts or another agent; it runs in the session server. See [docs/agent-automation.md](docs/agent-automation.md)
 
 ### Command-Line Interface
-The `notmux` binary doubles as a CLI for scripting the running app (authentication is automatic on first use):
+The `notmux` binary is the CLI; without a command it starts the TUI. It also scripts the running app (authentication is automatic on first use):
 
 ```bash
 notmux projects                      # list projects (* = focused)
@@ -271,7 +271,7 @@ Requires the Rust toolchain in `rust-toolchain.toml` (edition 2024), Bun, and th
 
 ```bash
 (cd web && bun install --frozen-lockfile && bun run build)
-cargo build --locked --release
+cargo build --locked --release -p notmux -p notmux-cli   # notmux-app and notmux
 ```
 
 For signed macOS release ZIPs, follow [Desktop releases](docs/releasing.md).
@@ -279,7 +279,9 @@ For signed macOS release ZIPs, follow [Desktop releases](docs/releasing.md).
 ## Running
 
 ```bash
-cargo run
+cargo build -p notmux-cli          # the app starts the `notmux` beside it
+cargo run                          # the desktop app (notmux-app)
+cargo run -p notmux-cli            # the TUI (notmux)
 ```
 
 ## Keyboard Shortcuts
