@@ -570,6 +570,10 @@ impl ServerOrchestration {
                 LayoutResponse::Done { pane: None }
             }
             LayoutRequest::Panes => layouts.panes(),
+            LayoutRequest::Order { order } => {
+                layouts.set_order(context, order);
+                LayoutResponse::Done { pane: None }
+            }
             LayoutRequest::Op { op } => match layouts.op(context, op, |cwd| spawn_shell(context, cwd), |t| context.kill(t)) {
                 Ok(pane) => LayoutResponse::Done { pane },
                 Err(e) => LayoutResponse::Error {

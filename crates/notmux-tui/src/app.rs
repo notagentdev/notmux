@@ -7,7 +7,6 @@
 //! machine restart are started again where they were.
 
 use crate::copy::CopyState;
-use alacritty_terminal::grid::Dimensions as _;
 use crate::git::GitWatcher;
 use crate::keymap::{Action, Keymap};
 use crate::layout::{Direction, Layout, Node, PaneRef, SplitHandle, neighbor, ratio_at};
@@ -17,10 +16,10 @@ use crate::{config, keys, ui};
 use anyhow::Result;
 use notmux_terminal::resources::ResourceUsage;
 use notmux_terminal::pty_server::client::local_command;
+use notmux_terminal::pty_server::protocol::CellSide;
 use notmux_terminal::pty_server::{
-    ClientEvent, ServerClient, SpawnSpec, SshLink, TermSize, TerminalInfo,
+    ClientEvent, ServerClient, ShownTerminal, SpawnSpec, SshLink, TermSize, TerminalInfo,
 };
-use notmux_terminal::terminal::{Terminal, TerminalSize, TerminalTransport};
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -71,26 +70,9 @@ pub enum Exit {
     ConnectionLost,
 }
 
-/// Emulator replies (cursor reports, device attributes) go to the server.
-/// Resizes are sent explicitly by the app, never by the emulator.
-struct ServerTransport {
-    client: Arc<ServerClient>,
-}
-
-impl TerminalTransport for ServerTransport {
-    fn send_input(&self, terminal_id: &str, data: &[u8]) {
-        self.client.send_input(terminal_id, data);
-    }
-
-    fn resize(&self, _terminal_id: &str, _cols: u16, _rows: u16) {}
-
-    fn uses_mouse_backend(&self) -> bool {
-        false
-    }
-}
-
 pub(crate) struct Pane {
-    pub(crate) term: Arc<Terminal>,
+    /// The terminal as its server renders it.
+    pub(crate) term: Arc<ShownTerminal>,
     /// The size this client last gave the PTY. Resizes by other clients do
     /// not change it, so two clients never fight over the size.
     pub(crate) sent_size: Option<TermSize>,
@@ -100,15 +82,15 @@ pub(crate) struct Pane {
     /// When this client added it: listings asked for earlier do not know
     /// it yet and must not remove it.
     added: Instant,
-    /// Kitty graphics shown in it.
-    graphics: crate::kitty::PaneGraphics,
 }
 
 /// Something clickable drawn in the last frame.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Hit {
-    /// A NotMux project row (open it).
+    /// A NotMux project row (open it; drag a top-level one to move it).
     Project(String),
+    /// A folder row of the projects list (drag it to move it).
+    Folder(String),
     Workspace(usize),
     Agent(PaneRef),
     /// A tab of a pane's strip (show it, or drag it) and the `+` behind the
@@ -128,6 +110,16 @@ pub(crate) fn set_pointer(shape: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]22;{shape}\x1b\\");
     let _ = out.flush();
+}
+
+/// A top-level entry of the projects list being dragged to another place
+/// (herdr's sidebar drag of a space).
+#[derive(Clone, Debug)]
+pub(crate) struct EntryDrag {
+    /// Project or folder id.
+    pub(crate) id: String,
+    pub(crate) at: Position,
+    pub(crate) moved: bool,
 }
 
 /// A tab being dragged to another place (the app's drop zones).
@@ -251,6 +243,17 @@ pub(crate) struct View {
     pub(crate) menu_launcher: Rect,
     /// The sidebar's `new` button (a new workspace).
     pub(crate) new_launcher: Rect,
+    /// The projects list and the first row of each top-level entry (the
+    /// drop places of a dragged entry).
+    pub(crate) projects_area: Rect,
+    pub(crate) entries: Vec<(String, Rect)>,
+    /// The focused pane's cursor cell, also when its program hides it.
+    pub(crate) pane_cursor: Option<Position>,
+    /// The last cursor shown.
+    pub(crate) last_visible_cursor: Option<Position>,
+    /// Where the hidden cursor rests after the frame (herdr's
+    /// `resolve_host_cursor_state`), so it never stays on the cell drawn last.
+    pub(crate) hidden_cursor: Option<Position>,
 }
 
 /// A drag of the sidebar chrome (notherdr's `ClientChromeDrag`).
@@ -364,6 +367,8 @@ pub struct App {
     chrome_drag: Option<ChromeDrag>,
     /// The last click on the sidebar edge (a second one soon resets it).
     last_divider_click: Option<Instant>,
+    /// A project or folder being dragged to another place in the list.
+    pub(crate) entry_drag: Option<EntryDrag>,
     /// The mouse pointer shape last asked of the outer terminal (OSC 22).
     pointer: &'static str,
     /// A tab being dragged.
@@ -417,6 +422,32 @@ pub struct App {
     cell: (u32, u32),
     /// Kitty images placed in the outer terminal.
     outer_images: crate::kitty::Outer,
+    /// Whether each pane had an attention badge at the last check (the
+    /// edge detector of the frame flash; a pane seen first is seeded
+    /// without flashing).
+    badged: HashMap<PaneRef, bool>,
+    /// Panes whose frame blinks: since when, and for which state.
+    flashes: HashMap<PaneRef, (Instant, AgentStatus)>,
+}
+
+/// The frame flash of a pane whose agent finished or needs input: the
+/// app's bell ring (two blinks in 0.9 s).
+const FLASH_DURATION: f32 = 0.9;
+
+/// Whether the blinking frame is lit `elapsed` seconds into the flash: the
+/// app's keyframes [0, 1, 0, 1, 0] at quarter intervals, lit above half.
+fn flash_lit(elapsed: f32) -> bool {
+    if !(0.0..FLASH_DURATION).contains(&elapsed) {
+        return false;
+    }
+    let phase = elapsed / FLASH_DURATION * 4.0;
+    let segment = (phase as usize).min(3);
+    let p = phase - segment as f32;
+    let opacity = match segment {
+        0 | 2 => 1.0 - (1.0 - p) * (1.0 - p),
+        _ => 1.0 - p * p,
+    };
+    opacity > 0.5
 }
 
 /// The outer terminal's cell size in pixels; a common default when it
@@ -544,6 +575,7 @@ impl App {
             drag: None,
             chrome_drag: None,
             last_divider_click: None,
+            entry_drag: None,
             pointer: "default",
             tab_drag: None,
             mouse_target: None,
@@ -570,7 +602,13 @@ impl App {
             boards: board::Boards::default(),
             cell: cell_size(),
             outer_images: crate::kitty::Outer::default(),
+            badged: HashMap::new(),
+            flashes: HashMap::new(),
         };
+        // The servers size Kitty images in this terminal's cells.
+        for machine in &app.machines {
+            machine.client.cell_size(app.cell.0, app.cell.1);
+        }
         app.restore_layout();
         if let Some(terminal) = &options.attach {
             app.attach_to(terminal);
@@ -1029,8 +1067,9 @@ impl App {
             .collect()
     }
 
-    /// Make sure the terminal is attached and emulated here; a restorable
-    /// one is started again. `false` when that is not possible.
+    /// Make sure the terminal is shown here (its server sends its surface);
+    /// a restorable one is started again. `false` when that is not
+    /// possible.
     fn open(&mut self, pane: &PaneRef) -> bool {
         if self.panes.contains_key(pane) || self.is_board(pane) {
             return true;
@@ -1047,7 +1086,7 @@ impl App {
                     return false;
                 }
             },
-            _ => match client.attach(&pane.id) {
+            _ => match client.subscribe(&pane.id) {
                 Ok(Some(info)) if !info.exited => info,
                 Ok(Some(info)) if info.dormant => match self.revive(index, &info) {
                     Ok(info) => info,
@@ -1086,9 +1125,11 @@ impl App {
         // The server resumes the terminal's recorded agent conversation
         // itself when it restarts a restorable terminal (on every machine),
         // so nothing is typed here.
-        client.spawn(&info.terminal_id, spec, false, info.size)
+        client.spawn_shown(&info.terminal_id, spec, false, info.size)
     }
 
+    /// Show a terminal this client subscribed to (or started shown); its
+    /// surfaces arrive as events.
     fn add_pane(
         &mut self,
         pane: PaneRef,
@@ -1096,19 +1137,7 @@ impl App {
         info: &TerminalInfo,
         sent_size: Option<TermSize>,
     ) {
-        let size = TerminalSize {
-            cols: info.size.cols.max(1),
-            rows: info.size.rows.max(1),
-            ..TerminalSize::default()
-        };
-        let term = Arc::new(Terminal::new(
-            info.terminal_id.clone(),
-            size,
-            Arc::new(ServerTransport {
-                client: client.clone(),
-            }),
-            info.cwd.clone().unwrap_or_default(),
-        ));
+        let term = Arc::new(ShownTerminal::new(client.clone(), &info.terminal_id));
         self.panes.insert(
             pane,
             Pane {
@@ -1117,7 +1146,6 @@ impl App {
                 size: info.size,
                 lost: false,
                 added: Instant::now(),
-                graphics: crate::kitty::PaneGraphics::default(),
             },
         );
     }
@@ -1247,7 +1275,7 @@ impl App {
             },
         };
         let client = machine.client.clone();
-        match client.spawn(&terminal_id, spec, false, size) {
+        match client.spawn_shown(&terminal_id, spec, false, size) {
             Ok(info) => {
                 let pane = self.pane_ref(index, &terminal_id)?;
                 if let Some(list) = self.known.get_mut(index) {
@@ -1397,6 +1425,7 @@ impl App {
             dirty |= self.drain_resources();
             dirty |= self.deliver_notices();
             dirty |= self.tick_git_panel();
+            dirty |= self.update_flashes();
             if self.projects_checked.elapsed() >= Duration::from_secs(2) {
                 self.projects_checked = Instant::now();
                 self.projects.refresh();
@@ -1433,6 +1462,10 @@ impl App {
             }
             if dirty || last_draw.elapsed() >= Duration::from_millis(500) {
                 terminal.draw(|frame| ui::draw(&mut self, frame))?;
+                // ratatui only hides the cursor; park it like herdr does.
+                if let Some(at) = self.view.hidden_cursor {
+                    terminal.set_cursor_position(at)?;
+                }
                 self.place_images();
                 self.mark_visible_seen();
                 dirty = false;
@@ -1456,53 +1489,31 @@ impl App {
         while let Ok((index, event)) = self.events.try_recv() {
             changed = true;
             match event {
-                ClientEvent::Data {
-                    terminal_id,
-                    bytes,
-                    replay,
-                } => {
-                    let Some(pane_ref) = self.pane_ref(index, &terminal_id) else {
+                ClientEvent::Surface(frame) => {
+                    let Some(pane_ref) = self.pane_ref(index, &frame.terminal_id) else {
                         continue;
                     };
-                    let local = self.machines[index].origin == Origin::Local;
-                    let kitty = self.config.kitty_graphics;
-                    let cell = self.cell;
-                    if let Some(pane) = self.panes.get_mut(&pane_ref) {
-                        let feed = |term: &Terminal, data: &[u8]| {
-                            if replay {
-                                term.process_replayed_output(data);
-                            } else {
-                                term.process_output(data);
-                            }
-                        };
-                        if !kitty {
-                            feed(&pane.term, &bytes);
-                            continue;
-                        }
-                        for piece in pane.graphics.splitter.split(&bytes) {
-                            match piece {
-                                crate::kitty::Piece::Bytes(data) => feed(&pane.term, &data),
-                                crate::kitty::Piece::Command(keys, payload) => {
-                                    let cursor = pane.term.with_content(|t| {
-                                        let grid = t.grid();
-                                        let point = grid.cursor.point;
-                                        (
-                                            i64::try_from(grid.history_size()).unwrap_or(0) + i64::from(point.line.0),
-                                            u16::try_from(point.column.0).unwrap_or(0),
-                                        )
-                                    });
-                                    let effect = pane.graphics.apply(keys, payload, cursor, cell, local);
-                                    if let Some((cols, rows)) = effect.advance {
-                                        // Kitty moves the cursor past the image.
-                                        let mut moves = "\n".repeat(usize::from(rows.saturating_sub(1)));
-                                        moves.push_str(&format!("\x1b[{cols}C"));
-                                        feed(&pane.term, moves.as_bytes());
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(pane) = self.panes.get(&pane_ref)
+                        && !pane.term.apply(frame)
+                    {
+                        // A frame went missing: start over from a complete one.
+                        pane.term.resubscribe();
                     }
                 }
+                ClientEvent::Image {
+                    terminal_id,
+                    id,
+                    image,
+                } => {
+                    if let Some(pane_ref) = self.pane_ref(index, &terminal_id)
+                        && let Some(pane) = self.panes.get(&pane_ref)
+                    {
+                        pane.term.set_image(id, image);
+                    }
+                }
+                // This client shows surfaces; it never attaches to the raw
+                // output.
+                ClientEvent::Data { .. } => {}
                 ClientEvent::Exited {
                     terminal_id,
                     exit_code,
@@ -1512,7 +1523,6 @@ impl App {
                         continue;
                     };
                     if let Some(pane) = self.panes.get_mut(&pane) {
-                        pane.term.resize_grid_only(size.cols, size.rows);
                         pane.size = size;
                     }
                 }
@@ -1525,6 +1535,8 @@ impl App {
                     if let Some(down) = self.down.get_mut(index) {
                         *down = false;
                     }
+                    // Possibly a new server (an upgrade).
+                    self.machines[index].client.cell_size(self.cell.0, self.cell.1);
                     if Some(index) == self.local_index() {
                         self.fetch_shared();
                         self.sync_projects();
@@ -1831,7 +1843,7 @@ impl App {
             return;
         }
         let cell = self.cell;
-        let mut want: Vec<(crate::kitty::Shown, Option<crate::kitty::Image>)> = Vec::new();
+        let mut want: Vec<(crate::kitty::Shown, Option<notmux_terminal::kitty_graphics::Image>)> = Vec::new();
         // Dialogs cover panes completely enough: hide images under them.
         let covered = !matches!(self.mode, Mode::Terminal | Mode::Prefix | Mode::Copy(_) | Mode::Resize | Mode::Navigate { .. });
         if !covered && self.popup.is_none() {
@@ -1839,15 +1851,13 @@ impl App {
                 let Some(pane) = self.panes.get(&pane_ref) else {
                     continue;
                 };
-                if pane.graphics.placements.is_empty() {
+                // The server's graphics of the terminal, as of its surface.
+                let (top, placements, images) = pane.term.with_graphics(|graphics, images| {
+                    (graphics.top, graphics.placements.clone(), images.clone())
+                });
+                if placements.is_empty() {
                     continue;
                 }
-                let top = pane.term.with_content(|t| {
-                    let grid = t.grid();
-                    i64::try_from(grid.history_size()).unwrap_or(0) - i64::try_from(grid.display_offset()).unwrap_or(0)
-                });
-                let placements = pane.graphics.placements.clone();
-                let images = pane.graphics.images.clone();
                 for (index, x, y, cols, rows, skip) in crate::kitty::visible(&placements, top, content) {
                     let placement = &placements[index];
                     let image = self.outer_images.outer_id(&pane_ref.key(), placement.image);
@@ -1946,6 +1956,38 @@ impl App {
         } else {
             None
         }
+    }
+
+    /// Start a frame flash for every pane whose badge just appeared and end
+    /// finished ones. `true` while a flash runs (it needs redraws).
+    fn update_flashes(&mut self) -> bool {
+        let flash = self.config.ui.flash_panes;
+        let panes: Vec<PaneRef> = self.panes.keys().cloned().collect();
+        for pane in panes {
+            let badge = self.badge(&pane);
+            let had = self.badged.insert(pane.clone(), badge.is_some());
+            match (had, badge) {
+                (Some(false), Some(status)) if flash => {
+                    self.flashes.insert(pane, (Instant::now(), status));
+                }
+                (_, None) => {
+                    self.flashes.remove(&pane);
+                }
+                _ => {}
+            }
+        }
+        self.badged.retain(|pane, _| self.panes.contains_key(pane));
+        self.flashes
+            .retain(|pane, (start, _)| self.panes.contains_key(pane) && start.elapsed().as_secs_f32() < FLASH_DURATION);
+        !self.flashes.is_empty()
+    }
+
+    /// The state whose colour a pane's blinking frame shows right now.
+    pub(crate) fn flash(&self, pane: &PaneRef) -> Option<AgentStatus> {
+        self.flashes
+            .get(pane)
+            .filter(|(start, _)| flash_lit(start.elapsed().as_secs_f32()))
+            .map(|(_, status)| *status)
     }
 
     /// A key or click went into the pane: its finished turn is seen.
@@ -3046,7 +3088,7 @@ impl App {
                     },
                 };
                 let client = machine.client.clone();
-                match client.spawn(&terminal_id, spec, false, size) {
+                match client.spawn_shown(&terminal_id, spec, false, size) {
                     Ok(info) => {
                         if let Some(pane) = self.pane_ref(index, &terminal_id) {
                             if let Some(list) = self.known.get_mut(index) {
@@ -3184,7 +3226,7 @@ impl App {
         let mut command = local_command(&plugin.root, pane.command.clone());
         command.env.extend(env);
         let client = self.machines[index].client.clone();
-        let info = match client.spawn(&terminal_id, SpawnSpec::Exact { command }, false, size) {
+        let info = match client.spawn_shown(&terminal_id, SpawnSpec::Exact { command }, false, size) {
             Ok(info) => info,
             Err(e) => {
                 self.say(format!("plugin pane failed: {e:#}"));
@@ -3353,7 +3395,7 @@ impl App {
             },
         };
         let client = machine.client.clone();
-        match client.spawn(&terminal_id, spec, false, size) {
+        match client.spawn_shown(&terminal_id, spec, false, size) {
             Ok(info) => {
                 let Some(pane) = self.pane_ref(index, &terminal_id) else {
                     return;
@@ -3446,7 +3488,7 @@ impl App {
             Some(ChromeDrag::SidebarSection) => return "ns-resize",
             None => {}
         }
-        if self.tab_drag.as_ref().is_some_and(|d| d.moved) {
+        if self.tab_drag.as_ref().is_some_and(|d| d.moved) || self.entry_drag.as_ref().is_some_and(|d| d.moved) {
             return "grabbing";
         }
         let overlay = matches!(
@@ -3545,6 +3587,21 @@ impl App {
                 if let Some(drag) = &mut self.tab_drag {
                     drag.moved |= drag.at != at;
                     drag.at = at;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.entry_drag.is_some() => {
+                if let Some(drag) = &mut self.entry_drag {
+                    drag.moved |= drag.at.y != at.y;
+                    drag.at = at;
+                }
+            }
+            MouseEventKind::Up(_) if self.entry_drag.is_some() => {
+                // Drop: before the entry under the pointer.
+                if let Some(drag) = self.entry_drag.take()
+                    && drag.moved
+                    && let Some(before) = self.entry_drop_target(at)
+                {
+                    self.move_sidebar_entry(&drag.id, before.as_deref());
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -3646,7 +3703,19 @@ impl App {
         }
         match hit {
             Some(Hit::Project(id)) => {
+                // Open it; a drag from a top-level one moves it.
+                if self.projects.top.contains(&id) {
+                    self.entry_drag = Some(EntryDrag {
+                        id: id.clone(),
+                        at,
+                        moved: false,
+                    });
+                }
                 self.activate_project(&id);
+                return;
+            }
+            Some(Hit::Folder(id)) => {
+                self.entry_drag = Some(EntryDrag { id, at, moved: false });
                 return;
             }
             Some(Hit::Workspace(w)) => {
@@ -3712,7 +3781,7 @@ impl App {
             // Visual rows: the terminal accounts for the scroll offset.
             let (col, row) = (usize::from(at.x - content.x), at.y - content.y);
             p.term.clear_selection();
-            p.term.start_selection(col, i32::from(row), alacritty_terminal::index::Side::Left);
+            p.term.start_selection(col, i32::from(row), CellSide::Left);
             self.selecting = Some(pane);
         }
     }
@@ -3729,7 +3798,7 @@ impl App {
         p.term.update_selection(
             usize::from(x - content.x),
             i32::from(y - content.y),
-            alacritty_terminal::index::Side::Right,
+            CellSide::Right,
         );
     }
 
@@ -3859,7 +3928,6 @@ impl App {
         if pane.lost || pane.sent_size == Some(size) {
             return;
         }
-        pane.term.resize_grid_only(size.cols, size.rows);
         pane.size = size;
         pane.sent_size = Some(size);
         self.machines[index].client.resize(&pane_ref.id, size);
@@ -3886,6 +3954,16 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_flash_blinks_twice_and_ends_dark() {
+        let q = FLASH_DURATION / 4.0;
+        let lit: Vec<bool> = [0.0, 0.5 * q, q, 1.5 * q, 2.0 * q, 2.5 * q, 3.0 * q, 3.9 * q, FLASH_DURATION, 5.0]
+            .iter()
+            .map(|t| flash_lit(*t))
+            .collect();
+        assert_eq!(lit, [false, true, true, true, false, true, true, false, false, false]);
+    }
 
     #[test]
     fn program_names_skip_paths_and_interpreters() {

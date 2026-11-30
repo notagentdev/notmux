@@ -3,16 +3,18 @@
 //! A frame is a big-endian `u32` length (kind byte + payload), one kind byte
 //! and the payload. Control frames carry one JSON message; data frames carry
 //! terminal bytes as `[terminal id length: u8][terminal id][bytes]`, so PTY
-//! output never goes through JSON. The same framing runs over the local Unix
+//! output never goes through JSON; surface frames carry a terminal's cells
+//! ([`SurfaceFrame`], bincode). The same framing runs over the local Unix
 //! socket and over `ssh host notmux server bridge`.
 
+use crate::surface::{Surface, SurfacePatch};
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Bumped on every incompatible change. A client and a server that disagree
 /// refuse each other with a message instead of misreading frames.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Upper bound for one frame, checked before anything is allocated.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
@@ -22,6 +24,7 @@ const MAX_DATA_CHUNK: usize = 1024 * 1024;
 
 const KIND_CONTROL: u8 = 0;
 const KIND_DATA: u8 = 1;
+const KIND_SURFACE: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermSize {
@@ -118,6 +121,10 @@ pub enum ClientMessage {
         /// and report its exit code.
         managed: bool,
         size: TermSize,
+        /// Show it as a viewer (`Subscribe`) instead of getting the raw
+        /// output.
+        #[serde(default)]
+        view: bool,
     },
     /// Subscribe to a terminal: the reply is followed by the buffered output.
     /// `from_offset`: the client already has the output up to this byte
@@ -128,6 +135,28 @@ pub enum ClientMessage {
         #[serde(default)]
         from_offset: Option<u64>,
     },
+    /// Show a terminal: the reply is followed by its complete surface, then
+    /// by patches whenever it changes. The server's emulator answers the
+    /// program's queries; the client only shows the cells.
+    Subscribe { request: u64, terminal_id: String },
+    /// Act on a terminal (keys, paste, scrolling, selection, mouse); the
+    /// server carries it out on its emulator.
+    Op { terminal_id: String, op: TerminalOp },
+    /// Ask about a terminal's content; answered with `Reply::Answer`.
+    Query {
+        request: u64,
+        terminal_id: String,
+        query: TerminalQuery,
+    },
+    /// The agent in a terminal reports its state through its hooks
+    /// (`notmux agent-status`, `notmux notify`): `working`, `blocked`,
+    /// `idle`, `done`. It counts over what the server reads off the screen
+    /// until the agent's program leaves the terminal.
+    SetAgentState { terminal_id: String, state: String },
+    /// The pixel size of this client's cells: Kitty images sized in pixels
+    /// take as many cells as they need at this size (the last client to
+    /// report wins).
+    CellSize { width: u32, height: u32 },
     /// Stop receiving a terminal's output; the terminal keeps running.
     Detach { terminal_id: String },
     Resize { terminal_id: String, size: TermSize },
@@ -203,6 +232,13 @@ pub enum ServerMessage {
     Event {
         body: String,
     },
+    /// A Kitty image of a shown terminal, sent to its viewers once (and
+    /// again when the program transmits it anew); the surface places it.
+    Image {
+        terminal_id: String,
+        id: u32,
+        image: crate::kitty_graphics::Image,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +252,13 @@ pub enum Reply {
     Attached {
         info: TerminalInfo,
         replay_from: u64,
+    },
+    /// Followed by the terminal's surface (running terminals only).
+    Subscribed {
+        info: TerminalInfo,
+    },
+    Answer {
+        answer: QueryAnswer,
     },
     NotFound,
     Terminals {
@@ -300,10 +343,145 @@ pub fn valid_metadata_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// How a selection grows from where it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectKind {
+    Simple,
+    /// Whole words (double click).
+    Word,
+    /// Whole lines (triple click).
+    Line,
+}
+
+/// Which half of a cell a pointer is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellSide {
+    Left,
+    Right,
+}
+
+/// Something a client does to a terminal. Rows of selections are buffer
+/// rows: 0 is the top of the screen, negative rows are history (the
+/// surface's visual row minus its scroll offset). Mouse positions are
+/// visual cells of the surface.
+///
+/// Keys are not among them: what a key sends depends on the client (the
+/// app maps Cmd and Option keys on macOS, `notmux tui` gets keys its own
+/// terminal already encoded), so a client encodes them for the modes in
+/// the surface and sends the bytes as data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TerminalOp {
+    /// Pasted text, bracketed when the program asked for it.
+    Paste { text: String },
+    /// Clear the screen.
+    Clear,
+    /// Scroll the view: positive towards the history.
+    Scroll { delta: i32 },
+    /// Scroll to rows back from the bottom (0: follow the output).
+    ScrollTo { offset: u32 },
+    SelectStart {
+        col: u16,
+        row: i32,
+        kind: SelectKind,
+        side: CellSide,
+    },
+    SelectUpdate { col: u16, row: i32, side: CellSide },
+    SelectEnd,
+    SelectAll,
+    SelectClear,
+    /// Delete the selected text on the prompt line with arrow keys and
+    /// backspaces.
+    DeleteSelection,
+    /// `button`: 0 left, 1 middle, 2 right; `modifiers`: 4 shift, 8 alt,
+    /// 16 control.
+    MouseButton {
+        button: u8,
+        pressed: bool,
+        col: u16,
+        row: u16,
+        modifiers: u8,
+    },
+    MouseDrag {
+        button: u8,
+        col: u16,
+        row: u16,
+        modifiers: u8,
+    },
+    MouseMotion { col: u16, row: u16, modifiers: u8 },
+    /// `button`: 64 up, 65 down.
+    MouseScroll {
+        button: u8,
+        col: u16,
+        row: u16,
+        count: u16,
+    },
+    /// Move the shell's cursor to a clicked cell on its line.
+    MoveCursorToClick { col: u16, row: i32 },
+}
+
+/// A question about a terminal's content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case")]
+pub enum TerminalQuery {
+    SelectedText,
+    /// Matches in history and screen as `(buffer row, column, length)`.
+    Search {
+        text: String,
+        case_sensitive: bool,
+        regex: bool,
+    },
+    /// URLs and file paths on the screen.
+    Links,
+    /// History and screen as text, one character per cell (keyboard copy
+    /// mode).
+    Buffer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum QueryAnswer {
+    Text { text: Option<String> },
+    Matches { matches: Vec<(i32, usize, usize)> },
+    Links { links: Vec<crate::terminal::DetectedLink> },
+    Buffer(crate::terminal::BufferText),
+}
+
+/// A terminal's surface for its subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceFrame {
+    pub terminal_id: String,
+    /// Counts the terminal's surfaces; a patch applies to `revision - 1`.
+    pub revision: u64,
+    pub update: SurfaceUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SurfaceUpdate {
+    Full(Surface),
+    Patch(SurfacePatch),
+}
+
 #[derive(Debug)]
 pub enum Frame {
     Control(Vec<u8>),
     Data { terminal_id: String, bytes: Vec<u8> },
+    Surface(SurfaceFrame),
+}
+
+fn bincode_config() -> impl bincode::config::Config {
+    bincode::config::standard().with_limit::<MAX_FRAME_LEN>()
+}
+
+/// Encode a surface frame.
+pub fn encode_surface(frame: &SurfaceFrame) -> io::Result<Vec<u8>> {
+    let payload = bincode::serde::encode_to_vec(frame, bincode_config()).map_err(io::Error::other)?;
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.extend_from_slice(&frame_header(KIND_SURFACE, payload.len())?);
+    out.extend_from_slice(&payload);
+    Ok(out)
 }
 
 fn frame_header(kind: u8, payload_len: usize) -> io::Result<[u8; 5]> {
@@ -395,6 +573,11 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Option<Frame>> {
                 bytes: rest[id_len..].to_vec(),
             }))
         }
+        KIND_SURFACE => {
+            let (frame, _) = bincode::serde::decode_from_slice(&payload, bincode_config())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok(Some(Frame::Surface(frame)))
+        }
         kind => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown frame kind {kind}"),
@@ -454,6 +637,53 @@ mod tests {
     }
 
     #[test]
+    fn surface_frames_roundtrip() -> io::Result<()> {
+        let mut surface = Surface::blank(3, 2);
+        if let Some(cell) = surface.cells.first_mut() {
+            cell.text = "é".into();
+            cell.fg = crate::surface::SurfaceColor::Rgb(1, 2, 3);
+        }
+        surface.title = Some("t".into());
+        let frame = SurfaceFrame {
+            terminal_id: "t1".into(),
+            revision: 7,
+            update: SurfaceUpdate::Full(surface),
+        };
+        let frames = roundtrip(&[encode_surface(&frame)?]);
+        let Some(Frame::Surface(decoded)) = frames.into_iter().next() else {
+            return Err(io::Error::other("expected a surface frame"));
+        };
+        assert_eq!(decoded, frame);
+        Ok(())
+    }
+
+    #[test]
+    fn ops_and_queries_are_json() -> io::Result<()> {
+        let frame = encode_control(&ClientMessage::Op {
+            terminal_id: "t".into(),
+            op: TerminalOp::SelectStart {
+                col: 1,
+                row: -3,
+                kind: SelectKind::Word,
+                side: CellSide::Left,
+            },
+        })?;
+        let frames = roundtrip(&[frame]);
+        let Some(Frame::Control(payload)) = frames.first() else {
+            return Err(io::Error::other("expected a control frame"));
+        };
+        let message: ClientMessage = decode_control(payload)?;
+        assert!(matches!(
+            message,
+            ClientMessage::Op {
+                op: TerminalOp::SelectStart { row: -3, kind: SelectKind::Word, .. },
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn oversized_length_is_rejected_before_allocation() {
         let mut header = ((MAX_FRAME_LEN + 1) as u32).to_be_bytes().to_vec();
         header.push(KIND_CONTROL);
@@ -482,6 +712,7 @@ mod tests {
             },
             managed: false,
             size: TermSize::default(),
+            view: false,
         })?;
         let frames = roundtrip(&[frame]);
         let Some(Frame::Control(payload)) = frames.first() else {

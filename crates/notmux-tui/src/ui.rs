@@ -76,8 +76,17 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     };
     // No tab bar above the panes (NotMux has none): every pane carries its
     // own tab strip. Below them notherdr's resource bar, one row, when the
-    // screen has more than two.
-    let (panes_area, resource_bar) = if main.height > 2 {
+    // screen has more than two; an empty row keeps the panes (their
+    // splitters) off the bar's text when there is room for it.
+    let (panes_area, resource_bar) = if main.height > 4 {
+        let [panes, _gap, bar] = Split::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(main);
+        (panes, Some(bar))
+    } else if main.height > 2 {
         let [panes, bar] =
             Split::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(main);
         (panes, Some(bar))
@@ -124,9 +133,27 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     }
     draw_toast(app, frame, panes_area);
     draw_notice(app, frame, panes_area);
+    app.view.hidden_cursor = None;
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
+        app.view.last_visible_cursor = Some(cursor);
+    } else {
+        app.view.hidden_cursor = Some(hidden_cursor_position(
+            app.view.pane_cursor,
+            app.view.last_visible_cursor,
+            frame.area(),
+        ));
     }
+}
+
+/// Where a hidden cursor rests (herdr's `resolve_host_cursor_state`): on the
+/// focused pane's cursor cell, else where it was last shown, else in the
+/// bottom-right corner. Never on the cell drawn last (the resource bar),
+/// where terminals that draw it anyway (moving the window) would show it.
+fn hidden_cursor_position(pane: Option<Position>, last_visible: Option<Position>, area: Rect) -> Position {
+    let corner = Position::new(area.right().saturating_sub(1), area.bottom().saturating_sub(1));
+    let clamp = |p: Position| Position::new(p.x.min(corner.x), p.y.min(corner.y));
+    pane.or(last_visible).map(clamp).unwrap_or(corner)
 }
 
 /// CPU, memory and disk of the focused terminal's machine, centered, the
@@ -460,12 +487,17 @@ fn draw_projects(app: &mut App, frame: &mut Frame, area: Rect, navigate: Option<
         .map(|m| m.name.clone())
         .unwrap_or_else(|| "local".into());
     let mut y = area.y;
+    app.view.projects_area = area;
+    app.view.entries.clear();
     for row in &rows {
         if y >= area.bottom() {
             break;
         }
         match row {
-            Row::Folder { name, color, collapsed, .. } => {
+            Row::Folder { id, name, color, collapsed } => {
+                let rect = Rect::new(area.x, y, area.width, 1);
+                app.view.entries.push((id.clone(), rect));
+                app.view.hits.push((rect, Hit::Folder(id.clone())));
                 let line = Line::from(vec![
                     Span::raw(" "),
                     Span::styled(if *collapsed { "▸ " } else { "▾ " }, Style::new().fg(p.subtext0)),
@@ -537,9 +569,26 @@ fn draw_projects(app: &mut App, frame: &mut Frame, area: Rect, navigate: Option<
                 let rect = Rect::new(area.x, y, area.width, height);
                 frame.render_widget(Paragraph::new(vec![first, second]).style(Style::new().bg(bg)), rect);
                 app.view.hits.push((rect, Hit::Project(project.id.clone())));
+                if app.projects.top.contains(&project.id) {
+                    app.view.entries.push((project.id.clone(), rect));
+                }
                 y += height + app.config.ui.sidebar_spaces.row_gap;
             }
         }
+    }
+    // A dragged entry: a line where it would go (herdr's drop indicator).
+    if let Some(drag) = app.entry_drag.as_ref().filter(|d| d.moved)
+        && let Some(before) = app.entry_drop_target(drag.at)
+    {
+        let line_y = match before.and_then(|id| app.view.entries.iter().find(|(e, _)| *e == id).map(|(_, r)| r.y)) {
+            Some(top) if top > area.y => top - 1,
+            Some(top) => top,
+            None => y.min(area.bottom().saturating_sub(1)),
+        };
+        frame.render_widget(
+            Paragraph::new("─".repeat(width)).style(Style::new().fg(p.accent)),
+            Rect::new(area.x, line_y, area.width, 1),
+        );
     }
     y
 }
@@ -771,6 +820,9 @@ fn draw_drop_zone(app: &App, frame: &mut Frame) {
 fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> {
     let p = app.palette;
     let mut placement = Placement::default();
+    // The app's `show_focused_border`: every pane gets room for a frame;
+    // the focused one's is drawn (blinking frames use it too).
+    let bordered = app.config.ui.show_focused_border;
     if let Some(tab) = app.layout.active_tab() {
         if tab.zoom {
             if let Some((panes, active)) = tab.root.leaf_of(&tab.focus) {
@@ -778,13 +830,13 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
                 placement.leaves.push(crate::layout::Leaf { area, panes, active });
             }
         } else {
-            tab.root.place(area, 1, &mut placement);
+            tab.root.place(area, if bordered { 0 } else { 1 }, &mut placement);
         }
     }
-    app.view.bordered = false;
+    app.view.bordered = bordered;
     app.view.splits = placement.splits.clone();
-    // Separators between leaves.
-    for split in &placement.splits {
+    // Separators between leaves; framed panes are separated by their frames.
+    for split in placement.splits.iter().filter(|_| !bordered) {
         let line = if split.vertical { "│" } else { "─" };
         let sep = if split.vertical {
             Rect::new(split.separator.x, split.separator.y, 1, split.separator.height)
@@ -801,17 +853,37 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
     }
     let focus = app.focused();
     let mut panes: Vec<(PaneRef, Rect, Rect)> = Vec::new();
+    // The frame of each framed pane, for its badge.
+    let mut frames: Vec<(PaneRef, Rect)> = Vec::new();
     for leaf in placement.leaves.clone() {
         let Some(pane_ref) = leaf.panes.get(leaf.active).cloned() else {
             continue;
         };
         let outer = leaf.area;
         let focused = focus.as_ref().is_some_and(|f| leaf.panes.contains(f));
-        let mut content = if outer.height >= 3 {
+        let below_strip = if outer.height >= 3 {
             draw_strip(app, frame, Rect::new(outer.x, outer.y, outer.width, 1), &leaf, focused);
             Rect::new(outer.x, outer.y + 1, outer.width, outer.height - 1)
         } else {
             outer
+        };
+        let mut content = if bordered && below_strip.width > 2 && below_strip.height > 2 {
+            // As in the app: the focused pane's frame in the accent colour,
+            // the others' room left empty; a blinking frame wins.
+            let color = match app.flash(&pane_ref) {
+                Some(status) => Some(badge_color(status, &p)),
+                None if focused => Some(p.accent),
+                None => None,
+            };
+            let block = Block::new().borders(Borders::ALL).border_type(BorderType::Plain);
+            let inner = block.inner(below_strip);
+            if let Some(color) = color {
+                frame.render_widget(block.border_style(Style::new().fg(color)), below_strip);
+            }
+            frames.push((pane_ref.clone(), below_strip));
+            inner
+        } else {
+            below_strip
         };
         let pane_ref = &pane_ref;
         let outer = &outer;
@@ -831,6 +903,7 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
         app.sync_size(pane_ref, *content);
     }
     let mut cursor = None;
+    let mut pane_cursor = None;
     for (pane_ref, _, content) in &panes {
         if app.is_board(pane_ref) {
             let focused = focus.as_ref() == Some(pane_ref);
@@ -864,6 +937,7 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
         }
         if focus.as_ref() == Some(pane_ref) {
             cursor = c;
+            pane_cursor = render::cursor_cell(&pane.term, *content);
             // herdr's reveal_hidden_cursor_for_cjk_ime: agents that hide the
             // cursor still get a hardware cursor where they type, so IME
             // candidate windows follow the pane.
@@ -890,13 +964,34 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
             }
         }
     }
-    // notherdr's attention badges: right on the pane's top border (inside
-    // the content without one); the cursor never shows through them.
+    // Panes without room for a frame blink one over their edge cells; the
+    // pane keeps its size, the program never sees it.
+    for (pane_ref, _, content) in &panes {
+        if frames.iter().any(|(p, _)| p == pane_ref) || content.width < 3 || content.height < 3 {
+            continue;
+        }
+        if let Some(status) = app.flash(pane_ref) {
+            let ring = Block::new()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Plain)
+                .border_style(Style::new().fg(badge_color(status, &p)));
+            frame.render_widget(ring, *content);
+            if cursor.is_some_and(|c| !Rect::new(content.x + 1, content.y + 1, content.width - 2, content.height - 2).contains(c)) {
+                cursor = None;
+            }
+        }
+    }
+    // notherdr's attention badges: right on the pane's frame (on the tab
+    // strip's row without one, else inside the content); the cursor never
+    // shows through them.
     for (pane_ref, outer, content) in &panes {
         let Some(status) = app.badge(pane_ref) else {
             continue;
         };
-        let area = if content.y > outer.y {
+        let framed = frames.iter().find(|(p, _)| p == pane_ref).map(|(_, f)| *f);
+        let area = if let Some(frame_rect) = framed {
+            Rect::new(frame_rect.x + 1, frame_rect.y, frame_rect.width.saturating_sub(2), 1)
+        } else if content.y > outer.y {
             Rect::new(content.x, outer.y, outer.right().saturating_sub(1).saturating_sub(content.x), 1)
         } else {
             Rect::new(content.x, content.y, content.width, 1)
@@ -912,6 +1007,7 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
         }
     }
     app.view.panes = panes;
+    app.view.pane_cursor = pane_cursor;
     cursor
 }
 
@@ -946,7 +1042,7 @@ fn badge_style(status: crate::theme::AgentStatus, p: &crate::theme::Palette) -> 
 
 /// A scrollbar for a terminal's history: nothing without history, else a
 /// track with a thumb for the visible part.
-fn draw_scrollbar(term: &notmux_terminal::terminal::Terminal, gutter: Rect, frame: &mut Frame, p: &crate::theme::Palette) {
+fn draw_scrollbar(term: &notmux_terminal::pty_server::ShownTerminal, gutter: Rect, frame: &mut Frame, p: &crate::theme::Palette) {
     let (total, visible, offset) = term.scroll_info();
     if total <= visible || gutter.height == 0 {
         return;
@@ -1555,6 +1651,18 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_cursor_rests_in_the_focused_pane() {
+        let area = Rect::new(0, 0, 80, 24);
+        let pane = Position::new(10, 5);
+        let last = Position::new(3, 2);
+        assert_eq!(hidden_cursor_position(Some(pane), Some(last), area), pane);
+        assert_eq!(hidden_cursor_position(None, Some(last), area), last);
+        assert_eq!(hidden_cursor_position(None, None, area), Position::new(79, 23));
+        // A position from a larger frame stays on screen.
+        assert_eq!(hidden_cursor_position(None, Some(Position::new(90, 30)), area), Position::new(79, 23));
+    }
 
     #[test]
     fn badges_shorten_and_never_show_a_fragment() {

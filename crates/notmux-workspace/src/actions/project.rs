@@ -385,6 +385,66 @@ impl Workspace {
             })
     }
 
+    /// Whether an id of `project_order` is a top-level sidebar entry: a
+    /// folder or a main project (not a worktree).
+    fn is_top_level_entry(&self, id: &str) -> bool {
+        self.data.folders.iter().any(|f| f.id == id)
+            || self
+                .data
+                .projects
+                .iter()
+                .any(|p| p.id == id && p.worktree_info.is_none())
+    }
+
+    /// The top-level sidebar entries (folders and main projects) in order,
+    /// as the session server keeps them for every client.
+    pub fn sidebar_order(&self) -> Vec<String> {
+        self.data
+            .project_order
+            .iter()
+            .filter(|id| self.is_top_level_entry(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Arrange the top-level sidebar entries in the session server's
+    /// `order` (another client moved one); worktrees stay right after their
+    /// main project. Entries the order does not name keep their place after
+    /// the named ones. `false` when nothing changed.
+    pub fn apply_shared_order(&mut self, order: &[String], cx: &mut Context<Self>) -> bool {
+        let tops = self.sidebar_order();
+        let arranged = notmux_layout::shared::arrange(&tops, order);
+        if arranged == tops {
+            return false;
+        }
+        let parent_of = |id: &str| {
+            self.data
+                .projects
+                .iter()
+                .find(|p| p.id == id)
+                .and_then(|p| p.worktree_info.as_ref())
+                .map(|w| w.parent_project_id.clone())
+        };
+        let mut placed: Vec<String> = Vec::new();
+        for top in &arranged {
+            placed.push(top.clone());
+            for id in &self.data.project_order {
+                if parent_of(id).as_deref() == Some(top.as_str()) {
+                    placed.push(id.clone());
+                }
+            }
+        }
+        // Worktrees whose main project is not listed keep coming last.
+        for id in &self.data.project_order {
+            if !placed.contains(id) {
+                placed.push(id.clone());
+            }
+        }
+        self.data.project_order = placed;
+        self.notify_data(cx);
+        true
+    }
+
     /// Move a project to a new position in the top-level order.
     /// Also removes the project from any folder it may be in.
     /// Worktree children are moved along with their parent.

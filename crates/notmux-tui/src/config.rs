@@ -266,6 +266,12 @@ pub struct Ui {
     /// `symbols` instead of `dots`.
     pub symbol_indicators: bool,
     pub show_agent_labels_on_pane_borders: bool,
+    /// Frame the focused pane in the accent colour (the app's
+    /// `show_focused_border`, off by default).
+    pub show_focused_border: bool,
+    /// Blink a pane's frame when its agent finished or needs input (on by
+    /// default, as in the app).
+    pub flash_panes: bool,
     /// Ring the outer terminal's bell on notifications (NotMux extra).
     pub bell: bool,
     pub toast: Toast,
@@ -296,6 +302,8 @@ impl Default for Ui {
             tab_bar_bottom: false,
             symbol_indicators: false,
             show_agent_labels_on_pane_borders: false,
+            show_focused_border: false,
+            flash_panes: true,
             bell: false,
             toast: Toast::default(),
             sound: Sound::default(),
@@ -663,6 +671,8 @@ impl Config {
                 ("pane_scrollbars", &mut u.pane_scrollbars),
                 ("hide_tab_bar_when_single_tab", &mut u.hide_tab_bar_when_single_tab),
                 ("show_agent_labels_on_pane_borders", &mut u.show_agent_labels_on_pane_borders),
+                ("show_focused_border", &mut u.show_focused_border),
+                ("flash_panes", &mut u.flash_panes),
                 ("bell", &mut u.bell),
             ] {
                 if let Some(v) = flag(key) {

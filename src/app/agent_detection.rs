@@ -224,15 +224,22 @@ pub(super) fn spawn_agent_detection(
                     continue;
                 }
                 let lines = term.screen_text_lines();
+                let progress = term.osc_progress();
                 let Some(detection) = agent_detect::detect(
                     &kind,
                     ScreenSnapshot {
                         lines: &lines,
                         title: title.as_deref(),
+                        progress: Some(&progress),
                     },
                 ) else {
                     continue;
                 };
+                // A passing screen shape keeps the state (herdr's
+                // `skip_state_update`).
+                if detection.skip_state_update {
+                    continue;
+                }
                 // Under hook authority only definite "the dialog is gone"
                 // evidence may override a reported `blocked`.
                 if hook_owned && !matches!(detection.state, AgentState::Working | AgentState::Idle) {

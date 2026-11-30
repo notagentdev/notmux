@@ -11,9 +11,8 @@ use super::server_host::{at_idle_shell, interactive_launch_command};
 use notmux_core::automation::*;
 use notmux_terminal::pty_server::TerminalInfo;
 use notmux_terminal::pty_server::host::ServerContext;
-use regex::Regex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Events kept for `events --follow` and `wait --for`.
@@ -23,6 +22,9 @@ const EVENT_LIMIT: usize = 4096;
 const START_TIMEOUT_MS: u64 = 30_000;
 const START_TIMEOUT_MIN_MS: u64 = 3_000;
 const START_TIMEOUT_MAX_MS: u64 = 300_000;
+/// A started agent is ready no sooner than this (notherdr's
+/// `AGENT_START_SETTLE_DELAY`).
+const START_SETTLE: Duration = Duration::from_secs(3);
 /// `agent prompt` retries a not-ready agent this long by default.
 const READY_TIMEOUT_MS: u64 = 30_000;
 /// After a prompt from a settled state, activity must show within this.
@@ -46,83 +48,24 @@ fn err(code: &str, message: impl Into<String>) -> AutomationError {
     AutomationError::new(code, message)
 }
 
-/// notherdr's annotation rules (engine 4): they refine activity, never the
-/// status.
-struct Annotation {
-    activity: &'static str,
-    region: Region,
-    pattern: Regex,
-}
-
-#[derive(Clone, Copy)]
-enum Region {
-    /// The lines after the last horizontal rule (Claude's footer).
-    AfterLastRule,
-    /// The last `n` non-empty lines.
-    BottomNonEmpty(usize),
-}
-
-fn annotations(kind: &str) -> &'static [Annotation] {
-    static CLAUDE: OnceLock<Vec<Annotation>> = OnceLock::new();
-    static CODEX: OnceLock<Vec<Annotation>> = OnceLock::new();
-    let build = |rules: &[(&'static str, Region, &str)]| -> Vec<Annotation> {
-        rules
-            .iter()
-            .filter_map(|(activity, region, pattern)| {
-                Regex::new(pattern).ok().map(|pattern| Annotation {
-                    activity,
-                    region: *region,
-                    pattern,
-                })
-            })
-            .collect()
-    };
-    match kind {
-        // Claude Code keeps a live background-shell counter in the footer
-        // below the prompt box: "⏵⏵ auto mode on · 1 shell · ↓ to manage".
-        "claude" => CLAUDE.get_or_init(|| {
-            build(&[(
-                "waiting_background",
-                Region::AfterLastRule,
-                r"(?:^\s*|·\s+)[1-9]\d* shells?\s+·\s+↓ to manage",
-            )])
-        }),
-        // Codex replaces its status line while it retries a lost
-        // connection, and reports a model at capacity.
-        "codex" => CODEX.get_or_init(|| {
-            build(&[
-                ("error_capacity", Region::BottomNonEmpty(8), r"^\s*(?:[■•⚠]\s*)?Selected model is at capacity\."),
-                ("error_disconnected", Region::BottomNonEmpty(6), r"^\s*•\s+Reconnecting\.\.\."),
-            ])
-        }),
-        _ => &[],
-    }
-}
-
 fn is_rule(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.chars().count() >= 8 && trimmed.chars().all(|c| matches!(c, '─' | '━' | '-' | '═'))
 }
 
-fn region_lines(lines: &[String], region: Region) -> Vec<&str> {
-    match region {
-        Region::AfterLastRule => match lines.iter().rposition(|l| is_rule(l)) {
-            Some(i) => lines[i + 1..].iter().map(String::as_str).collect(),
-            None => Vec::new(),
-        },
-        Region::BottomNonEmpty(n) => {
-            let non_empty: Vec<&str> = lines.iter().map(String::as_str).filter(|l| !l.trim().is_empty()).collect();
-            non_empty[non_empty.len().saturating_sub(n)..].to_vec()
-        }
-    }
-}
-
-/// The annotation activity the screen shows, if any.
+/// The annotation activity the screen shows, if any: the manifest's
+/// annotation rules (herdr's engine 4), which refine activity, never the
+/// status.
 fn annotated(kind: &str, lines: &[String]) -> Option<&'static str> {
-    annotations(kind)
-        .iter()
-        .find(|rule| region_lines(lines, rule.region).iter().any(|l| rule.pattern.is_match(l)))
-        .map(|rule| rule.activity)
+    notmux_terminal::agent_detect::activity_hint(
+        kind,
+        notmux_terminal::agent_detect::ScreenSnapshot {
+            lines,
+            title: None,
+            progress: None,
+        },
+    )
+    .map(|hint| hint.kind.as_str())
 }
 
 /// The bytes of a key name (`agent send-keys`).
@@ -319,6 +262,9 @@ pub struct Automation {
     context: ServerContext,
     state: Mutex<State>,
     changed: Condvar,
+    /// One reading at a time, so an older listing never overwrites what a
+    /// newer one found (a closed pane's agent coming back).
+    polling: Mutex<()>,
 }
 
 impl Automation {
@@ -328,6 +274,7 @@ impl Automation {
             context,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
+            polling: Mutex::new(()),
         });
         let poller = Arc::clone(&automation);
         let spawned = std::thread::Builder::new()
@@ -366,6 +313,7 @@ impl Automation {
 
     /// One reading of every terminal.
     fn poll(&self) {
+        let _turn = self.polling.lock().unwrap_or_else(|p| p.into_inner());
         let terminals = self.context.list();
         let mut screens: HashMap<String, Vec<String>> = HashMap::new();
         for t in terminals.iter().filter(|t| !t.exited && t.agent_kind.is_some()) {
@@ -914,6 +862,9 @@ impl Automation {
         if timeout <= START_TIMEOUT_MIN_MS || timeout > START_TIMEOUT_MAX_MS {
             return Err(err(codes::USAGE, "--timeout must be greater than 3000 and at most 300000"));
         }
+        // A closed pane frees its agent's name at once, as herdr's pane
+        // close does, not only at the next reading.
+        self.poll();
         let info = self
             .context
             .list()
@@ -957,7 +908,8 @@ impl Automation {
                 },
             );
         }
-        let argv: Vec<String> = std::iter::once(kind.clone()).chain(args.iter().cloned()).collect();
+        let program = notmux_terminal::agent_detect::interactive_executable(&kind).to_string();
+        let argv: Vec<String> = std::iter::once(program).chain(args.iter().cloned()).collect();
         let typed = interactive_launch_command(&argv, &[], &cwd)
             .ok_or_else(|| err(codes::UNSUPPORTED, "the launch cannot be typed into a shell"))
             .and_then(|command| {
@@ -969,8 +921,12 @@ impl Automation {
             self.lock().pending.remove(&pane);
             return Err(e);
         }
-        // Ready = the expected agent detected in this pane and idle.
-        let deadline = Instant::now() + Duration::from_millis(timeout);
+        // Ready = the expected agent detected in this pane and idle, not
+        // before notherdr's settle delay: a freshly detected agent reads as
+        // idle (the manifest fallback) before its UI takes input.
+        let started = Instant::now();
+        let settled_at = started + START_SETTLE;
+        let deadline = started + Duration::from_millis(timeout);
         let mut guard = self.lock();
         loop {
             if let Some(agent) = guard.agents.get(&pane)
@@ -980,12 +936,14 @@ impl Automation {
                     let dialog = agent.activity_detail.clone().unwrap_or_default();
                     return Err(err(codes::AGENT_NOT_READY, format!("{name} shows a startup dialog: {dialog}")));
                 }
-                if matches!(agent.status(), "idle" | "done") {
+                if matches!(agent.status(), "idle" | "done") && Instant::now() >= settled_at {
                     return Ok(serde_json::json!({ "agent": guard.view(&pane), "trust_writes": trust_writes }));
                 }
             }
-            let (g, alive) = self.wait_change(guard, Some(deadline));
+            let wake = if Instant::now() < settled_at { settled_at.min(deadline) } else { deadline };
+            let (g, _) = self.wait_change(guard, Some(wake));
             guard = g;
+            let alive = Instant::now() < deadline;
             if !alive {
                 guard.pending.remove(&pane);
                 return Err(err(codes::AGENT_NOT_READY, format!("{name} was not ready within {timeout} ms")));

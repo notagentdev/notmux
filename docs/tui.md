@@ -224,6 +224,10 @@ hide_tab_bar_when_single_tab = false    # accepted, ignored (no tab bar)
 tab_bar_position = "top"                # accepted, ignored (no tab bar)
 status_indicators = "dots"              # dots | symbols (◐ working, × blocked, ✓ done)
 show_agent_labels_on_pane_borders = false
+show_focused_border = false             # NotMux extra (the app's setting): frame the
+                                        # focused pane
+flash_panes = true                      # NotMux extra: a pane whose agent finished or
+                                        # needs input blinks its frame twice
 bell = false                            # NotMux extra: terminal bell on notifications
 
 [ui.toast]                              # notifications: an agent finished / needs input

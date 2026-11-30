@@ -77,11 +77,17 @@ pub enum Row {
     Project(Project),
 }
 
-/// Reads `workspace.json` when it changed.
+/// Reads `workspace.json` when it changed; the order of its top-level
+/// entries comes from the session server once a client set one.
 pub struct Projects {
     path: PathBuf,
     modified: Option<SystemTime>,
+    data: Option<WorkspaceData>,
+    /// The server's sidebar order.
+    order: Vec<String>,
     pub rows: Vec<Row>,
+    /// The top-level entries (project and folder ids) as shown.
+    pub top: Vec<String>,
 }
 
 fn terminal_ids(node: &LayoutNode, out: &mut Vec<String>) {
@@ -96,10 +102,26 @@ fn terminal_ids(node: &LayoutNode, out: &mut Vec<String>) {
     }
 }
 
-/// The sidebar rows of a workspace: `project_order` holds project and
-/// folder ids; a folder lists its projects; worktrees follow their main
-/// project; hidden projects are skipped like in the app.
-pub fn rows(data: &WorkspaceData) -> Vec<Row> {
+/// The top-level entries of a workspace (project and folder ids) in the
+/// server's `order`: folders and main projects, not worktrees.
+pub fn top_level(data: &WorkspaceData, order: &[String]) -> Vec<String> {
+    let shown: Vec<String> = data
+        .project_order
+        .iter()
+        .filter(|id| {
+            data.folders.iter().any(|f| &f.id == *id)
+                || data.projects.iter().any(|p| &p.id == *id && p.worktree_info.is_none())
+        })
+        .cloned()
+        .collect();
+    notmux_layout::shared::arrange(&shown, order)
+}
+
+/// The sidebar rows of a workspace: its top-level entries in the server's
+/// `order` (`project_order` holds project and folder ids); a folder lists
+/// its projects; worktrees follow their main project; hidden projects are
+/// skipped like in the app.
+pub fn rows(data: &WorkspaceData, order: &[String]) -> Vec<Row> {
     let find = |id: &str| data.projects.iter().find(|p| p.id == id);
     // A project and, under it, its worktrees.
     let add = |out: &mut Vec<Row>, id: &str, depth: u8| {
@@ -114,7 +136,7 @@ pub fn rows(data: &WorkspaceData) -> Vec<Row> {
         }
     };
     let mut out = Vec::new();
-    for id in &data.project_order {
+    for id in &top_level(data, order) {
         if let Some(folder) = data.folders.iter().find(|f| &f.id == id) {
             out.push(Row::Folder {
                 id: folder.id.clone(),
@@ -163,7 +185,10 @@ impl Projects {
         let mut projects = Self {
             path: config_dir.join("workspace.json"),
             modified: None,
+            data: None,
+            order: Vec::new(),
             rows: Vec::new(),
+            top: Vec::new(),
         };
         projects.refresh();
         projects
@@ -176,11 +201,27 @@ impl Projects {
             return false;
         }
         self.modified = modified;
-        let rows = std::fs::read_to_string(&self.path)
+        self.data = std::fs::read_to_string(&self.path)
             .ok()
-            .and_then(|text| serde_json::from_str::<WorkspaceData>(&text).ok())
-            .map(|data| rows(&data))
-            .unwrap_or_default();
+            .and_then(|text| serde_json::from_str::<WorkspaceData>(&text).ok());
+        self.arrange()
+    }
+
+    /// The server's sidebar order; `true` when the rows changed.
+    pub fn set_order(&mut self, order: Vec<String>) -> bool {
+        if order == self.order {
+            return false;
+        }
+        self.order = order;
+        self.arrange()
+    }
+
+    fn arrange(&mut self) -> bool {
+        let (rows, top) = match &self.data {
+            Some(data) => (rows(data, &self.order), top_level(data, &self.order)),
+            None => (Vec::new(), Vec::new()),
+        };
+        self.top = top;
         if rows == self.rows {
             return false;
         }
@@ -307,20 +348,33 @@ mod tests {
     #[test]
     fn rows_follow_the_app_sidebar_order() -> Result<(), String> {
         let data: WorkspaceData = serde_json::from_str(WORKSPACE).map_err(|e| e.to_string())?;
-        let rows = rows(&data);
-        let names: Vec<String> = rows
-            .iter()
-            .map(|r| match r {
-                Row::Folder { name, .. } => format!("folder {name}"),
-                Row::Project(p) => format!("{}{}", "  ".repeat(usize::from(p.depth)), p.name),
-            })
-            .collect();
-        assert_eq!(names, vec!["folder Work", "  docs", "app", "  app-feat"]);
+        let rows = rows(&data, &[]);
+        assert_eq!(names(&rows), vec!["folder Work", "  docs", "app", "  app-feat"]);
         let Some(Row::Project(app)) = rows.get(2) else {
             return Err("no app row".into());
         };
         assert_eq!(app.terminals, vec!["t1", "t2", "t3"]);
         assert_eq!(app.worktrees, 1);
+        Ok(())
+    }
+
+    fn names(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|r| match r {
+                Row::Folder { name, .. } => format!("folder {name}"),
+                Row::Project(p) => format!("{}{}", "  ".repeat(usize::from(p.depth)), p.name),
+            })
+            .collect()
+    }
+
+    /// The server's order arranges the top-level entries; worktrees and a
+    /// folder's projects move with their entry.
+    #[test]
+    fn the_server_order_arranges_the_top_level_entries() -> Result<(), String> {
+        let data: WorkspaceData = serde_json::from_str(WORKSPACE).map_err(|e| e.to_string())?;
+        let order = vec!["p1".to_string(), "f1".to_string()];
+        assert_eq!(top_level(&data, &order), order);
+        assert_eq!(names(&rows(&data, &order)), vec!["app", "  app-feat", "folder Work", "  docs"]);
         Ok(())
     }
 

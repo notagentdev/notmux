@@ -140,6 +140,67 @@ fn extract_osc_pointer(data: &[u8]) -> Option<String> {
     found
 }
 
+/// `ESC [ 2 J` (erase display).
+const ERASE_DISPLAY: &[u8] = b"\x1b[2J";
+
+/// Feed `data` to the emulator, erasing the display in place on
+/// `ESC [ 2 J` as herdr's Ghostty and xterm do. alacritty first pushes the
+/// screen into the history (`clear_viewport`), so `clear`
+/// (`ESC[3J ESC[H ESC[2J`) left the last screen in the history instead of
+/// emptying it.
+///
+/// Inside a synchronized update (`?2026`) the processor buffers the bytes,
+/// so the erase is left to alacritty there: done at once it would land
+/// before the buffered output.
+fn advance_erasing_in_place(processor: &mut Processor, term: &mut Term<ZedEventListener>, data: &[u8]) {
+    use alacritty_terminal::vte::ansi::Timeout as _;
+    let mut rest = data;
+    while let Some(at) = rest.windows(ERASE_DISPLAY.len()).position(|w| w == ERASE_DISPLAY) {
+        processor.advance(term, &rest[..at]);
+        let end = at + ERASE_DISPLAY.len();
+        if processor.sync_timeout().pending_timeout() {
+            processor.advance(term, ERASE_DISPLAY);
+        } else {
+            // `ESC [ J` ends any sequence the parser is in, as the erase
+            // would; the screen is blank right after anyway.
+            processor.advance(term, b"\x1b[J");
+            term.grid_mut().reset_region(..);
+            term.selection = None;
+        }
+        rest = &rest[end..];
+    }
+    processor.advance(term, rest);
+}
+
+/// The payload of the newest `OSC 9 ; 4 ; <state> ; <progress>` progress
+/// report in `data` (`4;1;-1`, `4;0;0`, …), as herdr hands it to its agent
+/// detection (`osc_progress` region).
+fn extract_osc_progress(data: &[u8]) -> Option<String> {
+    const START: &[u8] = b"\x1b]9;4";
+    let mut found = None;
+    let mut i = 0;
+    while let Some(offset) = data[i..].windows(START.len()).position(|w| w == START) {
+        let begin = i + offset + START.len() - 1;
+        let end = data[begin..]
+            .iter()
+            .position(|&b| b == 0x07 || b == 0x1b)
+            .map(|e| begin + e);
+        let Some(end) = end else {
+            break;
+        };
+        let payload = &data[begin..end];
+        // `4`, then `;`-separated numbers.
+        if payload.len() <= 32
+            && (payload.len() == 1 || payload.get(1) == Some(&b';'))
+            && payload.iter().all(|b| b.is_ascii_digit() || *b == b';' || *b == b'-')
+        {
+            found = Some(String::from_utf8_lossy(payload).into_owned());
+        }
+        i = end;
+    }
+    found
+}
+
 fn extract_osc_notifications(data: &[u8]) -> Vec<TerminalNotification> {
     let mut out = Vec::new();
     let bytes = data;
@@ -351,8 +412,22 @@ pub struct SelectionState {
     pub is_selecting: bool,
 }
 
+/// History and screen as text, for moving over them with the keyboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BufferText {
+    /// Buffer row of `lines[0]`: history rows are negative, 0 is the top
+    /// of the screen.
+    pub top: i32,
+    /// Rows of the screen (the last `screen` lines).
+    pub screen: usize,
+    /// One string per row, one character per cell.
+    pub lines: Vec<String>,
+    /// The cursor as buffer row and column.
+    pub cursor: (i32, usize),
+}
+
 /// A detected link in terminal content (URL or file path)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DetectedLink {
     pub line: i32,
     pub col: usize,
@@ -468,6 +543,8 @@ pub struct Terminal {
     /// The mouse pointer shape the program asked for with OSC 22 (a CSS
     /// cursor name); `None` for the default.
     mouse_pointer: Mutex<Option<String>>,
+    /// The newest OSC 9;4 progress payload (`4;1;-1`); empty when none.
+    osc_progress: Mutex<String>,
     /// True when an OSC-announced notification has not yet been forwarded to
     /// the OS notification system (drained via `take_unposted_notification`).
     notification_unposted: AtomicBool,
@@ -567,6 +644,7 @@ impl Terminal {
             has_bell,
             last_notification,
             mouse_pointer: Mutex::new(None),
+            osc_progress: Mutex::new(String::new()),
             notification_unposted: AtomicBool::new(false),
             notification_sticky: AtomicBool::new(false),
             agent: Mutex::new(AgentRuntime::default()),
@@ -618,6 +696,106 @@ impl Terminal {
 
         let bytes = self.capture_scrollback(max_lines, cwd);
         (bytes, stats)
+    }
+
+    /// The terminal's state as bytes that rebuild it in a fresh terminal of
+    /// the same size, for a server that takes over the terminal or restores
+    /// it after a restart (herdr's handoff: rendered history, input modes,
+    /// title). The program redraws its screen once it learns the new size.
+    ///
+    /// On the normal screen it holds up to `max_rows` rendered rows of
+    /// history and screen with the cursor column; on the alternate screen
+    /// no history (the full-screen program owns that screen and redraws
+    /// it), only the switch to it.
+    pub fn restorable_state(&self, max_rows: usize) -> Vec<u8> {
+        self.drain_pending_output();
+        let term = self.term.lock();
+        let mode = *term.mode();
+        let mut out = Vec::new();
+        if mode.contains(TermMode::ALT_SCREEN) {
+            out.extend_from_slice(b"\x1b[?1049h");
+        } else {
+            out.extend(history_to_unwrapped_ansi(&term, max_rows));
+            // The rendered rows end on the last row with text: blank rows
+            // down to the cursor (a program waiting below its output) and
+            // trailing blanks (the space after a prompt) are left out, so
+            // the cursor's row and column are set here.
+            let grid = term.grid();
+            let cols = grid.columns();
+            let cursor = grid.cursor.point;
+            let last_text = (0..grid.screen_lines() as i32)
+                .rev()
+                .find(|&row| (0..cols).any(|col| cell_has_text(&grid[Line(row)][Column(col)])));
+            let below = match last_text {
+                Some(row) => cursor.line.0 - row,
+                None => cursor.line.0,
+            };
+            for _ in 0..below.max(0) {
+                out.extend_from_slice(b"\r\n");
+            }
+            let column = cursor.column.0 + 1;
+            out.extend_from_slice(format!("\x1b[{column}G").as_bytes());
+        }
+        const PRIVATE_MODES: [(TermMode, u16); 10] = [
+            (TermMode::APP_CURSOR, 1),
+            (TermMode::MOUSE_REPORT_CLICK, 1000),
+            (TermMode::MOUSE_DRAG, 1002),
+            (TermMode::MOUSE_MOTION, 1003),
+            (TermMode::FOCUS_IN_OUT, 1004),
+            (TermMode::UTF8_MOUSE, 1005),
+            (TermMode::SGR_MOUSE, 1006),
+            (TermMode::ALTERNATE_SCROLL, 1007),
+            (TermMode::BRACKETED_PASTE, 2004),
+            (TermMode::ORIGIN, 6),
+        ];
+        for (flag, number) in PRIVATE_MODES {
+            if mode.contains(flag) {
+                out.extend_from_slice(format!("\x1b[?{number}h").as_bytes());
+            }
+        }
+        if !mode.contains(TermMode::SHOW_CURSOR) {
+            out.extend_from_slice(b"\x1b[?25l");
+        }
+        if !mode.contains(TermMode::LINE_WRAP) {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
+        if mode.contains(TermMode::APP_KEYPAD) {
+            out.extend_from_slice(b"\x1b=");
+        }
+        if mode.contains(TermMode::INSERT) {
+            out.extend_from_slice(b"\x1b[4h");
+        }
+        let keyboard = [
+            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+            (TermMode::REPORT_EVENT_TYPES, 2),
+            (TermMode::REPORT_ALTERNATE_KEYS, 4),
+            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+        ]
+        .iter()
+        .filter(|(flag, _)| mode.contains(*flag))
+        .fold(0u8, |bits, (_, bit)| bits | bit);
+        if keyboard != 0 {
+            out.extend_from_slice(format!("\x1b[>{keyboard}u").as_bytes());
+        }
+        let style = term.cursor_style();
+        drop(term);
+        let shape = match style.shape {
+            alacritty_terminal::vte::ansi::CursorShape::Underline => Some(3),
+            alacritty_terminal::vte::ansi::CursorShape::Beam => Some(5),
+            alacritty_terminal::vte::ansi::CursorShape::Block => Some(1),
+            _ => None,
+        };
+        if let Some(shape) = shape {
+            // DECSCUSR: odd numbers blink, the next even one is steady.
+            let number = if style.blinking { shape } else { shape + 1 };
+            out.extend_from_slice(format!("\x1b[{number} q").as_bytes());
+        }
+        if let Some(title) = self.title.lock().clone() {
+            let title: String = title.chars().filter(|c| !c.is_control()).collect();
+            out.extend_from_slice(format!("\x1b]2;{title}\x07").as_bytes());
+        }
+        out
     }
 
     /// Process output from PTY
@@ -747,13 +925,18 @@ impl Terminal {
         if let Some(shape) = extract_osc_pointer(&data) {
             *self.mouse_pointer.lock() = (!shape.is_empty() && shape != "default").then_some(shape);
         }
+        // The program's progress report (OSC 9;4), evidence for the agent
+        // detection.
+        if let Some(progress) = extract_osc_progress(&data) {
+            *self.osc_progress.lock() = progress;
+        }
         if suppress_replies {
             self.suppress_pty_responses.store(true, Ordering::Relaxed);
         }
         let mut term = self.term.lock();
         let mut processor = self.processor.lock();
 
-        processor.advance(&mut *term, &data);
+        advance_erasing_in_place(&mut processor, &mut term, &data);
         let is_alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         drop(processor);
         drop(term);
@@ -1218,6 +1401,17 @@ impl Terminal {
         self.last_notification.lock().clone()
     }
 
+    /// The newest OSC 9;4 progress payload (`4;1;-1`); empty when none.
+    pub fn osc_progress(&self) -> String {
+        self.osc_progress.lock().clone()
+    }
+
+    /// Forget the progress evidence (another agent took the terminal, as
+    /// herdr's `clear_agent_osc_state`).
+    pub fn clear_osc_progress(&self) {
+        self.osc_progress.lock().clear();
+    }
+
     /// The mouse pointer shape the program asked for (OSC 22, a CSS cursor
     /// name such as `pointer` or `ew-resize`); `None` for the default.
     pub fn mouse_pointer(&self) -> Option<String> {
@@ -1257,7 +1451,7 @@ impl Terminal {
         &self,
         before: Option<AgentState>,
         cause: &'static str,
-        rule: Option<&'static str>,
+        rule: Option<String>,
     ) {
         let after = self.agent_state();
         if before == after {
@@ -1348,7 +1542,7 @@ impl Terminal {
         state: Option<AgentState>,
         source: AgentStateSource,
         cause: &'static str,
-        rule: Option<&'static str>,
+        rule: Option<String>,
     ) -> bool {
         let state = match state {
             Some(AgentState::Done) => Some(AgentState::Idle),
@@ -1401,10 +1595,6 @@ impl Terminal {
             }
             other => other,
         }
-    }
-    /// Who last set the agent state.
-    pub fn agent_state_source(&self) -> Option<AgentStateSource> {
-        self.agent.lock().source
     }
     /// Identified agent kind (`claude`, `codex`, …), when known.
     pub fn agent_kind(&self) -> Option<String> {
@@ -2117,6 +2307,51 @@ impl Terminal {
     /// reproduces the current screen state including colors and attributes.
     pub fn render_snapshot(&self) -> Vec<u8> {
         self.with_content(grid_to_ansi)
+    }
+
+    /// The visible content as cells, as the session server sends it to its
+    /// clients: the viewport at the current scroll position, the selection
+    /// marked, cursor, modes and title.
+    pub fn surface(&self) -> crate::surface::Surface {
+        self.drain_pending_output();
+        let title = self.title.lock().clone();
+        term_surface(&self.term.lock(), title)
+    }
+
+    /// The cursor as absolute line (history included) and column, where
+    /// Kitty images are anchored.
+    pub fn cursor_absolute(&self) -> (i64, u16) {
+        self.with_content(|term| {
+            let grid = term.grid();
+            let point = grid.cursor.point;
+            (
+                i64::try_from(grid.history_size()).unwrap_or(0) + i64::from(point.line.0),
+                u16::try_from(point.column.0).unwrap_or(u16::MAX),
+            )
+        })
+    }
+
+    /// History and screen as text, one character per cell.
+    pub fn buffer_text(&self) -> BufferText {
+        self.with_content(|term| {
+            let grid = term.grid();
+            let history = grid.history_size() as i32;
+            let screen = grid.screen_lines();
+            let cols = grid.columns();
+            let lines = (-history..screen as i32)
+                .map(|line| {
+                    let row = &grid[Line(line)];
+                    (0..cols).map(|col| row[Column(col)].c).collect()
+                })
+                .collect();
+            let cursor = grid.cursor.point;
+            BufferText {
+                top: -history,
+                screen,
+                lines,
+                cursor: (cursor.line.0, cursor.column.0),
+            }
+        })
     }
 
     /// Scroll to a specific position (0 = bottom, positive = towards top)
@@ -2919,6 +3154,149 @@ fn named_color_sgr_code(color: &NamedColor, is_fg: bool) -> Option<u8> {
     }
 }
 
+fn surface_color(color: Color) -> crate::surface::SurfaceColor {
+    use crate::surface::SurfaceColor;
+    match color {
+        Color::Named(named) => SurfaceColor::Named(named as u16),
+        Color::Indexed(index) => SurfaceColor::Indexed(index),
+        Color::Spec(rgb) => SurfaceColor::Rgb(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+fn surface_flags(cell_flags: Flags) -> u16 {
+    use crate::surface::flags;
+    const MAP: [(Flags, u16); 15] = [
+        (Flags::INVERSE, flags::INVERSE),
+        (Flags::BOLD, flags::BOLD),
+        (Flags::ITALIC, flags::ITALIC),
+        (Flags::UNDERLINE, flags::UNDERLINE),
+        (Flags::WRAPLINE, flags::WRAPLINE),
+        (Flags::WIDE_CHAR, flags::WIDE_CHAR),
+        (Flags::WIDE_CHAR_SPACER, flags::WIDE_CHAR_SPACER),
+        (Flags::DIM, flags::DIM),
+        (Flags::HIDDEN, flags::HIDDEN),
+        (Flags::STRIKEOUT, flags::STRIKEOUT),
+        (Flags::LEADING_WIDE_CHAR_SPACER, flags::LEADING_WIDE_CHAR_SPACER),
+        (Flags::DOUBLE_UNDERLINE, flags::DOUBLE_UNDERLINE),
+        (Flags::UNDERCURL, flags::UNDERCURL),
+        (Flags::DOTTED_UNDERLINE, flags::DOTTED_UNDERLINE),
+        (Flags::DASHED_UNDERLINE, flags::DASHED_UNDERLINE),
+    ];
+    MAP.iter()
+        .filter(|(from, _)| cell_flags.contains(*from))
+        .fold(0, |bits, (_, to)| bits | to)
+}
+
+fn surface_modes(mode: TermMode) -> crate::surface::SurfaceModes {
+    use crate::surface::MouseMode;
+    let mouse = if mode.contains(TermMode::MOUSE_MOTION) {
+        MouseMode::Motion
+    } else if mode.contains(TermMode::MOUSE_DRAG) {
+        MouseMode::Drag
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        MouseMode::Click
+    } else {
+        MouseMode::Off
+    };
+    crate::surface::SurfaceModes {
+        alt_screen: mode.contains(TermMode::ALT_SCREEN),
+        app_cursor: mode.contains(TermMode::APP_CURSOR),
+        app_keypad: mode.contains(TermMode::APP_KEYPAD),
+        bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+        mouse,
+        sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+        focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
+        alternate_scroll: mode.contains(TermMode::ALTERNATE_SCROLL),
+    }
+}
+
+/// The viewport of `term` (at its scroll position) as a surface.
+fn term_surface<L: EventListener>(term: &Term<L>, title: Option<String>) -> crate::surface::Surface {
+    use crate::surface::{CursorShape, Surface, SurfaceCell, SurfaceCursor, SurfaceScroll, flags};
+    use alacritty_terminal::vte::ansi::CursorShape as TermCursorShape;
+
+    let grid = term.grid();
+    let rows = grid.screen_lines();
+    let cols = grid.columns();
+    let offset = grid.display_offset();
+    let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
+    let mut links: Vec<String> = Vec::new();
+    let mut cells = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        let line = Line(row as i32 - offset as i32);
+        for col in 0..cols {
+            let point = Point::new(line, Column(col));
+            let cell = &grid[point];
+            let mut text = String::new();
+            if cell.c != ' ' || cell.zerowidth().is_some() {
+                text.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    text.extend(extra);
+                }
+            }
+            let mut bits = surface_flags(cell.flags);
+            if selection.is_some_and(|range| range.contains(point)) {
+                bits |= flags::SELECTED;
+            }
+            let link = cell.hyperlink().map(|link| {
+                let uri = link.uri();
+                match links.iter().position(|known| known == uri) {
+                    Some(index) => index as u32,
+                    None => {
+                        links.push(uri.to_string());
+                        (links.len() - 1) as u32
+                    }
+                }
+            });
+            cells.push(SurfaceCell {
+                text,
+                fg: surface_color(cell.fg),
+                bg: surface_color(cell.bg),
+                underline: cell.underline_color().map(surface_color),
+                flags: bits,
+                link,
+            });
+        }
+    }
+
+    let style = term.cursor_style();
+    let (shape, shown) = match style.shape {
+        TermCursorShape::Block => (CursorShape::Block, true),
+        TermCursorShape::Underline => (CursorShape::Underline, true),
+        TermCursorShape::Beam => (CursorShape::Beam, true),
+        TermCursorShape::HollowBlock => (CursorShape::HollowBlock, true),
+        TermCursorShape::Hidden => (CursorShape::Block, false),
+    };
+    let mut point = grid.cursor.point;
+    if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
+        point.column -= 1;
+    }
+    let cursor_row = point.line.0 + offset as i32;
+    let cursor = (0..rows as i32).contains(&cursor_row).then(|| SurfaceCursor {
+        col: point.column.0 as u16,
+        row: cursor_row as u16,
+        shape,
+        blinking: style.blinking,
+        visible: shown && term.mode().contains(TermMode::SHOW_CURSOR),
+    });
+
+    Surface {
+        cols: cols as u16,
+        rows: rows as u16,
+        cells,
+        cursor,
+        modes: surface_modes(*term.mode()),
+        title,
+        scroll: SurfaceScroll {
+            offset: offset as u32,
+            history: grid.history_size() as u32,
+        },
+        links,
+        // The session server adds its Kitty graphics.
+        graphics: Default::default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3006,6 +3384,9 @@ mod tests {
     #[test]
     fn osc9_progress_reports_are_not_notifications() {
         // ConEmu / Windows Terminal progress: OSC 9;4;<state>;<pct>
+        assert_eq!(extract_osc_progress(b"\x1b]9;4;1;-1\x07ab\x1b]9;4;0;0\x1b\\"), Some("4;0;0".into()));
+        assert_eq!(extract_osc_progress(b"\x1b]9;4\x07"), Some("4".into()));
+        assert_eq!(extract_osc_progress(b"\x1b]9;42 tests passed\x07"), None);
         assert!(extract_osc_notifications(b"\x1b]9;4;0;\x07").is_empty());
         assert!(extract_osc_notifications(b"\x1b]9;4;3;50\x1b\\").is_empty());
         assert!(extract_osc_notifications(b"\x1b]9;4\x07").is_empty());
@@ -3277,6 +3658,36 @@ mod tests {
         );
     }
 
+    fn numbered_lines(terminal: &Terminal, count: usize) {
+        let text: String = (1..=count).map(|n| format!("{n}\r\n")).collect();
+        terminal.process_output(text.as_bytes());
+    }
+
+    /// As herdr's Ghostty: `clear` (`ESC[3J ESC[H ESC[2J`) leaves no
+    /// history, and `ESC[2J` erases the screen without pushing it into the
+    /// history.
+    #[test]
+    fn clear_empties_the_history_and_erase_display_does_not_fill_it() {
+        let terminal = sized_terminal(20, 5);
+        numbered_lines(&terminal, 30);
+        assert!(terminal.surface().scroll.history > 0);
+        terminal.process_output(b"\x1b[3J\x1b[H\x1b[2J$ ");
+        let surface = terminal.surface();
+        assert_eq!(surface.scroll.history, 0);
+        assert_eq!(surface.row_text(0).trim_end(), "$");
+        assert!((1..5).all(|row| surface.row_text(row).trim().is_empty()));
+
+        numbered_lines(&terminal, 3);
+        let before = terminal.surface().scroll.history;
+        terminal.process_output(b"\x1b[H\x1b[2J");
+        assert_eq!(terminal.surface().scroll.history, before);
+        assert!((0..5).all(|row| terminal.surface().row_text(row).trim().is_empty()));
+
+        // A sequence split around the erase keeps the parser in step.
+        terminal.process_output(b"\x1b]0;title\x07a\x1b[2Jb");
+        assert_eq!(terminal.surface().row_text(0).trim(), "b");
+    }
+
     fn sized_terminal(cols: u16, rows: u16) -> Terminal {
         Terminal::new(
             "t".into(),
@@ -3288,6 +3699,96 @@ mod tests {
             Arc::new(NullTransport),
             String::new(),
         )
+    }
+
+    #[test]
+    fn surface_holds_cells_colors_cursor_and_title() -> Result<(), String> {
+        use crate::surface::{CursorShape, SurfaceColor, flags};
+        let terminal = sized_terminal(10, 3);
+        terminal.process_output(b"\x1b]0;build\x07\x1b[1;31mred\x1b[0m e\xcc\x81\r\n\x1b[4 q>");
+        let surface = terminal.surface();
+        assert_eq!((surface.cols, surface.rows), (10, 3));
+        assert_eq!(surface.row_text(0), "red e\u{301}");
+        let red = surface.cell(0, 0).ok_or("no cell")?;
+        assert_eq!(red.fg, SurfaceColor::Named(1));
+        assert!(red.has(flags::BOLD));
+        let plain = surface.cell(0, 4).ok_or("no cell")?;
+        assert_eq!(plain.fg, SurfaceColor::FOREGROUND);
+        assert_eq!(plain.text, "e\u{301}");
+        let cursor = surface.cursor.ok_or("no cursor")?;
+        assert_eq!((cursor.col, cursor.row, cursor.shape), (1, 1, CursorShape::Underline));
+        assert_eq!(surface.title.as_deref(), Some("build"));
+        Ok(())
+    }
+
+    #[test]
+    fn surface_follows_the_scroll_position_and_marks_the_selection() -> Result<(), String> {
+        use crate::surface::flags;
+        let terminal = sized_terminal(8, 2);
+        terminal.process_output(b"one\r\ntwo\r\nthree\r\nfour");
+        terminal.scroll(1);
+        let surface = terminal.surface();
+        assert_eq!(surface.row_text(0), "two");
+        assert_eq!(surface.row_text(1), "three");
+        assert_eq!((surface.scroll.offset, surface.scroll.history), (1, 2));
+        // The cursor sits on the bottom row, scrolled out of view.
+        assert_eq!(surface.cursor, None);
+
+        terminal.scroll_to_bottom();
+        terminal.start_selection(0, 1, Side::Left);
+        terminal.update_selection(1, 1, Side::Right);
+        let surface = terminal.surface();
+        let selected: Vec<bool> = surface.row(1).iter().map(|c| c.has(flags::SELECTED)).collect();
+        assert_eq!(&selected[..3], &[true, true, false]);
+        assert!(!surface.cell(0, 0).ok_or("no cell")?.has(flags::SELECTED));
+        Ok(())
+    }
+
+    #[test]
+    fn restorable_state_rebuilds_screen_cursor_and_modes() {
+        let original = sized_terminal(20, 4);
+        original.process_output(
+            b"\x1b]2;work\x07\x1b[32mok\x1b[0m done\r\nline two that wraps over\r\n$ \x1b[?2004h\x1b[?1h\x1b[5 q",
+        );
+        let rebuilt = sized_terminal(20, 4);
+        rebuilt.process_replayed_output(&original.restorable_state(1000));
+        assert_eq!(rebuilt.surface(), original.surface());
+    }
+
+    #[test]
+    fn restorable_state_keeps_the_cursor_on_a_blank_row_below_the_text() {
+        // `echo saved; exec cat`: cat waits on the row below its output.
+        let original = sized_terminal(20, 4);
+        original.process_output(b"saved\r\n");
+        let rebuilt = sized_terminal(20, 4);
+        rebuilt.process_replayed_output(&original.restorable_state(1000));
+        assert_eq!(rebuilt.surface().cursor, original.surface().cursor);
+        rebuilt.process_output(b"next");
+        assert_eq!(rebuilt.surface().row_text(0), "saved");
+        assert_eq!(rebuilt.surface().row_text(1), "next");
+    }
+
+    #[test]
+    fn restorable_state_on_the_alternate_screen_only_switches_to_it() {
+        let original = sized_terminal(20, 4);
+        original.process_output(b"shell\r\n\x1b[?1049h\x1b[Hfull screen\x1b[?1002h");
+        let state = original.restorable_state(1000);
+        assert!(!String::from_utf8_lossy(&state).contains("full screen"));
+        let rebuilt = sized_terminal(20, 4);
+        rebuilt.process_replayed_output(&state);
+        let modes = rebuilt.surface().modes;
+        assert!(modes.alt_screen);
+        assert_eq!(modes.mouse, crate::surface::MouseMode::Drag);
+    }
+
+    #[test]
+    fn surface_reports_the_modes_a_client_routes_input_by() {
+        use crate::surface::MouseMode;
+        let terminal = sized_terminal(8, 2);
+        terminal.process_output(b"\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h");
+        let modes = terminal.surface().modes;
+        assert!(modes.alt_screen && modes.app_cursor && modes.bracketed_paste && modes.sgr_mouse);
+        assert_eq!(modes.mouse, MouseMode::Drag);
     }
 
     /// The bug behind the restore artifacts: zsh's PROMPT_SP padding and its

@@ -12,7 +12,6 @@ notmux-state = { path = "../notmux-state" }
 notmux-layout = { path = "../notmux-layout" }
 notmux-git = { path = "../notmux-git" }
 notagent_theme = { path = "../notagent-theme" }
-alacritty_terminal = "0.25"
 ratatui = "0.30"
 anyhow = "1.0"
 log = "0.4"

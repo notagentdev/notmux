@@ -14,9 +14,13 @@
 #[cfg(unix)]
 use super::handoff::{self, HandoffHeader, HandoffTerminal};
 use super::protocol::{
-    ClientMessage, Frame, MAX_FRAME_LEN, PROTOCOL_VERSION, Reply, ServerMessage, SpawnSpec,
-    TermSize, TerminalInfo, decode_control, encode_control, encode_data, read_frame,
+    CellSide, ClientMessage, Frame, MAX_FRAME_LEN, PROTOCOL_VERSION, QueryAnswer, Reply,
+    SelectKind, ServerMessage, SpawnSpec, SurfaceFrame, SurfaceUpdate, TermSize, TerminalInfo,
+    TerminalOp, TerminalQuery, decode_control, encode_control, encode_data, encode_surface,
+    read_frame,
 };
+use crate::surface::Surface;
+use alacritty_terminal::index::Side;
 use super::pty::{Freeze, HostPty, PtyEvent};
 use super::state::{SavedState, SavedTerminal, StateFiles};
 use super::transport::{Listener, Stream, tokens_match};
@@ -38,7 +42,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -241,11 +245,6 @@ impl Replay {
         self.trim();
     }
 
-    /// Everything buffered, with its start offset (for handoff and disk).
-    fn raw(&self) -> (u64, Vec<u8>) {
-        (self.start, self.bytes.iter().copied().collect())
-    }
-
     /// What a client attaching with `from` needs, and the offset it starts
     /// at. A client that already has a still-buffered prefix gets exactly
     /// the rest; otherwise it gets the whole buffer, which after trimming
@@ -271,11 +270,47 @@ impl Replay {
     }
 }
 
-/// The server's emulator never answers queries; the clients' emulators do.
-struct SilentTransport;
+/// PTY reads (up to 64 KiB each) waiting for the emulator, for all
+/// terminals together.
+const PTY_EVENT_QUEUE: usize = 64;
 
-impl TerminalTransport for SilentTransport {
-    fn send_input(&self, _terminal_id: &str, _data: &[u8]) {}
+/// Rows of history kept when a terminal is handed to a new server or saved
+/// to be restored after a restart.
+const RESTORE_ROWS: usize = 10_000;
+
+/// Resets what `Terminal::restorable_state` restores to a terminal's
+/// defaults: no mouse reporting or other input modes, a visible steady
+/// block cursor, wrapping on. (Leaving the alternate screen is separate:
+/// `ESC[?1049l` also restores the saved cursor, so on the normal screen it
+/// would put the next program's output over the restored history.)
+const DEFAULT_MODES: &[u8] = b"\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\
+\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1007l\x1b[?2004l\x1b[?6l\x1b[?25h\x1b[?7h\x1b>\x1b[4l\
+\x1b[<u\x1b[0 q";
+
+/// Shortest time between two surfaces of a terminal: output is coalesced
+/// into at most this many updates per second for every viewer.
+const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+
+/// The server's emulator writes to the terminal's program through this
+/// while it runs: its answers to the program's queries and the clients'
+/// operations (keys, paste, mouse).
+#[derive(Default)]
+struct PtyInput {
+    sender: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+}
+
+impl PtyInput {
+    fn connect(&self, sender: Option<mpsc::Sender<Vec<u8>>>) {
+        *self.sender.lock() = sender;
+    }
+}
+
+impl TerminalTransport for PtyInput {
+    fn send_input(&self, _terminal_id: &str, data: &[u8]) {
+        if let Some(sender) = self.sender.lock().as_ref() {
+            let _ = sender.send(data.to_vec());
+        }
+    }
     fn resize(&self, _terminal_id: &str, _cols: u16, _rows: u16) {}
     fn uses_mouse_backend(&self) -> bool {
         false
@@ -296,9 +331,33 @@ struct Entry {
     cwd: Option<String>,
     argv: Vec<String>,
     replay: Replay,
-    /// The server's own view of the screen.
+    /// The terminal: the emulator every client's view comes from.
     screen: Terminal,
+    input: Arc<PtyInput>,
+    /// Clients with an emulator of their own that get the raw output
+    /// (`Attach`).
     subscribers: HashSet<u64>,
+    /// Clients that show the server's surface (`Subscribe`).
+    viewers: HashSet<u64>,
+    /// Viewers that skipped a surface while busy; they get the complete
+    /// one next.
+    stale_viewers: HashSet<u64>,
+    /// The surface the viewers have, and its revision.
+    surface: Option<Surface>,
+    surface_revision: u64,
+    /// The screen changed since `surface` was made.
+    surface_dirty: bool,
+    /// Kitty graphics the program placed.
+    graphics: crate::kitty_graphics::Graphics,
+    /// The state the agent's hooks reported (`SetAgentState`).
+    reported_agent_state: Option<String>,
+    /// The agent kind and the state last read off the screen; a rule that
+    /// says to keep the state (herdr's `skip_state_update`) keeps this one.
+    screen_agent_state: Option<(String, String)>,
+    /// The agent kind the last listing found in front. A hook may report
+    /// before the agent is seen (it starts right then); only an agent seen
+    /// and gone ends what its hooks reported.
+    listed_agent: Option<String>,
     /// Clients that attached and have not sent a size yet. Their first
     /// resize always reaches the program, so full-screen programs redraw
     /// for the new client even when the size did not change.
@@ -313,6 +372,7 @@ struct Entry {
 
 impl Entry {
     fn new(terminal_id: &str, size: TermSize, seq: u64) -> Self {
+        let input = Arc::new(PtyInput::default());
         let screen = Terminal::new(
             terminal_id.to_string(),
             TerminalSize {
@@ -320,7 +380,7 @@ impl Entry {
                 rows: size.rows.max(1),
                 ..TerminalSize::default()
             },
-            Arc::new(SilentTransport),
+            input.clone(),
             String::new(),
         );
         Self {
@@ -336,7 +396,17 @@ impl Entry {
             argv: Vec::new(),
             replay: Replay::new(),
             screen,
+            input,
             subscribers: HashSet::new(),
+            viewers: HashSet::new(),
+            stale_viewers: HashSet::new(),
+            surface: None,
+            surface_revision: 0,
+            surface_dirty: false,
+            graphics: crate::kitty_graphics::Graphics::default(),
+            reported_agent_state: None,
+            screen_agent_state: None,
+            listed_agent: None,
             needs_redraw: HashSet::new(),
             seq,
             persisted_offset: 0,
@@ -352,7 +422,7 @@ impl Entry {
             exited: self.exited,
             exit_code: self.exit_code,
             size: self.size,
-            clients: u32::try_from(self.subscribers.len()).unwrap_or(u32::MAX),
+            clients: u32::try_from(self.subscribers.len() + self.viewers.len()).unwrap_or(u32::MAX),
             command: self.command.clone(),
             cwd: self.cwd.clone(),
             foreground: None,
@@ -377,11 +447,64 @@ impl Entry {
         }
         lines
     }
+
+    /// The surface for the viewers: the emulator's with the graphics.
+    fn make_surface(&self) -> Surface {
+        let mut surface = self.screen.surface();
+        let mut images: Vec<u32> = self.graphics.images.keys().copied().collect();
+        images.sort_unstable();
+        surface.graphics = crate::surface::SurfaceGraphics {
+            top: i64::from(surface.scroll.history) - i64::from(surface.scroll.offset),
+            placements: self.graphics.placements.clone(),
+            images,
+        };
+        surface
+    }
+
+    /// Feed the program's output to the emulator, taking Kitty graphics
+    /// commands out. `answer`: the emulator answers queries in it. Returns
+    /// the ids of images the output transmitted.
+    fn feed(&mut self, bytes: &[u8], answer: bool, cell: (u32, u32)) -> Vec<u32> {
+        let process = |screen: &Terminal, data: &[u8]| {
+            if answer {
+                screen.process_output(data);
+            } else {
+                screen.process_replayed_output(data);
+            }
+        };
+        let mut transmitted = Vec::new();
+        for piece in self.graphics.splitter.split(bytes) {
+            match piece {
+                crate::kitty_graphics::Piece::Bytes(data) => process(&self.screen, &data),
+                crate::kitty_graphics::Piece::Command(keys, payload) => {
+                    let cursor = self.screen.cursor_absolute();
+                    let effect = self.graphics.apply(keys, payload, cursor, cell, true);
+                    if let Some((cols, rows)) = effect.advance {
+                        // Kitty moves the cursor past the image.
+                        let mut moves = "\n".repeat(usize::from(rows.saturating_sub(1)));
+                        moves.push_str(&format!("\x1b[{cols}C"));
+                        self.screen.process_replayed_output(moves.as_bytes());
+                    }
+                    transmitted.extend(effect.transmitted);
+                }
+            }
+        }
+        transmitted
+    }
 }
 
 struct ClientHandle {
     tx: SyncSender<Vec<u8>>,
+    /// Frames queued for the client and not yet written to its socket.
+    in_flight: Arc<AtomicUsize>,
 }
+
+/// A viewer with more frames than this not yet written gets no further
+/// surfaces until it caught up, then the complete current one: the screen
+/// is state, so a slow client skips stale screens instead of queueing
+/// them (herdr: "stop queuing stale screens for clients that stop
+/// reading").
+const SURFACES_IN_FLIGHT: usize = 4;
 
 #[derive(Default)]
 struct HostState {
@@ -392,7 +515,12 @@ struct HostState {
     layouts: BTreeMap<String, String>,
     /// The manifest on disk is out of date.
     dirty: bool,
+    /// Cell size in pixels the last client reported (Kitty images).
+    cell: Option<(u32, u32)>,
 }
+
+/// Cell size assumed until a client reports one.
+const DEFAULT_CELL: (u32, u32) = (8, 16);
 
 impl HostState {
     /// Queue frames for one client. A client whose queue stays full is
@@ -407,7 +535,10 @@ impl HostState {
             let deadline = Instant::now() + SLOW_CLIENT_GRACE;
             loop {
                 match handle.tx.try_send(frame) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        handle.in_flight.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     // A busy client gets a moment to catch up (this applies
                     // backpressure to the PTYs, as an in-process PTY would).
                     Err(TrySendError::Full(back)) if Instant::now() < deadline => {
@@ -442,6 +573,24 @@ impl HostState {
         }
     }
 
+    /// A message about a terminal for everyone who shows it, raw subscribers
+    /// and viewers.
+    fn notify(&mut self, terminal_id: &str, message: &ServerMessage, except: Option<u64>) {
+        let Some(entry) = self.terminals.get(terminal_id) else {
+            return;
+        };
+        let targets: Vec<u64> = entry
+            .subscribers
+            .union(&entry.viewers)
+            .copied()
+            .filter(|c| Some(*c) != except)
+            .collect();
+        for client in targets {
+            self.send_message(client, message);
+        }
+    }
+
+    /// Raw output frames for the raw subscribers.
     fn broadcast(&mut self, terminal_id: &str, frames: &[Vec<u8>], except: Option<u64>) {
         let Some(entry) = self.terminals.get(terminal_id) else {
             return;
@@ -461,7 +610,140 @@ impl HostState {
         self.clients.remove(&client);
         for entry in self.terminals.values_mut() {
             entry.subscribers.remove(&client);
+            entry.viewers.remove(&client);
+            entry.stale_viewers.remove(&client);
             entry.needs_redraw.remove(&client);
+        }
+    }
+
+    /// Send the viewers of a terminal what changed on its screen since
+    /// their surface. Nothing is sent when nothing changed.
+    /// Frames queued for a client and not yet written.
+    fn in_flight(&self, client: u64) -> usize {
+        self.clients
+            .get(&client)
+            .map_or(0, |c| c.in_flight.load(Ordering::Relaxed))
+    }
+
+    /// Send the viewers of a terminal what changed on its screen since
+    /// their surface; nothing when nothing changed. A viewer still busy
+    /// with earlier frames skips this one and gets the complete surface
+    /// once it caught up. `true` while such a viewer waits.
+    fn publish_surface(&mut self, terminal_id: &str) -> bool {
+        let Some(entry) = self.terminals.get_mut(terminal_id) else {
+            return false;
+        };
+        entry.surface_dirty = false;
+        if entry.viewers.is_empty() {
+            // Made afresh for the next viewer.
+            entry.surface = None;
+            entry.stale_viewers.clear();
+            return false;
+        }
+        let next = entry.make_surface();
+        let update = match &entry.surface {
+            Some(previous) => match previous.diff(&next) {
+                Some(patch) => Some(SurfaceUpdate::Patch(patch)),
+                None if previous.cols == next.cols && previous.rows == next.rows => None,
+                None => Some(SurfaceUpdate::Full(next.clone())),
+            },
+            None => Some(SurfaceUpdate::Full(next.clone())),
+        };
+        if update.is_some() {
+            entry.surface_revision += 1;
+            entry.surface = Some(next);
+        }
+        let revision = entry.surface_revision;
+        let encode = |update: SurfaceUpdate| {
+            encode_surface(&SurfaceFrame {
+                terminal_id: terminal_id.to_string(),
+                revision,
+                update,
+            })
+            .map_err(|e| log::error!("server: cannot encode the surface of {terminal_id}: {e}"))
+            .ok()
+        };
+        let changed = update.and_then(encode);
+        let viewers: Vec<u64> = entry.viewers.iter().copied().collect();
+        let mut full: Option<Option<Vec<u8>>> = None;
+        let mut sends: Vec<(u64, Vec<u8>)> = Vec::new();
+        for client in viewers {
+            let busy = self.in_flight(client) > SURFACES_IN_FLIGHT;
+            let Some(entry) = self.terminals.get_mut(terminal_id) else {
+                return false;
+            };
+            if busy {
+                if changed.is_some() {
+                    entry.stale_viewers.insert(client);
+                }
+                continue;
+            }
+            if entry.stale_viewers.remove(&client) {
+                let bytes = full.get_or_insert_with(|| {
+                    entry.surface.clone().and_then(|s| encode(SurfaceUpdate::Full(s)))
+                });
+                if let Some(bytes) = bytes {
+                    sends.push((client, bytes.clone()));
+                }
+            } else if let Some(bytes) = &changed {
+                sends.push((client, bytes.clone()));
+            }
+        }
+        for (client, bytes) in sends {
+            self.send(client, vec![bytes]);
+        }
+        self.terminals
+            .get(terminal_id)
+            .is_some_and(|e| !e.stale_viewers.is_empty())
+    }
+
+    /// Make `client` a viewer of a terminal: the other viewers are brought
+    /// up to date first, then `client` gets the complete surface.
+    fn add_viewer(&mut self, terminal_id: &str, client: u64) {
+        self.publish_surface(terminal_id);
+        let Some(entry) = self.terminals.get(terminal_id) else {
+            return;
+        };
+        // The images first, so the surface's placements find them.
+        let images: Vec<ServerMessage> = entry
+            .graphics
+            .images
+            .iter()
+            .map(|(id, image)| ServerMessage::Image {
+                terminal_id: terminal_id.to_string(),
+                id: *id,
+                image: image.clone(),
+            })
+            .collect();
+        for message in &images {
+            self.send_message(client, message);
+        }
+        let Some(entry) = self.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        let surface = match &entry.surface {
+            Some(surface) => surface.clone(),
+            None => {
+                let surface = entry.make_surface();
+                entry.surface_revision += 1;
+                entry.surface = Some(surface.clone());
+                surface
+            }
+        };
+        if entry.is_live() {
+            entry.viewers.insert(client);
+        } else if entry.viewers.is_empty() {
+            // Nobody keeps an exited terminal's surface up to date.
+            entry.surface = None;
+        }
+        let frame = SurfaceFrame {
+            terminal_id: terminal_id.to_string(),
+            revision: entry.surface_revision,
+            update: SurfaceUpdate::Full(surface),
+        };
+        match encode_surface(&frame) {
+            Ok(bytes) => self.send(client, vec![bytes]),
+            Err(e) => log::error!("server: cannot encode the surface of {terminal_id}: {e}"),
         }
     }
 
@@ -514,7 +796,9 @@ impl HostState {
 
 struct Host {
     state: Mutex<HostState>,
-    events: mpsc::Sender<PtyEvent>,
+    events: mpsc::SyncSender<PtyEvent>,
+    /// Wakes the surface thread; holds at most one pending wake-up.
+    surface_wake: SyncSender<()>,
     freeze: Arc<Freeze>,
     version: String,
     socket: PathBuf,
@@ -532,6 +816,16 @@ struct Host {
 }
 
 impl Host {
+    /// A terminal's screen changed: its viewers get a new surface with the
+    /// next frame.
+    fn screen_changed(&self, entry: &mut Entry) {
+        if entry.viewers.is_empty() || entry.surface_dirty {
+            return;
+        }
+        entry.surface_dirty = true;
+        let _ = self.surface_wake.try_send(());
+    }
+
     /// Tell the extension a terminal ended, off the caller's thread (which
     /// may hold the state lock).
     fn report_exit(&self, terminal_id: &str, exit_code: Option<u32>) {
@@ -670,6 +964,12 @@ fn start_host(
         let mut entry = Entry::new(&t.terminal_id, size, t.seq);
         let bytes = files.load_replay(&t.terminal_id);
         entry.screen.process_replayed_output(&bytes);
+        // The program that set the saved modes is gone; the one started
+        // when the terminal is restored begins with the defaults.
+        if entry.screen.is_alt_screen() {
+            entry.screen.process_replayed_output(b"\x1b[?1049l");
+        }
+        entry.screen.process_replayed_output(DEFAULT_MODES);
         entry.replay = Replay::restore(t.offset.saturating_sub(bytes.len() as u64), bytes);
         entry.persisted_offset = t.offset;
         entry.exited = true;
@@ -684,10 +984,14 @@ fn start_host(
         log::info!("server: {} restorable terminals from disk", state.terminals.len());
     }
 
-    let (events, events_rx) = mpsc::channel();
+    // Bounded: a program that writes faster than the emulator reads waits
+    // (as in any terminal) instead of the backlog growing without end.
+    let (events, events_rx) = mpsc::sync_channel(PTY_EVENT_QUEUE);
+    let (surface_wake, surface_wake_rx) = sync_channel(1);
     let host = Arc::new(Host {
         state: Mutex::new(state),
         events,
+        surface_wake,
         freeze: Arc::new(Freeze::default()),
         version,
         socket,
@@ -706,7 +1010,41 @@ fn start_host(
     std::thread::Builder::new()
         .name("server-pty-events".into())
         .spawn(move || pump_pty_events(pump_host, events_rx))?;
+    let surface_host = Arc::downgrade(&host);
+    std::thread::Builder::new()
+        .name("server-surfaces".into())
+        .spawn(move || publish_surfaces(surface_host, surface_wake_rx))?;
     Ok(host)
+}
+
+/// Send the viewers of every changed terminal its new surface, at most once
+/// per [`FRAME_INTERVAL`]; output in between is coalesced. Sleeps while
+/// nothing changes.
+fn publish_surfaces(host: std::sync::Weak<Host>, wake: Receiver<()>) {
+    while wake.recv().is_ok() {
+        std::thread::sleep(FRAME_INTERVAL);
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+        let mut state = host.state.lock();
+        let dirty: Vec<String> = state
+            .terminals
+            .iter()
+            .filter(|(_, e)| e.surface_dirty || !e.stale_viewers.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut waiting = false;
+        for terminal_id in dirty {
+            waiting |= state.publish_surface(&terminal_id);
+        }
+        drop(state);
+        if waiting {
+            // A busy viewer gets the complete surface once it caught up:
+            // look again shortly, also when nothing changes meanwhile.
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = host.surface_wake.try_send(());
+        }
+    }
 }
 
 fn accept_loop(host: Arc<Host>, listener: Listener) {
@@ -758,8 +1096,34 @@ fn pump_pty_events(host: Arc<Host>, events: Receiver<PtyEvent>) {
                     continue;
                 };
                 entry.replay.push(&bytes);
-                entry.screen.process_output(&bytes);
-                if entry.subscribers.is_empty() {
+                // The server's emulator answers the program's queries,
+                // unless a client with its own emulator answers them (two
+                // answers would reach the program as input).
+                let answer = entry.subscribers.is_empty();
+                let cell = state.cell.unwrap_or(DEFAULT_CELL);
+                let Some(entry) = state.terminals.get_mut(&terminal_id) else {
+                    continue;
+                };
+                let transmitted = entry.feed(&bytes, answer, cell);
+                host.screen_changed(entry);
+                let images: Vec<ServerMessage> = transmitted
+                    .into_iter()
+                    .filter_map(|id| {
+                        entry.graphics.images.get(&id).map(|image| ServerMessage::Image {
+                            terminal_id: terminal_id.clone(),
+                            id,
+                            image: image.clone(),
+                        })
+                    })
+                    .collect();
+                let viewers: Vec<u64> = entry.viewers.iter().copied().collect();
+                let raw = !entry.subscribers.is_empty();
+                for message in &images {
+                    for client in &viewers {
+                        state.send_message(*client, message);
+                    }
+                }
+                if !raw {
                     continue;
                 }
                 match encode_data(&terminal_id, &bytes) {
@@ -779,6 +1143,7 @@ fn pump_pty_events(host: Arc<Host>, events: Receiver<PtyEvent>) {
                     continue;
                 }
                 entry.pty = None;
+                entry.input.connect(None);
                 entry.exited = true;
                 entry.exit_code = exit_code;
                 if host.stopping.load(Ordering::SeqCst) {
@@ -798,8 +1163,13 @@ fn pump_pty_events(host: Arc<Host>, events: Receiver<PtyEvent>) {
                     terminal_id: terminal_id.clone(),
                     exit_code,
                 };
-                if let Ok(frame) = encode_control(&message) {
-                    state.broadcast(&terminal_id, &[frame], None);
+                // Viewers get the last surface first.
+                state.publish_surface(&terminal_id);
+                state.notify(&terminal_id, &message, None);
+                if let Some(entry) = state.terminals.get_mut(&terminal_id) {
+                    entry.viewers.clear();
+                    entry.stale_viewers.clear();
+                    entry.surface = None;
                 }
                 state.remember_exited(&terminal_id);
                 // A program that ended is not restored after a restart.
@@ -843,7 +1213,9 @@ fn persist(host: &Host, with_replays: bool) {
             for (id, entry) in state.terminals.iter_mut() {
                 if entry.is_live() && entry.replay.end() != entry.persisted_offset {
                     entry.persisted_offset = entry.replay.end();
-                    replays.push((id.clone(), entry.replay.raw().1));
+                    // The emulator's state, not the raw output (see
+                    // `hand_off`).
+                    replays.push((id.clone(), entry.screen.restorable_state(RESTORE_ROWS)));
                 }
             }
         }
@@ -951,9 +1323,16 @@ fn serve_client(host: Arc<Host>, stream: Stream, token: Option<String>) {
     };
 
     let (tx, rx) = sync_channel::<Vec<u8>>(CLIENT_QUEUE_FRAMES);
+    let in_flight = Arc::new(AtomicUsize::new(0));
     {
         let mut state = host.state.lock();
-        state.clients.insert(client, ClientHandle { tx });
+        state.clients.insert(
+            client,
+            ClientHandle {
+                tx,
+                in_flight: in_flight.clone(),
+            },
+        );
         state.send_message(
             client,
             &ServerMessage::Welcome {
@@ -966,7 +1345,7 @@ fn serve_client(host: Arc<Host>, stream: Stream, token: Option<String>) {
     log::info!("server: client {client} connected ({name})");
     if let Err(e) = std::thread::Builder::new()
         .name("server-client-writer".into())
-        .spawn(move || write_client(writer, rx))
+        .spawn(move || write_client(writer, rx, in_flight))
     {
         log::error!("server: cannot start writer thread: {e}");
         host.state.lock().drop_client(client);
@@ -983,10 +1362,18 @@ fn serve_client(host: Arc<Host>, stream: Stream, token: Option<String>) {
                 }
             },
             Ok(Some(Frame::Data { terminal_id, bytes })) => {
-                let state = host.state.lock();
-                if let Some(pty) = state.terminals.get(&terminal_id).and_then(|e| e.pty.as_ref()) {
-                    pty.write(&bytes);
+                let mut state = host.state.lock();
+                if let Some(entry) = state.terminals.get_mut(&terminal_id)
+                    && entry.is_live()
+                {
+                    // As typed: the view follows the output again.
+                    entry.screen.send_bytes(&bytes);
+                    host.screen_changed(entry);
                 }
+            }
+            Ok(Some(Frame::Surface(_))) => {
+                log::warn!("server: client {client} sent a surface");
+                break;
             }
             Ok(None) => break,
             Err(e) => {
@@ -1002,11 +1389,12 @@ fn serve_client(host: Arc<Host>, stream: Stream, token: Option<String>) {
     log::info!("server: client {client} disconnected");
 }
 
-fn write_client(mut stream: Stream, rx: Receiver<Vec<u8>>) {
+fn write_client(mut stream: Stream, rx: Receiver<Vec<u8>>, in_flight: Arc<AtomicUsize>) {
     while let Ok(frame) = rx.recv() {
         if frame.len() > MAX_FRAME_LEN + 5 || stream.write_all(&frame).is_err() {
             break;
         }
+        in_flight.fetch_sub(1, Ordering::Relaxed);
     }
     stream.shutdown();
 }
@@ -1026,10 +1414,16 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
             spec,
             managed,
             size,
+            view,
         } => {
             // On success `spawn` queues the reply itself, under the state
             // lock, so it precedes the first output frame.
-            if let Err(e) = spawn(host, Some((client, request)), &terminal_id, spec, managed, size) {
+            let by = Requester {
+                client,
+                request,
+                view,
+            };
+            if let Err(e) = spawn(host, Some(by), &terminal_id, spec, managed, size) {
                 reply(
                     host,
                     client,
@@ -1081,9 +1475,80 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
                 },
             );
         }
+        ClientMessage::Subscribe {
+            request,
+            terminal_id,
+        } => {
+            let mut state = host.state.lock();
+            let Some(entry) = state.terminals.get(&terminal_id) else {
+                state.send_message(
+                    client,
+                    &ServerMessage::Reply {
+                        request,
+                        reply: Reply::NotFound,
+                    },
+                );
+                return;
+            };
+            let mut info = entry.info(&terminal_id);
+            if entry.is_live() && !entry.viewers.contains(&client) {
+                // Counting the client that subscribes now, as `Attach` does.
+                info.clients += 1;
+            }
+            state.send_message(
+                client,
+                &ServerMessage::Reply {
+                    request,
+                    reply: Reply::Subscribed { info },
+                },
+            );
+            state.add_viewer(&terminal_id, client);
+        }
+        ClientMessage::Op { terminal_id, op } => {
+            let mut state = host.state.lock();
+            if let Some(entry) = state.terminals.get_mut(&terminal_id) {
+                apply_op(entry, op);
+                host.screen_changed(entry);
+            }
+        }
+        ClientMessage::Query {
+            request,
+            terminal_id,
+            query,
+        } => {
+            let answer = {
+                let state = host.state.lock();
+                state
+                    .terminals
+                    .get(&terminal_id)
+                    .map(|entry| answer_query(&entry.screen, query))
+            };
+            let reply_message = match answer {
+                Some(answer) => Reply::Answer { answer },
+                None => Reply::NotFound,
+            };
+            reply(host, client, request, reply_message);
+        }
+        ClientMessage::SetAgentState { terminal_id, state } => {
+            let known = ["working", "blocked", "idle", "done", "unknown"];
+            if !known.contains(&state.as_str()) {
+                log::warn!("server: unknown agent state {state:?} for {terminal_id}");
+                return;
+            }
+            if let Some(entry) = host.state.lock().terminals.get_mut(&terminal_id) {
+                entry.reported_agent_state = (state != "unknown").then_some(state);
+            }
+        }
+        ClientMessage::CellSize { width, height } => {
+            if width > 0 && height > 0 {
+                host.state.lock().cell = Some((width, height));
+            }
+        }
         ClientMessage::Detach { terminal_id } => {
             if let Some(entry) = host.state.lock().terminals.get_mut(&terminal_id) {
                 entry.subscribers.remove(&client);
+                entry.viewers.remove(&client);
+                entry.stale_viewers.remove(&client);
                 entry.needs_redraw.remove(&client);
             }
         }
@@ -1108,14 +1573,13 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
             pty.resize(size.cols, size.rows);
             entry.screen.resize_grid_only(size.cols, size.rows);
             entry.size = size;
+            host.screen_changed(entry);
             state.dirty = true;
             let message = ServerMessage::Resized {
                 terminal_id: terminal_id.clone(),
                 size,
             };
-            if let Ok(frame) = encode_control(&message) {
-                state.broadcast(&terminal_id, &[frame], Some(client));
-            }
+            state.notify(&terminal_id, &message, Some(client));
         }
         ClientMessage::Kill { terminal_id } => kill(host, &terminal_id, Some(client)),
         ClientMessage::Extension { request, body } => {
@@ -1290,6 +1754,102 @@ fn stop_saving_state(host: &Host) {
     }
 }
 
+fn side(side: CellSide) -> Side {
+    match side {
+        CellSide::Left => Side::Left,
+        CellSide::Right => Side::Right,
+    }
+}
+
+/// Carry out a client's operation on the terminal. Input reaches only a
+/// running program; viewing (scrolling, selecting) works on any terminal.
+fn apply_op(entry: &mut Entry, op: TerminalOp) {
+    let screen = &entry.screen;
+    let live = entry.pty.is_some();
+    match op {
+        TerminalOp::Paste { text } if live => screen.send_paste(&text),
+        TerminalOp::Clear if live => screen.clear(),
+        TerminalOp::Scroll { delta } => screen.scroll(delta),
+        TerminalOp::ScrollTo { offset } => screen.scroll_to(offset as usize),
+        // The emulator's selection takes visual rows; the protocol's are
+        // buffer rows, so they mean the line the client showed.
+        TerminalOp::SelectStart {
+            col,
+            row,
+            kind,
+            side: at,
+        } => {
+            let col = usize::from(col);
+            let row = row + screen.display_offset() as i32;
+            match kind {
+                SelectKind::Simple => screen.start_selection(col, row, side(at)),
+                SelectKind::Word => screen.start_word_selection(col, row),
+                SelectKind::Line => screen.start_line_selection(col, row),
+            }
+        }
+        TerminalOp::SelectUpdate { col, row, side: at } => {
+            let row = row + screen.display_offset() as i32;
+            screen.update_selection(usize::from(col), row, side(at));
+        }
+        TerminalOp::SelectEnd => screen.end_selection(),
+        TerminalOp::SelectAll => screen.select_all(),
+        TerminalOp::SelectClear => screen.clear_selection(),
+        TerminalOp::DeleteSelection if live => {
+            screen.delete_selection();
+        }
+        TerminalOp::MouseButton {
+            button,
+            pressed,
+            col,
+            row,
+            modifiers,
+        } if live => {
+            screen.send_mouse_button(button, pressed, usize::from(col), usize::from(row), modifiers);
+        }
+        TerminalOp::MouseDrag {
+            button,
+            col,
+            row,
+            modifiers,
+        } if live => screen.send_mouse_drag(button, usize::from(col), usize::from(row), modifiers),
+        TerminalOp::MouseMotion {
+            col,
+            row,
+            modifiers,
+        } if live => screen.send_mouse_motion(usize::from(col), usize::from(row), modifiers),
+        TerminalOp::MouseScroll {
+            button,
+            col,
+            row,
+            count,
+        } if live => screen.send_mouse_scroll(button, usize::from(col), usize::from(row), usize::from(count)),
+        TerminalOp::MoveCursorToClick { col, row } if live => {
+            screen.move_cursor_to_click(usize::from(col), row);
+        }
+        // Input for a terminal whose program has ended.
+        _ => {}
+    }
+}
+
+fn answer_query(screen: &Terminal, query: TerminalQuery) -> QueryAnswer {
+    match query {
+        TerminalQuery::SelectedText => QueryAnswer::Text {
+            text: screen.get_selected_text(),
+        },
+        TerminalQuery::Search {
+            text,
+            case_sensitive,
+            regex,
+        } => QueryAnswer::Matches {
+            matches: screen.search_grid(&text, case_sensitive, regex),
+        },
+        TerminalQuery::Links => QueryAnswer::Links {
+            links: screen.detect_urls(),
+        },
+        TerminalQuery::Buffer => QueryAnswer::Buffer(screen.buffer_text()),
+    }
+}
+
 /// Kill a terminal and drop it; its clients (except `by`, who asked) hear
 /// that it exited, and so does the extension.
 fn kill(host: &Host, terminal_id: &str, by: Option<u64>) {
@@ -1302,9 +1862,7 @@ fn kill(host: &Host, terminal_id: &str, by: Option<u64>) {
         terminal_id: terminal_id.to_string(),
         exit_code: None,
     };
-    if let Ok(frame) = encode_control(&message) {
-        state.broadcast(terminal_id, &[frame], by);
-    }
+    state.notify(terminal_id, &message, by);
     state.terminals.remove(terminal_id);
     state.dirty = true;
     host.files.remove_replay(terminal_id);
@@ -1374,33 +1932,80 @@ fn list_terminals(host: &Host) -> Vec<TerminalInfo> {
                     .flatten()
             })
         else {
+            // The agent left the terminal: what its hooks reported and the
+            // screen evidence of it are over.
+            if let Some(entry) = state.terminals.get_mut(&info.terminal_id)
+                && entry.listed_agent.take().is_some()
+            {
+                entry.reported_agent_state = None;
+                if entry.screen_agent_state.take().is_some() {
+                    entry.screen.clear_osc_progress();
+                }
+            }
             continue;
         };
-        let Some(entry) = state.terminals.get(&info.terminal_id) else {
+        let Some(entry) = state.terminals.get_mut(&info.terminal_id) else {
             continue;
         };
-        let lines = entry.screen.screen_text_lines();
-        let title = entry.screen.title();
-        let state = agent_detect::detect(
-            kind,
-            ScreenSnapshot {
-                lines: &lines,
-                title: title.as_deref(),
-            },
-        )
-        .map(|d| d.state.as_str().to_string());
+        entry.listed_agent = Some(kind.to_string());
         info.agent_kind = Some(kind.to_string());
-        info.agent_state = state;
+        info.agent_state = agent_state(entry, kind);
     }
     terminals
 }
 
-/// Start a terminal. `by`: the client that asked and its request; it is
-/// subscribed and gets the reply before the first output. Without one (the
+/// An agent's state, as herdr decides it: what its hooks reported for the
+/// agents whose hooks own the lifecycle (pi, kimi, opencode, notagent, …),
+/// else read off the screen with the agent's manifest, else what its hooks
+/// reported.
+fn agent_state(entry: &mut Entry, kind: &str) -> Option<String> {
+    if agent_detect::hooks_own_lifecycle(kind) && entry.reported_agent_state.is_some() {
+        return entry.reported_agent_state.clone();
+    }
+    if !agent_detect::known_kinds().contains(&kind) {
+        return entry.reported_agent_state.clone();
+    }
+    if entry.screen_agent_state.as_ref().is_some_and(|(k, _)| k != kind) {
+        // Another agent took the terminal: the old progress is not its own.
+        entry.screen_agent_state = None;
+        entry.screen.clear_osc_progress();
+    }
+    let lines = entry.screen.screen_text_lines();
+    let title = entry.screen.title();
+    let progress = entry.screen.osc_progress();
+    let detection = agent_detect::detect(
+        kind,
+        ScreenSnapshot {
+            lines: &lines,
+            title: title.as_deref(),
+            progress: Some(&progress),
+        },
+    )?;
+    if detection.skip_state_update
+        && let Some((_, previous)) = &entry.screen_agent_state
+    {
+        return Some(previous.clone());
+    }
+    let state = detection.state.as_str().to_string();
+    entry.screen_agent_state = Some((kind.to_string(), state.clone()));
+    Some(state)
+}
+
+/// The client that asked for a terminal to start.
+#[derive(Clone, Copy)]
+struct Requester {
+    client: u64,
+    request: u64,
+    /// It shows the terminal as a viewer, not with the raw output.
+    view: bool,
+}
+
+/// Start a terminal. `by`: the client that asked; it is subscribed (or made
+/// a viewer) and gets the reply before the first output. Without one (the
 /// extension) nobody is subscribed yet.
 fn spawn(
     host: &Arc<Host>,
-    by: Option<(u64, u64)>,
+    by: Option<Requester>,
     terminal_id: &str,
     spec: SpawnSpec,
     managed: bool,
@@ -1471,6 +2076,7 @@ fn spawn(
         entry.screen.resize_grid_only(size.cols, size.rows);
     }
     entry.pid = pty.pid();
+    entry.input.connect(Some(pty.input()));
     entry.pty = Some(pty);
     entry.managed = managed;
     entry.exited = false;
@@ -1480,20 +2086,25 @@ fn spawn(
     entry.command = label;
     entry.cwd = cwd;
     entry.argv = argv;
-    if let Some((client, _)) = by {
-        entry.subscribers.insert(client);
+    if let Some(by) = by
+        && !by.view
+    {
+        entry.subscribers.insert(by.client);
     }
     let info = entry.info(terminal_id);
     state.terminals.insert(terminal_id.to_string(), entry);
     state.dirty = true;
-    if let Some((client, request)) = by {
+    if let Some(by) = by {
         state.send_message(
-            client,
+            by.client,
             &ServerMessage::Reply {
-                request,
+                request: by.request,
                 reply: Reply::Spawned { info: info.clone() },
             },
         );
+        if by.view {
+            state.add_viewer(terminal_id, by.client);
+        }
     }
     drop(state);
     if restoring && !managed && host.resume_agents {
@@ -1721,7 +2332,11 @@ fn hand_off(host: &Arc<Host>, executable: &Path) -> Result<()> {
             let Some(pty) = entry.pty.as_ref() else {
                 continue;
             };
-            let (start, bytes) = entry.replay.raw();
+            // Not the raw output: replayed at another size or cut at the
+            // front it no longer gives this screen. The new server starts
+            // from the state of this emulator (herdr hands over the same).
+            let bytes = entry.screen.restorable_state(RESTORE_ROWS);
+            let start = entry.replay.end().saturating_sub(bytes.len() as u64);
             terminals.push(HandoffTerminal {
                 terminal_id: id.clone(),
                 pid: entry.pid,
@@ -1831,7 +2446,14 @@ fn adopt_terminals(
         let mut entry = Entry::new(&t.terminal_id, size, t.seq);
         entry.screen.process_replayed_output(&bytes);
         entry.replay = Replay::restore(t.replay_start, bytes);
+        if entry.screen.is_alt_screen() && size.rows > 1 {
+            // A full-screen program's screen is not handed over: a size
+            // change makes it draw it again.
+            pty.resize(size.cols, size.rows - 1);
+            pty.resize(size.cols, size.rows);
+        }
         entry.pid = t.pid;
+        entry.input.connect(Some(pty.input()));
         entry.pty = Some(pty);
         entry.managed = t.managed;
         entry.command = t.command;
@@ -2347,6 +2969,192 @@ mod tests {
         Ok(())
     }
 
+    /// The surfaces a viewer has, built from the frames it receives; a patch
+    /// must follow the revision it was made for.
+    #[derive(Default)]
+    struct Shown {
+        surfaces: HashMap<String, (u64, Surface)>,
+    }
+
+    impl Shown {
+        fn apply(&mut self, frame: SurfaceFrame) -> Result<()> {
+            match frame.update {
+                SurfaceUpdate::Full(surface) => {
+                    self.surfaces.insert(frame.terminal_id, (frame.revision, surface));
+                }
+                SurfaceUpdate::Patch(patch) => {
+                    let (revision, surface) = self
+                        .surfaces
+                        .get_mut(&frame.terminal_id)
+                        .context("a patch before the surface")?;
+                    anyhow::ensure!(
+                        *revision + 1 == frame.revision,
+                        "patch {} after revision {revision}",
+                        frame.revision
+                    );
+                    surface.apply(patch);
+                    *revision = frame.revision;
+                }
+            }
+            Ok(())
+        }
+
+        /// Apply frames until `terminal_id`'s surface satisfies `done`.
+        fn wait(
+            &mut self,
+            rx: &std::sync::mpsc::Receiver<ClientEvent>,
+            terminal_id: &str,
+            mut done: impl FnMut(&Surface) -> bool,
+        ) -> Result<Surface> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some((_, surface)) = self.surfaces.get(terminal_id)
+                    && done(surface)
+                {
+                    return Ok(surface.clone());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                let event = rx.recv_timeout(left).map_err(|_| {
+                    let rows: Vec<String> = self
+                        .surfaces
+                        .get(terminal_id)
+                        .map(|(_, s)| (0..s.rows).map(|r| s.row_text(r)).collect())
+                        .unwrap_or_default();
+                    anyhow::anyhow!("timed out; surface so far: {rows:?}")
+                })?;
+                if let ClientEvent::Surface(frame) = event {
+                    self.apply(frame)?;
+                }
+            }
+        }
+    }
+
+    fn text_of(surface: &Surface) -> String {
+        (0..surface.rows)
+            .map(|r| surface.row_text(r))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewers_show_the_servers_surface_and_drive_the_terminal() -> Result<()> {
+        let (dir, server) = test_host("view")?;
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let first = server.connect("first", Box::new(move |e| {
+            let _ = tx1.send(e);
+        }))?;
+        let size = TermSize { cols: 30, rows: 5 };
+        first.spawn_shown("view-1", shell("exec cat"), false, size)?;
+        let mut shown = Shown::default();
+        let surface = shown.wait(&rx1, "view-1", |_| true)?;
+        assert_eq!((surface.cols, surface.rows), (30, 5));
+
+        // Typing reaches the program; cat's echo shows on the surface.
+        first.send_input("view-1", b"hi");
+        shown.wait(&rx1, "view-1", |s| s.row_text(0) == "hi")?;
+
+        // A client that comes later sees the same screen at once: nothing
+        // is replayed.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let second = server.connect("second", Box::new(move |e| {
+            let _ = tx2.send(e);
+        }))?;
+        let info = second.subscribe("view-1")?.context("the terminal exists")?;
+        assert_eq!(info.clients, 2);
+        let mut later = Shown::default();
+        let surface = later.wait(&rx2, "view-1", |_| true)?;
+        assert_eq!(surface.row_text(0), "hi");
+
+        // The selection lives in the server: one client selects, the other
+        // sees it marked and both can copy it.
+        second.op(
+            "view-1",
+            TerminalOp::SelectStart {
+                col: 0,
+                row: 0,
+                kind: SelectKind::Simple,
+                side: CellSide::Left,
+            },
+        );
+        second.op(
+            "view-1",
+            TerminalOp::SelectUpdate {
+                col: 1,
+                row: 0,
+                side: CellSide::Right,
+            },
+        );
+        shown.wait(&rx1, "view-1", |s| {
+            s.cell(0, 1).is_some_and(|c| c.has(crate::surface::flags::SELECTED))
+        })?;
+        let answer = first.query("view-1", TerminalQuery::SelectedText)?;
+        assert!(matches!(answer, Some(QueryAnswer::Text { text: Some(t) }) if t == "hi"));
+
+        // The end of the program reaches every viewer.
+        first.kill("view-1");
+        wait_for(&rx2, |event, _| {
+            matches!(event, ClientEvent::Exited { terminal_id, .. } if terminal_id == "view-1")
+        })?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Agents without screen rules (notagent-lite) are known by what their
+    /// hooks report; the report ends with the agent's program.
+    #[cfg(unix)]
+    #[test]
+    fn hook_reported_states_count_for_agents_without_screen_rules() -> Result<()> {
+        let (dir, server) = test_host("reported")?;
+        // A program named like the agent.
+        let agent = dir.join("notagent-lite");
+        std::os::unix::fs::symlink("/bin/sleep", &agent)?;
+        let client = server.connect("hooks", Box::new(|_| {}))?;
+        let script = format!("exec '{}' 30", agent.display());
+        client.spawn("lite-1", shell(&script), false, TermSize::default())?;
+        let listed = |client: &super::super::client::ServerClient| -> Result<(Option<String>, Option<String>)> {
+            let info = client
+                .list()?
+                .into_iter()
+                .find(|t| t.terminal_id == "lite-1")
+                .context("listed")?;
+            Ok((info.agent_kind, info.agent_state))
+        };
+        wait_until("the agent is recognised", || {
+            listed(&client).is_ok_and(|(kind, _)| kind.as_deref() == Some("notagent-lite"))
+        })?;
+        assert_eq!(listed(&client)?.1, None);
+        client.set_agent_state("lite-1", "working")?;
+        wait_until("working", || listed(&client).is_ok_and(|(_, s)| s.as_deref() == Some("working")))?;
+        client.set_agent_state("lite-1", "done")?;
+        wait_until("done", || listed(&client).is_ok_and(|(_, s)| s.as_deref() == Some("done")))?;
+        client.kill("lite-1");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Without clients that emulate, the server's emulator answers the
+    /// program's queries (here: the cursor position).
+    #[cfg(unix)]
+    #[test]
+    fn the_server_answers_queries_for_its_viewers() -> Result<()> {
+        let (dir, server) = test_host("answers")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = server.connect("viewer", Box::new(move |e| {
+            let _ = tx.send(e);
+        }))?;
+        let script = "stty -echo -icanon min 6; printf '\\033[6n'; \
+                      reply=$(dd bs=6 count=1 2>/dev/null | tr -d '\\033'); \
+                      printf '\\ngot:%s\\n' \"$reply\"; exec sleep 30";
+        client.spawn_shown("ask-1", shell(script), false, TermSize { cols: 30, rows: 5 })?;
+        let mut shown = Shown::default();
+        let surface = shown.wait(&rx, "ask-1", |s| text_of(s).contains("got:"))?;
+        assert!(text_of(&surface).contains("got:[1;1R"), "{}", text_of(&surface));
+        client.kill("ask-1");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn terminals_saved_on_disk_come_back_restorable() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("nmx-restore-{}", std::process::id()));
@@ -2417,12 +3225,22 @@ mod tests {
         }
     }
 
+    /// The terminal's text (history and screen) as the server has it.
     fn replay_of(host: &Host, terminal_id: &str) -> Vec<u8> {
         host.state
             .lock()
             .terminals
             .get(terminal_id)
-            .map(|e| e.replay.raw().1)
+            .map(|e| {
+                e.screen
+                    .buffer_text()
+                    .lines
+                    .iter()
+                    .map(|l| l.trim_end())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into_bytes()
+            })
             .unwrap_or_default()
     }
 
@@ -2692,7 +3510,7 @@ mod tests {
         // Spawn, pass a duplicate of the master to a second HostPty (as a
         // handoff does), drop the first: the program must keep running and
         // answer through the adopted descriptor.
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(PTY_EVENT_QUEUE);
         let freeze = Arc::new(Freeze::default());
         let mut command = CommandBuilder::new("/bin/cat");
         command.env_clear();

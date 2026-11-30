@@ -402,6 +402,8 @@ impl PtyManager {
                     sink.publish_resize(terminal_id, size.cols, size.rows);
                 }
             }
+            // The app attaches with the raw output; it never subscribes.
+            ClientEvent::Surface(_) | ClientEvent::Image { .. } => {}
             // The client re-attached every terminal and continues their
             // output where it stopped (e.g. after a server upgrade).
             ClientEvent::Reconnected => {
@@ -580,17 +582,6 @@ impl PtyManager {
         Ok(terminal_id)
     }
 
-    /// Create or reconnect to a terminal (uses system default shell)
-    /// If terminal_id is provided and session backend supports persistence,
-    /// it will try to reconnect to an existing session.
-    #[allow(dead_code)] // Kept for API compatibility, prefer create_or_reconnect_terminal_with_shell
-    pub fn create_or_reconnect_terminal(
-        &self,
-        terminal_id: Option<&str>,
-        cwd: &str,
-    ) -> Result<String> {
-        self.create_or_reconnect_terminal_with_shell(terminal_id, cwd, None)
-    }
 
     /// Create or reconnect to a terminal with a specific shell type
     pub fn create_or_reconnect_terminal_with_shell(

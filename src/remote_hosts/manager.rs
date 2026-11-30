@@ -362,6 +362,8 @@ impl RemoteHosts {
                     replay,
                 } => reader_link.on_data(&terminal_id, &bytes, replay),
                 ClientEvent::Resized { terminal_id, size } => reader_link.on_resized(&terminal_id, size),
+                // The app attaches with the raw output; it never subscribes.
+                ClientEvent::Surface(_) | ClientEvent::Image { .. } => {}
                 ClientEvent::Exited { .. } => send(EventKind::Exited),
                 ClientEvent::Reconnected => send(EventKind::Reconnected),
                 ClientEvent::Disconnected => send(EventKind::Disconnected),
@@ -474,8 +476,9 @@ impl RemoteHosts {
                             host.projects.retain(|p| p.id != project_id);
                             self.sync_workspace(cx);
                         }
-                        // Each app keeps its own focus on remote projects.
-                        LayoutEvent::LayoutFocus { .. } => {}
+                        // Each app keeps its own focus and order of a
+                        // remote machine's projects.
+                        LayoutEvent::LayoutFocus { .. } | LayoutEvent::OrderChanged { .. } => {}
                     }
                 } else if let Ok(ProjectEvent::AppStateChanged) = serde_json::from_str::<ProjectEvent>(&body) {
                     let conn = event.conn.clone();

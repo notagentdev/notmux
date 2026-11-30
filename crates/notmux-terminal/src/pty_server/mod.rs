@@ -17,8 +17,10 @@ pub mod handoff;
 pub mod host;
 pub mod protocol;
 pub mod pty;
+pub mod shown;
 pub mod state;
 pub mod transport;
 
 pub use client::{ClientEvent, LocalServer, ServerClient, ServerIdentity, SshLink, socket_in};
+pub use shown::ShownTerminal;
 pub use protocol::{SpawnSpec, TermSize, TerminalInfo};

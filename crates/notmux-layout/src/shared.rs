@@ -188,6 +188,9 @@ pub enum LayoutRequest {
     /// Every pane with its place (`notmux pane list`, `notmux pane layout`).
     Panes,
     Op { op: PaneOp },
+    /// The order of the sidebar's top-level entries (project and folder
+    /// ids, the app's `project_order`) after a client moved one.
+    Order { order: Vec<String> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -214,6 +217,10 @@ pub enum LayoutResponse {
         projects: Vec<SharedProject>,
         #[serde(default)]
         focus: Option<SharedFocus>,
+        /// The sidebar order (`LayoutRequest::Order`); empty until a client
+        /// set one.
+        #[serde(default)]
+        order: Vec<String>,
     },
     Accepted { revision: u64 },
     /// The push was made on an older revision: this is the current one.
@@ -238,6 +245,32 @@ pub enum LayoutEvent {
     LayoutChanged { project: SharedProject },
     LayoutRemoved { project_id: String },
     LayoutFocus { focus: SharedFocus },
+    /// The sidebar order changed.
+    OrderChanged { order: Vec<String> },
+}
+
+/// `ids` (a sidebar's top-level entries in its order) arranged by the
+/// server's `order`: the ids it names first, in its order, then the others
+/// as they were. Ids the server names but `ids` lacks are skipped.
+pub fn arrange(ids: &[String], order: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = order.iter().filter(|id| ids.contains(id)).cloned().collect();
+    out.extend(ids.iter().filter(|id| !order.contains(id)).cloned());
+    out
+}
+
+/// `order` with `id` moved before `before` (to the end with `None`).
+/// `None` when nothing moves (unknown ids, the same place).
+pub fn move_before(order: &[String], id: &str, before: Option<&str>) -> Option<Vec<String>> {
+    if before == Some(id) || !order.iter().any(|o| o == id) {
+        return None;
+    }
+    let mut out: Vec<String> = order.iter().filter(|o| *o != id).cloned().collect();
+    let at = match before {
+        Some(target) => out.iter().position(|o| o == target)?,
+        None => out.len(),
+    };
+    out.insert(at, id.to_string());
+    (out != order).then_some(out)
 }
 
 /// A pane with its place, for the orchestrator.
@@ -709,6 +742,30 @@ fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_server_order_arranges_known_ids_and_keeps_new_ones_after() {
+        let local = ids(&["a", "b", "c", "new"]);
+        assert_eq!(arrange(&local, &ids(&["c", "gone", "a", "b"])), ids(&["c", "a", "b", "new"]));
+        assert_eq!(arrange(&local, &[]), local);
+    }
+
+    #[test]
+    fn moving_an_entry_puts_it_before_its_target_or_last() {
+        let order = ids(&["a", "b", "c"]);
+        assert_eq!(move_before(&order, "c", Some("a")), Some(ids(&["c", "a", "b"])));
+        assert_eq!(move_before(&order, "a", Some("c")), Some(ids(&["b", "a", "c"])));
+        assert_eq!(move_before(&order, "a", None), Some(ids(&["b", "c", "a"])));
+        // Nothing moves: onto itself, before its successor, unknown ids.
+        assert_eq!(move_before(&order, "a", Some("a")), None);
+        assert_eq!(move_before(&order, "a", Some("b")), None);
+        assert_eq!(move_before(&order, "x", Some("a")), None);
+        assert_eq!(move_before(&order, "a", Some("x")), None);
+    }
 
     fn leaf(id: &str) -> LayoutNode {
         LayoutNode::new_terminal_with_ids(format!("slot-{id}"), id)

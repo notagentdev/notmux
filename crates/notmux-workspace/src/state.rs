@@ -599,11 +599,6 @@ impl Workspace {
         result
     }
 
-    /// Check if a project is remote
-    #[allow(dead_code)]
-    pub fn is_remote_project(&self, id: &str) -> bool {
-        self.data.projects.iter().any(|p| p.id == id && p.is_remote)
-    }
 
     /// Remove all remote projects (and their folder) for a given connection_id.
     #[allow(dead_code)]
@@ -1484,6 +1479,37 @@ mod gpui_tests {
             pinned_view_active: false,
             pinned_arrangement: None,
         }
+    }
+
+    /// The session server's sidebar order arranges the top-level entries;
+    /// a worktree stays right after its main project.
+    #[gpui::test]
+    fn the_shared_sidebar_order_keeps_worktrees_with_their_project(cx: &mut gpui::TestAppContext) {
+        let mut worktree = make_project("w1");
+        worktree.worktree_info = Some(notmux_state::WorktreeMetadata {
+            parent_project_id: "p1".into(),
+            color_override: None,
+            main_repo_path: String::new(),
+            worktree_path: String::new(),
+            branch_name: String::new(),
+        });
+        let data = make_workspace_data(
+            vec![make_project("p1"), worktree, make_project("p2")],
+            vec!["p1", "w1", "p2"],
+        );
+        let workspace = cx.new(|_cx| Workspace::new(data));
+        workspace.read_with(cx, |ws: &Workspace, _cx| {
+            assert_eq!(ws.sidebar_order(), vec!["p1", "p2"]);
+        });
+        let order = vec!["p2".to_string(), "p1".to_string()];
+        let changed = workspace.update(cx, |ws: &mut Workspace, cx| ws.apply_shared_order(&order, cx));
+        assert!(changed);
+        workspace.read_with(cx, |ws: &Workspace, _cx| {
+            assert_eq!(ws.data().project_order, vec!["p2", "p1", "w1"]);
+            assert_eq!(ws.sidebar_order(), order);
+        });
+        let again = workspace.update(cx, |ws: &mut Workspace, cx| ws.apply_shared_order(&order, cx));
+        assert!(!again);
     }
 
     #[gpui::test]

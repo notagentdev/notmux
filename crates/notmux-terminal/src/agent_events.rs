@@ -22,7 +22,7 @@ pub struct AgentTransition {
     /// `interrupt` (Esc / Ctrl+C in the pane).
     pub cause: &'static str,
     /// The screen rule that fired, for `screen` transitions.
-    pub rule: Option<&'static str>,
+    pub rule: Option<String>,
 }
 
 static QUEUE: Mutex<Vec<AgentTransition>> = Mutex::new(Vec::new());
@@ -65,12 +65,12 @@ mod tests {
             from: Some(AgentState::Working),
             to: Some(AgentState::Blocked),
             cause: "screen",
-            rule: Some("claude.dialog_blocked"),
+            rule: Some("current_approval_dialog".into()),
         });
         let got = drain();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].to, Some(AgentState::Working));
-        assert_eq!(got[1].rule, Some("claude.dialog_blocked"));
+        assert_eq!(got[1].rule.as_deref(), Some("current_approval_dialog"));
         assert!(drain().is_empty());
     }
 }

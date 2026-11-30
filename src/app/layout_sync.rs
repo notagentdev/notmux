@@ -25,6 +25,9 @@ pub(crate) struct LayoutSync {
     again: bool,
     /// The focus last sent to or taken from the server.
     focus: Option<SharedFocus>,
+    /// The sidebar order last agreed with the server (`None`: the server
+    /// has none yet; the app's own goes to it).
+    order: Option<Vec<String>>,
 }
 
 /// The app's arrangement of a project, as the server keeps it.
@@ -90,7 +93,8 @@ impl NotMux {
                     return;
                 }
             };
-            let Ok(LayoutResponse::Projects { projects, focus }) = serde_json::from_str::<LayoutResponse>(&answer) else {
+            let Ok(LayoutResponse::Projects { projects, focus, order }) = serde_json::from_str::<LayoutResponse>(&answer)
+            else {
                 log::warn!("layout sync: unexpected answer to the listing");
                 return;
             };
@@ -103,7 +107,13 @@ impl NotMux {
                 if let Some(focus) = focus {
                     this.take_focus(focus, cx);
                 }
+                if order.is_empty() {
+                    this.layout_sync.order = None;
+                } else {
+                    this.take_order(order, cx);
+                }
                 this.push_changes(cx);
+                this.push_order(cx);
             });
         })
         .detach();
@@ -120,8 +130,37 @@ impl NotMux {
                 self.layout_sync.known.remove(&project_id);
             }
             LayoutEvent::LayoutFocus { focus } => self.take_focus(focus, cx),
+            LayoutEvent::OrderChanged { order } => self.take_order(order, cx),
         }
         true
+    }
+
+    /// Show the server's sidebar order (another client moved an entry).
+    fn take_order(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |ws, cx| ws.apply_shared_order(&order, cx));
+        self.layout_sync.order = Some(order);
+    }
+
+    /// Send the app's sidebar order when it differs from the agreed one
+    /// (moved in the app, a project added or removed, or the server has
+    /// none yet).
+    fn push_order(&mut self, cx: &mut Context<Self>) {
+        let mine = self.workspace.read(cx).sidebar_order();
+        if self.layout_sync.order.as_ref() == Some(&mine) {
+            return;
+        }
+        self.layout_sync.order = Some(mine.clone());
+        if let (Some(server), Some(body)) =
+            (self.pty_manager.server().cloned(), request_body(LayoutRequest::Order { order: mine }))
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = server.extension(&body, TIMEOUT) {
+                        log::debug!("layout sync: sidebar order not sent: {e:#}");
+                    }
+                })
+                .detach();
+        }
     }
 
     /// Show the server's arrangement of a project the app has.
@@ -180,6 +219,7 @@ impl NotMux {
             return;
         }
         self.push_changes(cx);
+        self.push_order(cx);
         // A remote project's focus stays here; its host has its own.
         let focus = app_focus(self.workspace.read(cx)).filter(|f| !f.project_id.starts_with("remote:"));
         if let Some(focus) = focus

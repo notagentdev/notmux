@@ -9,8 +9,9 @@
 //! as exited instead of leaving dead panes behind.
 
 use super::protocol::{
-    ClientMessage, Frame, PROTOCOL_VERSION, Reply, ServerMessage, SpawnSpec, TermSize,
-    TerminalInfo, decode_control, encode_control, encode_data, read_frame, write_frames,
+    ClientMessage, Frame, PROTOCOL_VERSION, QueryAnswer, Reply, ServerMessage, SpawnSpec,
+    SurfaceFrame, TermSize, TerminalInfo, TerminalOp, TerminalQuery, decode_control,
+    encode_control, encode_data, read_frame, write_frames,
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -53,8 +54,18 @@ pub enum ClientEvent {
         terminal_id: String,
         size: TermSize,
     },
+    /// A shown terminal's surface changed (`subscribe`): a complete one, or
+    /// a patch for the previous revision.
+    Surface(SurfaceFrame),
+    /// A Kitty image of a shown terminal; its surface places it.
+    Image {
+        terminal_id: String,
+        id: u32,
+        image: crate::kitty_graphics::Image,
+    },
     /// The connection dropped and was re-established (possibly to a newer
-    /// server); attached terminals continue where they were.
+    /// server); attached terminals continue where they were, shown ones
+    /// arrive again complete.
     Reconnected,
     /// The connection is gone for good; no further events follow.
     Disconnected,
@@ -83,6 +94,9 @@ pub struct ServerClient {
     /// Terminals this client receives output for, with the byte offset of
     /// what it has received so far.
     attached: Mutex<HashMap<String, u64>>,
+    /// Terminals this client shows (`subscribe`); subscribed again after a
+    /// reconnect.
+    viewing: Mutex<HashSet<String>>,
     connected: AtomicBool,
     identity: Mutex<ServerIdentity>,
     client_name: String,
@@ -118,7 +132,9 @@ fn hello_exchange(
             }
             other => anyhow::bail!("unexpected handshake answer: {other:?}"),
         },
-        Some(Frame::Data { .. }) => anyhow::bail!("server sent data before welcome"),
+        Some(Frame::Data { .. } | Frame::Surface(_)) => {
+            anyhow::bail!("server sent terminal content before welcome")
+        }
         None => anyhow::bail!("server closed the connection during the handshake"),
     }
 }
@@ -141,6 +157,7 @@ impl ServerClient {
             pending: Mutex::new(HashMap::new()),
             next_request: AtomicU64::new(1),
             attached: Mutex::new(HashMap::new()),
+            viewing: Mutex::new(HashSet::new()),
             connected: AtomicBool::new(true),
             identity: Mutex::new(identity),
             client_name: client_name.to_string(),
@@ -184,16 +201,20 @@ impl ServerClient {
                         replay,
                     });
                 }
+                Ok(Some(Frame::Surface(frame))) => on_event(ClientEvent::Surface(frame)),
                 Ok(Some(Frame::Control(payload))) => match decode_control::<ServerMessage>(&payload) {
                     Ok(ServerMessage::Reply { request, reply }) => {
                         self.note_reply(&reply, &mut replaying);
                         if let Some(terminal_id) = reattaching.remove(&request) {
                             let gone = match &reply {
-                                Reply::Attached { info, .. } => info.exited,
+                                Reply::Attached { info, .. } | Reply::Subscribed { info } => {
+                                    info.exited
+                                }
                                 _ => true,
                             };
                             if gone {
                                 self.attached.lock().remove(&terminal_id);
+                                self.viewing.lock().remove(&terminal_id);
                                 on_event(ClientEvent::Exited {
                                     terminal_id,
                                     exit_code: None,
@@ -211,6 +232,7 @@ impl ServerClient {
                         exit_code,
                     }) => {
                         self.attached.lock().remove(&terminal_id);
+                        self.viewing.lock().remove(&terminal_id);
                         on_event(ClientEvent::Exited {
                             terminal_id,
                             exit_code,
@@ -224,6 +246,15 @@ impl ServerClient {
                         *self.upgrade_failure.lock() = Some(message);
                     }
                     Ok(ServerMessage::Event { body }) => on_event(ClientEvent::Extension { body }),
+                    Ok(ServerMessage::Image {
+                        terminal_id,
+                        id,
+                        image,
+                    }) => on_event(ClientEvent::Image {
+                        terminal_id,
+                        id,
+                        image,
+                    }),
                     Ok(other) => log::debug!("server client: ignoring {other:?}"),
                     Err(e) => {
                         log::warn!("server client: invalid message: {e}");
@@ -241,8 +272,9 @@ impl ServerClient {
         }
         self.connected.store(false, Ordering::SeqCst);
         self.pending.lock().clear();
-        let attached: Vec<String> = self.attached.lock().drain().map(|(id, _)| id).collect();
-        for terminal_id in attached {
+        let mut gone: HashSet<String> = self.attached.lock().drain().map(|(id, _)| id).collect();
+        gone.extend(self.viewing.lock().drain());
+        for terminal_id in gone {
             on_event(ClientEvent::Exited {
                 terminal_id,
                 exit_code: None,
@@ -327,6 +359,20 @@ impl ServerClient {
                 return false;
             }
         }
+        let viewing: Vec<String> = self.viewing.lock().iter().cloned().collect();
+        for terminal_id in viewing {
+            let request = self.next_request.fetch_add(1, Ordering::Relaxed);
+            reattaching.insert(request, terminal_id.clone());
+            if self
+                .send_message(&ClientMessage::Subscribe {
+                    request,
+                    terminal_id,
+                })
+                .is_err()
+            {
+                return false;
+            }
+        }
         log::info!("server client: reconnected to notmux server {}", self.identity().version);
         on_event(ClientEvent::Reconnected);
         true
@@ -394,6 +440,7 @@ impl ServerClient {
             spec,
             managed,
             size,
+            view: false,
         });
         match reply {
             Ok(Reply::Spawned { info }) => Ok(info),
@@ -405,6 +452,96 @@ impl ServerClient {
                     Err(e) => Err(e),
                 }
             }
+        }
+    }
+
+    /// Start a terminal and show it: its surface follows the reply.
+    pub fn spawn_shown(
+        &self,
+        terminal_id: &str,
+        spec: SpawnSpec,
+        managed: bool,
+        size: TermSize,
+    ) -> Result<TerminalInfo> {
+        self.viewing.lock().insert(terminal_id.to_string());
+        let reply = self.request(|request| ClientMessage::Spawn {
+            request,
+            terminal_id: terminal_id.to_string(),
+            spec,
+            managed,
+            size,
+            view: true,
+        });
+        match reply {
+            Ok(Reply::Spawned { info }) => Ok(info),
+            other => {
+                self.viewing.lock().remove(terminal_id);
+                match other {
+                    Ok(Reply::Failed { message }) => anyhow::bail!("{message}"),
+                    Ok(other) => anyhow::bail!("unexpected reply to spawn: {other:?}"),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Show a terminal: its complete surface follows, then its changes as
+    /// [`ClientEvent::Surface`]. `Ok(None)`: the server does not know it.
+    /// An exited or restorable terminal sends its last surface once.
+    pub fn subscribe(&self, terminal_id: &str) -> Result<Option<TerminalInfo>> {
+        self.viewing.lock().insert(terminal_id.to_string());
+        let reply = self.request(|request| ClientMessage::Subscribe {
+            request,
+            terminal_id: terminal_id.to_string(),
+        });
+        match reply {
+            Ok(Reply::Subscribed { info }) => {
+                if info.exited {
+                    self.viewing.lock().remove(terminal_id);
+                }
+                Ok(Some(info))
+            }
+            other => {
+                self.viewing.lock().remove(terminal_id);
+                match other {
+                    Ok(Reply::NotFound) => Ok(None),
+                    Ok(other) => anyhow::bail!("unexpected reply to subscribe: {other:?}"),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Report this client's cell size in pixels (Kitty images sized in
+    /// pixels).
+    pub fn cell_size(&self, width: u32, height: u32) {
+        if let Err(e) = self.send_message(&ClientMessage::CellSize { width, height }) {
+            log::debug!("server client: cannot report the cell size: {e:#}");
+        }
+    }
+
+    /// Act on a terminal; fire and forget, like typing.
+    pub fn op(&self, terminal_id: &str, op: TerminalOp) {
+        let message = ClientMessage::Op {
+            terminal_id: terminal_id.to_string(),
+            op,
+        };
+        if let Err(e) = self.send_message(&message) {
+            log::debug!("server client: cannot send an operation: {e:#}");
+        }
+    }
+
+    /// Ask about a terminal's content. `Ok(None)`: the server does not
+    /// know it.
+    pub fn query(&self, terminal_id: &str, query: TerminalQuery) -> Result<Option<QueryAnswer>> {
+        match self.request(|request| ClientMessage::Query {
+            request,
+            terminal_id: terminal_id.to_string(),
+            query,
+        })? {
+            Reply::Answer { answer } => Ok(Some(answer)),
+            Reply::NotFound => Ok(None),
+            other => anyhow::bail!("unexpected reply to a query: {other:?}"),
         }
     }
 
@@ -467,6 +604,14 @@ impl ServerClient {
             Reply::Resources { usage } => Ok(usage),
             other => anyhow::bail!("unexpected reply to resources: {other:?}"),
         }
+    }
+
+    /// Report the state of the agent in a terminal (its hooks).
+    pub fn set_agent_state(&self, terminal_id: &str, state: &str) -> Result<()> {
+        self.send_message(&ClientMessage::SetAgentState {
+            terminal_id: terminal_id.to_string(),
+            state: state.to_string(),
+        })
     }
 
     /// Set (`Some`) or clear (`None`) metadata values of a terminal.
@@ -538,6 +683,7 @@ impl ServerClient {
 
     pub fn detach(&self, terminal_id: &str) {
         self.attached.lock().remove(terminal_id);
+        self.viewing.lock().remove(terminal_id);
         let _ = self.send_message(&ClientMessage::Detach {
             terminal_id: terminal_id.to_string(),
         });
@@ -675,7 +821,7 @@ impl LocalServer {
     /// The handoff of terminals is the same in every protocol, so ask it —
     /// in its own protocol — to hand them to this executable: nothing stops.
     /// `Ok(false)`: no older server answered.
-    fn upgrade_older_server(&self) -> Result<bool> {
+    pub fn upgrade_older_server(&self) -> Result<bool> {
         let hello = |protocol: u32| {
             encode_control(&ClientMessage::Hello {
                 protocol,
@@ -721,7 +867,7 @@ impl LocalServer {
                         };
                     }
                 }
-                Ok(Some(Frame::Data { .. })) => {}
+                Ok(Some(Frame::Data { .. } | Frame::Surface(_))) => {}
                 Ok(None) => anyhow::bail!("the older notmux server closed the connection"),
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                 Err(e) => return Err(e.into()),

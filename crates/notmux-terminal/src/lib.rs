@@ -1,4 +1,5 @@
 pub mod agent_detect;
+pub mod agent_manifest;
 pub mod agent_events;
 pub mod agent_launch;
 pub mod agent_sessions;
@@ -15,6 +16,7 @@ pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 pub mod input;
+pub mod kitty_graphics;
 pub mod process;
 pub mod pty_manager;
 pub mod pty_server;
@@ -22,6 +24,7 @@ pub mod resources;
 pub mod scrollback_snapshot;
 pub mod session_backend;
 pub mod shell_config;
+pub mod surface;
 pub mod terminal;
 
 use parking_lot::Mutex;

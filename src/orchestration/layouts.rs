@@ -25,6 +25,9 @@ struct State {
     /// Last revision given out (revisions only grow, across projects).
     #[serde(default)]
     revision: u64,
+    /// The sidebar's top-level entries (project and folder ids) in order.
+    #[serde(default)]
+    order: Vec<String>,
 }
 
 /// A run's pane to place (an orchestrated worker or a `lead` root).
@@ -123,7 +126,20 @@ impl LayoutStore {
         LayoutResponse::Projects {
             projects: state.projects.values().cloned().collect(),
             focus: state.focus.clone(),
+            order: state.order.clone(),
         }
+    }
+
+    /// The sidebar order a client set (it moved an entry); every client
+    /// hears it.
+    pub fn set_order(&self, context: &ServerContext, order: Vec<String>) {
+        let mut state = self.lock();
+        if state.order == order {
+            return;
+        }
+        state.order = order.clone();
+        self.save(&state);
+        Self::send(context, &LayoutEvent::OrderChanged { order });
     }
 
     /// A client's tree after a local change, made on revision `base`.

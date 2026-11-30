@@ -4,9 +4,8 @@
 
 use crate::layout::PaneRef;
 use crate::textfield::TextField;
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Side};
-use notmux_terminal::terminal::Terminal;
+use notmux_terminal::pty_server::ShownTerminal;
+use notmux_terminal::pty_server::protocol::{CellSide, SelectKind, TerminalOp};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// The screen and its history as text. `top` is the buffer line of
@@ -18,25 +17,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn of(term: &Terminal) -> Self {
-        term.with_content(|t| {
-            let grid = t.grid();
-            let history = i32::try_from(grid.history_size()).unwrap_or(0);
-            let screen = grid.screen_lines();
-            let cols = grid.columns();
-            let bottom = i32::try_from(screen).unwrap_or(0);
-            let lines = (-history..bottom)
-                .map(|l| {
-                    let row = &grid[Line(l)];
-                    (0..cols).map(|c| row[Column(c)].c).collect()
-                })
-                .collect();
-            Snapshot {
-                lines,
-                top: -history,
-                screen,
-            }
-        })
+    /// The terminal's text, as its server has it.
+    pub fn of(term: &ShownTerminal) -> Self {
+        let buffer = term.buffer_text().unwrap_or_default();
+        Snapshot {
+            lines: buffer.lines.iter().map(|l| l.chars().collect()).collect(),
+            top: buffer.top,
+            screen: buffer.screen,
+        }
     }
 
     fn index(&self, line: i32) -> Option<usize> {
@@ -59,7 +47,7 @@ impl Snapshot {
 }
 
 /// The whole history and screen as plain text.
-pub fn all_text(term: &Terminal) -> String {
+pub fn all_text(term: &ShownTerminal) -> String {
     let snap = Snapshot::of(term);
     let mut lines: Vec<String> = (snap.top..=snap.bottom()).map(|l| snap.text(l)).collect();
     while lines.last().is_some_and(|l| l.is_empty()) {
@@ -107,11 +95,8 @@ pub struct CopyState {
 }
 
 impl CopyState {
-    pub fn new(pane: PaneRef, term: &Terminal) -> Self {
-        let (line, col) = term.with_content(|t| {
-            let point = t.grid().cursor.point;
-            (point.line.0, point.column.0)
-        });
+    pub fn new(pane: PaneRef, term: &ShownTerminal) -> Self {
+        let (line, col) = term.buffer_text().map(|b| b.cursor).unwrap_or_default();
         Self {
             pane,
             line,
@@ -123,8 +108,9 @@ impl CopyState {
     }
 
     /// The cursor's row on screen, when visible.
-    pub fn visual_cursor(&self, term: &Terminal) -> Option<(u16, u16)> {
-        let (offset, screen) = term.with_content(|t| (t.grid().display_offset(), t.grid().screen_lines()));
+    pub fn visual_cursor(&self, term: &ShownTerminal) -> Option<(u16, u16)> {
+        let offset = term.display_offset();
+        let screen = usize::from(term.size().1);
         let row = self.line + i32::try_from(offset).ok()?;
         let row = usize::try_from(row).ok().filter(|r| *r < screen)?;
         Some((u16::try_from(self.col).ok()?, u16::try_from(row).ok()?))
@@ -139,7 +125,7 @@ impl CopyState {
         self.last_search.is_some()
     }
 
-    pub fn handle(&mut self, key: &KeyEvent, term: &Terminal) -> Outcome {
+    pub fn handle(&mut self, key: &KeyEvent, term: &ShownTerminal) -> Outcome {
         let snap = Snapshot::of(term);
         if let Some((mut field, forward)) = self.search.take() {
             match key.code {
@@ -242,7 +228,7 @@ impl CopyState {
     }
 
     /// Clamp the cursor, scroll it into view, redraw the selection.
-    fn sync(&mut self, term: &Terminal, snap: &Snapshot) {
+    fn sync(&mut self, term: &ShownTerminal, snap: &Snapshot) {
         self.line = self.line.clamp(snap.top, snap.bottom());
         let width = snap.line(self.line).len();
         self.col = self.col.min(width.saturating_sub(1));
@@ -256,14 +242,20 @@ impl CopyState {
         }
         term.scroll_to(usize::try_from(offset).unwrap_or(0));
         if let Some((line, col, whole)) = self.anchor {
-            let visual = |l: i32| l + offset;
+            // Buffer lines, as copy mode counts them.
+            let clamp = |c: usize| u16::try_from(c).unwrap_or(u16::MAX);
             term.clear_selection();
-            if whole {
-                term.start_line_selection(0, visual(line));
-            } else {
-                term.start_selection(col, visual(line), Side::Left);
-            }
-            term.update_selection(self.col, visual(self.line), Side::Right);
+            term.op(TerminalOp::SelectStart {
+                col: if whole { 0 } else { clamp(col) },
+                row: line,
+                kind: if whole { SelectKind::Line } else { SelectKind::Simple },
+                side: CellSide::Left,
+            });
+            term.op(TerminalOp::SelectUpdate {
+                col: clamp(self.col),
+                row: self.line,
+                side: CellSide::Right,
+            });
         }
     }
 

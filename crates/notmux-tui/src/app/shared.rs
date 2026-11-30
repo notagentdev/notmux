@@ -66,6 +66,16 @@ pub(crate) fn to_layout(node: &Node, is_board: &dyn Fn(&str) -> bool) -> LayoutN
     }
 }
 
+/// The entry a drop at row `y` goes before: the first whose first row is
+/// at or below the pointer's row (the upper half of an entry's rows puts it
+/// before that entry); `None` after the last.
+pub(crate) fn drop_before(entries: &[(String, Rect)], y: u16) -> Option<String> {
+    entries
+        .iter()
+        .find(|(_, rect)| y < rect.y + rect.height.div_ceil(2))
+        .map(|(id, _)| id.clone())
+}
+
 fn side_of(direction: Direction) -> Side {
     match direction {
         Direction::Left => Side::Left,
@@ -98,10 +108,11 @@ impl App {
     /// Fetch every tree from the server (start, reconnect).
     pub(super) fn fetch_shared(&mut self) {
         match self.layout_request(LayoutRequest::List) {
-            Ok(LayoutResponse::Projects { projects, focus }) => {
+            Ok(LayoutResponse::Projects { projects, focus, order }) => {
                 self.shared.projects = projects.into_iter().map(|p| (p.id.clone(), p)).collect();
                 self.shared.focus = focus;
                 self.shared.ready = true;
+                self.projects.set_order(order);
                 self.refresh_known_for_shared();
             }
             Ok(_) => log::debug!("tui: unexpected answer to the layout listing"),
@@ -148,6 +159,11 @@ impl App {
                 self.shared.projects.remove(&project_id);
                 self.sync_projects();
             }
+            LayoutEvent::OrderChanged { order } => {
+                if self.projects.set_order(order) {
+                    self.sync_projects();
+                }
+            }
             LayoutEvent::LayoutFocus { focus } => {
                 self.shared.sent_focus = Some(focus.clone());
                 self.shared.focus = Some(focus.clone());
@@ -163,6 +179,35 @@ impl App {
             }
         }
         true
+    }
+
+    /// Where a dragged sidebar entry would go with the pointer at `at`:
+    /// before an entry (`Some(Some(id))`), last (`Some(None)`); `None` off
+    /// the projects list (the drag is dropped).
+    pub(crate) fn entry_drop_target(&self, at: Position) -> Option<Option<String>> {
+        let area = self.view.projects_area;
+        if !area.contains(at) {
+            return None;
+        }
+        Some(drop_before(&self.view.entries, at.y))
+    }
+
+    /// Move a top-level sidebar entry before another (to the end with
+    /// `None`): the new order goes to the server, which tells every client
+    /// (this one included) — the app shows the same order.
+    pub(crate) fn move_sidebar_entry(&mut self, id: &str, before: Option<&str>) {
+        let Some(order) = notmux_layout::shared::move_before(&self.projects.top, id, before) else {
+            return;
+        };
+        match self.layout_request(LayoutRequest::Order { order: order.clone() }) {
+            // Shown at once; the server's event confirms it.
+            Ok(_) => {
+                if self.projects.set_order(order) {
+                    self.sync_projects();
+                }
+            }
+            Err(e) => self.say(format!("moving the project failed: {e}")),
+        }
     }
 
     /// Whether `id` is a board pane (a board leaf's slot id) in a tree of
@@ -401,6 +446,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drop_goes_before_the_entry_under_the_upper_half_of_the_pointer() {
+        // A folder (one row) at 2, a project (two rows) at 4, its worktree
+        // below at 6, another project at 8.
+        let entries = vec![
+            ("f".to_string(), Rect::new(0, 2, 20, 1)),
+            ("p".to_string(), Rect::new(0, 4, 20, 2)),
+            ("q".to_string(), Rect::new(0, 8, 20, 2)),
+        ];
+        assert_eq!(drop_before(&entries, 2).as_deref(), Some("f"));
+        assert_eq!(drop_before(&entries, 3).as_deref(), Some("p"));
+        assert_eq!(drop_before(&entries, 4).as_deref(), Some("p"));
+        // The project's second row and its worktree: after it.
+        assert_eq!(drop_before(&entries, 5).as_deref(), Some("q"));
+        assert_eq!(drop_before(&entries, 7).as_deref(), Some("q"));
+        assert_eq!(drop_before(&entries, 9), None);
+    }
 
     fn pane(id: &str) -> PaneRef {
         PaneRef {

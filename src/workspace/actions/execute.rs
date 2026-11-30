@@ -667,17 +667,21 @@ fn execute_action_inner(
             let title = term.title();
             let screen = runtime.kind.as_deref().and_then(|kind| {
                 let lines = term.screen_text_lines();
+                let progress = term.osc_progress();
                 notmux_terminal::agent_detect::detect(
                     kind,
                     notmux_terminal::agent_detect::ScreenSnapshot {
                         lines: &lines,
                         title: title.as_deref(),
+                        progress: Some(&progress),
                     },
                 )
                 .map(|d| {
                     serde_json::json!({
                         "state": d.state,
                         "rule": d.rule,
+                        "fallback": d.rule.is_none().then_some(notmux_terminal::agent_detect::DEFAULT_KNOWN_AGENT_IDLE_FALLBACK),
+                        "skip_state_update": d.skip_state_update,
                         "region_text": d.region_text,
                     })
                 })

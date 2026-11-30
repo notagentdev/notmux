@@ -709,9 +709,11 @@ fn upgrade(args: &[String]) -> i32 {
         };
     }
     let server = local_server();
-    let client = match connect() {
+    let client = match server.connect("notmux-cli", Box::new(|_| {})) {
         Ok(client) => client,
-        Err(code) => return code,
+        // A server of an older protocol refuses this client; it hands its
+        // terminals over in its own protocol.
+        Err(_) => return upgrade_older(&server),
     };
     let before = client.identity();
     if let Err(e) = client.upgrade(&server.executable) {
@@ -773,6 +775,42 @@ fn upgrade(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `notmux server upgrade` with a running server that speaks an older
+/// protocol: ask it to hand its terminals to this executable and wait for
+/// the new server to answer.
+fn upgrade_older(server: &LocalServer) -> i32 {
+    match server.upgrade_older_server() {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("No notmux server is running ({}).", server.socket.display());
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("upgrade failed: {e:#}");
+            return 1;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(client) = server.connect("notmux-cli", Box::new(|_| {})) {
+            let now = client.identity();
+            println!(
+                "notmux server {} (pid {}) took over from a server of an older protocol; \
+                 terminals kept running",
+                now.version, now.pid
+            );
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!(
+        "the upgrade did not finish in time; the outcome is unknown \
+         (`notmux server status`); log: {}",
+        server.log_path().display()
+    );
+    1
 }
 
 use notmux_terminal::pty_server::protocol::WORKSPACE_METADATA_KEY;

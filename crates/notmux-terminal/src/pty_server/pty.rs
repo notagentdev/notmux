@@ -82,7 +82,7 @@ impl Shared {
         })
     }
 
-    fn report_exit(&self, tx: &mpsc::Sender<PtyEvent>, exit_code: Option<u32>) {
+    fn report_exit(&self, tx: &mpsc::SyncSender<PtyEvent>, exit_code: Option<u32>) {
         if !self.exit_reported.swap(true, Ordering::SeqCst) {
             let _ = tx.send(PtyEvent::Exited {
                 terminal_id: self.terminal_id.clone(),
@@ -106,7 +106,7 @@ impl Shared {
 
     /// After the output ended: report the exit with the status, if the
     /// waiter has it in time.
-    fn finish(&self, events: &mpsc::Sender<PtyEvent>) {
+    fn finish(&self, events: &mpsc::SyncSender<PtyEvent>) {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
@@ -154,7 +154,7 @@ fn spawn_waiter(
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     shared: Arc<Shared>,
     managed: bool,
-    events: mpsc::Sender<PtyEvent>,
+    events: mpsc::SyncSender<PtyEvent>,
 ) -> Result<()> {
     std::thread::Builder::new()
         .name(format!("srv-wait-{}", short(terminal_id)))
@@ -212,7 +212,7 @@ impl HostPty {
         command: CommandBuilder,
         size: PtySize,
         managed: bool,
-        events: mpsc::Sender<PtyEvent>,
+        events: mpsc::SyncSender<PtyEvent>,
         freeze: Arc<Freeze>,
     ) -> Result<Self> {
         #[cfg(unix)]
@@ -232,7 +232,7 @@ impl HostPty {
         command: CommandBuilder,
         size: PtySize,
         managed: bool,
-        events: mpsc::Sender<PtyEvent>,
+        events: mpsc::SyncSender<PtyEvent>,
     ) -> Result<Self> {
         let pair = native_pty_system().openpty(size)?;
         let child = pair.slave.spawn_command(command)?;
@@ -290,7 +290,7 @@ impl HostPty {
         command: CommandBuilder,
         size: PtySize,
         managed: bool,
-        events: mpsc::Sender<PtyEvent>,
+        events: mpsc::SyncSender<PtyEvent>,
         freeze: Arc<Freeze>,
     ) -> Result<Self> {
         let pair = native_pty_system().openpty(size)?;
@@ -313,7 +313,7 @@ impl HostPty {
         terminal_id: &str,
         master: OwnedFd,
         pid: Option<u32>,
-        events: mpsc::Sender<PtyEvent>,
+        events: mpsc::SyncSender<PtyEvent>,
         freeze: Arc<Freeze>,
     ) -> Result<Self> {
         let pty = Self::start_fd(terminal_id, master, pid, events, freeze)?;
@@ -326,7 +326,7 @@ impl HostPty {
         terminal_id: &str,
         master: OwnedFd,
         pid: Option<u32>,
-        events: mpsc::Sender<PtyEvent>,
+        events: mpsc::SyncSender<PtyEvent>,
         freeze: Arc<Freeze>,
     ) -> Result<Self> {
         let shared = Shared::new(terminal_id);
@@ -348,6 +348,12 @@ impl HostPty {
 
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// A handle that writes to the program like [`HostPty::write`], for the
+    /// server's emulator (its answers to queries, clients' operations).
+    pub fn input(&self) -> mpsc::Sender<Vec<u8>> {
+        self.input.clone()
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -468,7 +474,7 @@ impl Drop for HostPty {
 }
 
 #[cfg(unix)]
-fn read_fd_loop(fd: OwnedFd, shared: Arc<Shared>, events: mpsc::Sender<PtyEvent>, freeze: Arc<Freeze>) {
+fn read_fd_loop(fd: OwnedFd, shared: Arc<Shared>, events: mpsc::SyncSender<PtyEvent>, freeze: Arc<Freeze>) {
     let raw = fd.as_raw_fd();
     let mut file = File::from(fd);
     let mut buf = vec![0u8; 64 * 1024];
@@ -541,7 +547,7 @@ mod tests {
     /// input, resize and the exit code.
     #[test]
     fn a_portable_pty_runs_echoes_and_reports_its_exit() -> Result<()> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", "read line; echo \"got:$line\"; exit 7"]);
         let pty = HostPty::spawn_portable("p", command, size(), false, tx)?;

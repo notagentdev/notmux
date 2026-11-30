@@ -10,9 +10,15 @@ workers through assignments and results instead of typed prompts, see
 
 ## Agents and targets
 
-An agent is the recognized coding agent currently running in a terminal
-(`claude`, `codex`, `gemini`, `opencode`, `cursor` — the kinds NotMux's
-screen detection reads). Commands take a **target**: a unique live agent
+An agent is the recognized coding agent currently running in a terminal:
+one of the 22 kinds with a screen-detection manifest, herdr's (`amp`,
+`antigravity`, `claude`, `cline`, `codex`, `copilot`, `cursor`, `devin`,
+`droid`, `gemini`, `grok`, `hermes`, `kilo`, `kimi`, `kiro`, `letta`,
+`maki`, `muse`, `opencode`, `pi`, `qodercli`, `qwen`; see
+`crates/notmux-terminal/src/agent_manifests/`). As in herdr, a known agent
+no rule matches reads as idle, and for pi, kimi, opencode, kilo, omp,
+mastracode, notagent and notagent-lite the state their hooks report wins
+over the screen. Commands take a **target**: a unique live agent
 name, or the terminal id that currently hosts the agent (`agent list` shows
 both). Names match `[a-z][a-z0-9_-]{0,31}` and are unique among live agents;
 a name is freed when its agent leaves the pane or the pane closes.
@@ -59,10 +65,12 @@ server reads every agent once a second.
 
 ## Start and prompt
 
-`agent start` types the kind's executable with the arguments after `--`
-into an existing idle shell pane (the shell itself in front, nothing
-running) and returns once the expected agent is detected there and ready
-for input; it never changes the layout. A startup dialog fails it with
+`agent start` types the kind's executable (herdr's: `agy` for antigravity,
+`cursor-agent` for cursor, `kiro-cli` for kiro, else the kind) with the
+arguments after `--` into an existing idle shell pane (the shell itself in
+front, nothing running) and returns once the expected agent is detected
+there and idle, at the earliest 3 seconds after the launch (herdr's settle
+delay); it never changes the layout. A startup dialog fails it with
 `agent_not_ready` and the dialog text. `--timeout` (default 30000) must be
 greater than 3000 and at most 300000 ms. `--trust-folder` first writes the
 agent's own per-folder trust record for the pane's directory (Claude:

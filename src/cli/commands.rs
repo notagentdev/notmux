@@ -457,8 +457,14 @@ pub fn cli_notify(args: &[String]) -> i32 {
     if terminal_id.is_none() {
         terminal_id = std::env::var("NOTMUX_TERMINAL_ID").ok().filter(|s| !s.is_empty());
     }
+    // A notification ends the agent's turn (the app shows it as done),
+    // unless it is a ping in the middle of one.
+    let turn_state = state.or((!keep_working).then_some(notmux_core::agent_state::AgentState::Done));
+    let reported = turn_state.is_some_and(|s| report_agent_state(terminal_id.as_deref(), s.as_str()));
     let token = match ensure_token() {
         Ok(t) => t,
+        // Only the session server runs (`notmux tui` without the app).
+        Err(_) if reported => return 0,
         Err(e) => {
             eprintln!("{e}");
             return 1;
@@ -478,10 +484,25 @@ pub fn cli_notify(args: &[String]) -> i32 {
             if !resp.is_empty() { println!("{resp}"); }
             0
         }
+        Err(_) if reported => 0,
         Err(e) => {
             eprintln!("{e}");
             1
         }
+    }
+}
+
+/// Tell the session server the state of the agent in a terminal, so every
+/// client of it (`notmux tui`, other machines) shows it. `false` without a
+/// terminal id or a running server.
+fn report_agent_state(terminal_id: Option<&str>, state: &str) -> bool {
+    let Some(terminal_id) = terminal_id else {
+        return false;
+    };
+    let server = super::server_commands::local_server();
+    match server.connect("notmux-hook", Box::new(|_| {})) {
+        Ok(client) => client.set_agent_state(terminal_id, state).is_ok(),
+        Err(_) => false,
     }
 }
 /// `notmux clear-notification [--terminal-id <id>]` — dismiss a terminal's
@@ -553,8 +574,11 @@ pub fn cli_agent_status(args: &[String]) -> i32 {
     let terminal_id = terminal_id
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("NOTMUX_TERMINAL_ID").ok().filter(|s| !s.is_empty()));
+    let reported = report_agent_state(terminal_id.as_deref(), state.as_str());
     let token = match ensure_token() {
         Ok(t) => t,
+        // Only the session server runs (`notmux tui` without the app).
+        Err(_) if reported => return 0,
         Err(e) => {
             eprintln!("{e}");
             return 1;
@@ -569,6 +593,7 @@ pub fn cli_agent_status(args: &[String]) -> i32 {
     });
     match api_post("/v1/actions", &token, &payload.to_string()) {
         Ok(_) => 0,
+        Err(_) if reported => 0,
         Err(e) => {
             eprintln!("{e}");
             1
