@@ -249,36 +249,7 @@ impl Workspace {
         });
     }
 
-    /// Set terminal hidden state
-    #[allow(dead_code)] // API for future terminal visibility control
-    pub fn set_terminal_hidden(
-        &mut self,
-        project_id: &str,
-        terminal_id: &str,
-        hidden: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let terminal_id = terminal_id.to_string();
-        self.with_project(project_id, cx, |project| {
-            project.hidden_terminals.insert(terminal_id, hidden);
-            true
-        });
-    }
 
-    /// Restore (un-minimize) a terminal at a path
-    pub fn restore_terminal(&mut self, project_id: &str, path: &[usize], cx: &mut Context<Self>) {
-        let Some(path) = self.to_main_layout_path(project_id, path) else {
-            return;
-        };
-        self.with_layout_node(project_id, &path, cx, |node| {
-            if let LayoutNode::Terminal { minimized, .. } = node {
-                *minimized = false;
-                true
-            } else {
-                false
-            }
-        });
-    }
 
     /// Toggle terminal minimized state by terminal ID (finds path automatically)
     pub fn toggle_terminal_minimized_by_id(

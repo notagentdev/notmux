@@ -7,9 +7,7 @@ use notmux_core::types::DiffMode;
 use notmux_files::code_view::{
     ScrollbarDrag, get_scrollbar_geometry, start_scrollbar_drag, update_scrollbar_drag,
 };
-use notmux_git::{
-    CommitLogEntry, FileDiffSummary, FileStatus, GitStatus, WorkingFile, WorkingTreeStatus,
-};
+use notmux_git::{CommitLogEntry, FileStatus, WorkingFile, WorkingTreeStatus};
 use notmux_workspace::request_broker::RequestBroker;
 use notmux_workspace::requests::OverlayRequest;
 use notmux_workspace::state::Workspace;
@@ -27,14 +25,10 @@ use gpui::*;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 use notmux_core::theme::ThemeColors;
 use notmux_ui::tokens::{ui_text_md, ui_text_ms, ui_text_sm};
 use notmux_ui::vscode_icon::vscode_file_icon_with_options;
 
-/// Delay before showing diff summary popover (ms)
-const HOVER_DELAY_MS: u64 = 400;
 
 /// Preserve the directory tail using the actual layout width, not a character estimate.
 fn directory_label(path: String, color: Rgba) -> Div {
@@ -216,12 +210,6 @@ pub struct GitHeader {
     /// Current branch from git watcher (updated externally before rendering).
     current_branch: Option<String>,
 
-    // ── Diff popover state ──────────────────────────────────────────
-    diff_popover_visible: bool,
-    diff_file_summaries: Vec<FileDiffSummary>,
-    hover_token: Arc<AtomicU64>,
-    diff_stats_bounds: Bounds<Pixels>,
-
     // ── Commit log state ────────────────────────────────────────────
     commit_log_visible: bool,
     /// The provider's path is not a git repository (drives the panel's
@@ -323,10 +311,6 @@ impl GitHeader {
             git_provider,
             workspace,
             current_branch: None,
-            diff_popover_visible: false,
-            diff_file_summaries: Vec::new(),
-            hover_token: Arc::new(AtomicU64::new(0)),
-            diff_stats_bounds: Bounds::default(),
             commit_log_visible: false,
             repo_missing: false,
             commit_log_entries: Vec::new(),
@@ -478,60 +462,7 @@ impl GitHeader {
 
     // ── Diff popover ────────────────────────────────────────────────
 
-    fn show_diff_popover(&mut self, cx: &mut Context<Self>) {
-        if self.diff_popover_visible {
-            return;
-        }
 
-        let token = self.hover_token.fetch_add(1, Ordering::SeqCst) + 1;
-        let hover_token = self.hover_token.clone();
-        let provider = self.git_provider.clone();
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            smol::Timer::after(Duration::from_millis(HOVER_DELAY_MS)).await;
-
-            if hover_token.load(Ordering::SeqCst) != token {
-                return;
-            }
-
-            let summaries = smol::unblock(move || provider.get_diff_file_summary()).await;
-
-            let _ = this.update(cx, |this, cx| {
-                if hover_token.load(Ordering::SeqCst) == token && !summaries.is_empty() {
-                    this.diff_file_summaries = summaries;
-                    this.diff_popover_visible = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn hide_diff_popover(&mut self, cx: &mut Context<Self>) {
-        let token = self.hover_token.fetch_add(1, Ordering::SeqCst) + 1;
-
-        if !self.diff_popover_visible {
-            return;
-        }
-
-        let hover_token = self.hover_token.clone();
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            smol::Timer::after(Duration::from_millis(100)).await;
-
-            if hover_token.load(Ordering::SeqCst) != token {
-                return;
-            }
-
-            let _ = this.update(cx, |this, cx| {
-                if hover_token.load(Ordering::SeqCst) == token && this.diff_popover_visible {
-                    this.diff_popover_visible = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
 
     fn latest_commit(&self) -> Option<&CommitLogEntry> {
         self.commit_log_entries.first()
@@ -539,49 +470,6 @@ impl GitHeader {
 
     // ── Commit log ──────────────────────────────────────────────────
 
-    #[allow(dead_code)]
-    fn toggle_commit_log(&mut self, cx: &mut Context<Self>) {
-        if self.commit_log_visible {
-            self.commit_log_visible = false;
-            cx.notify();
-            return;
-        }
-        self.diff_popover_visible = false;
-
-        self.commit_log_visible = true;
-        self.commit_log_loading = true;
-        self.commit_log_entries.clear();
-        self.commit_log_has_more = false;
-        self.commit_log_branch = None;
-        self.commit_log_branch_picker = false;
-        self.commit_log_branch_filter.clear();
-        self.commit_log_compare_mode = false;
-        self.commit_log_compare_base = None;
-        self.commit_log_compare_head = None;
-        self.commit_log_picker_target = BranchPickerTarget::Graph;
-        self.reset_history_scroll();
-        cx.notify();
-
-        let page = COMMIT_PAGE_SIZE;
-        let provider = self.git_provider.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let (entries, branches) = smol::unblock(move || {
-                let entries = provider.get_commit_log(0, page, None);
-                let branches = provider.list_branches();
-                (entries, branches)
-            })
-            .await;
-
-            let _ = this.update(cx, |this, cx| {
-                this.commit_log_loading = false;
-                this.commit_log_has_more = entries.len() >= page;
-                this.commit_log_entries = entries;
-                this.commit_log_branches = branches;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
 
     /// Scroll the history list back to the top (fresh load, branch switch).
     fn reset_history_scroll(&mut self) {
@@ -654,14 +542,6 @@ impl GitHeader {
         }
     }
 
-    /// Re-shows the commit log WITHOUT reloading (data is kept). Hosts that
-    /// embed the panel permanently (the notagent right panel) call this each
-    /// render: internal flows (branch-compare, backdrop clicks) hide the log
-    /// for the standalone overlay use-case, which would otherwise leave the
-    /// embedded panel blank — "only the Git tab" visible.
-    pub fn ensure_commit_log_visible(&mut self) {
-        self.commit_log_visible = true;
-    }
 
     /// Open the commit log (loads data, sets visible). Called by the git
     /// panel. Idempotent for visibility — but ALWAYS reloads data, because
@@ -670,7 +550,6 @@ impl GitHeader {
     /// to a project whose log was still "visible" from a prior session
     /// silently skipped the reload, requiring a second switch to see data).
     pub fn open_commit_log(&mut self, cx: &mut Context<Self>) {
-        self.diff_popover_visible = false;
         self.commit_log_visible = true;
         self.commit_log_loading = true;
         self.commit_log_entries.clear();
@@ -689,16 +568,14 @@ impl GitHeader {
         let provider = self.git_provider.clone();
         self.working_tree_loading = true;
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let (entries, branches, diff_summaries, wt_status, is_repo) =
-                smol::unblock(move || {
-                    let is_repo = provider.is_git_repo();
-                    let entries = provider.get_commit_log(0, page, None);
-                    let branches = provider.list_branches();
-                    let diff_summaries = provider.get_diff_file_summary();
-                    let wt_status = provider.get_working_tree_status();
-                    (entries, branches, diff_summaries, wt_status, is_repo)
-                })
-                .await;
+            let (entries, branches, wt_status, is_repo) = smol::unblock(move || {
+                let is_repo = provider.is_git_repo();
+                let entries = provider.get_commit_log(0, page, None);
+                let branches = provider.list_branches();
+                let wt_status = provider.get_working_tree_status();
+                (entries, branches, wt_status, is_repo)
+            })
+            .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.commit_log_loading = false;
@@ -707,7 +584,6 @@ impl GitHeader {
                 this.commit_log_has_more = entries.len() >= page;
                 this.commit_log_entries = entries;
                 this.commit_log_branches = branches;
-                this.diff_file_summaries = diff_summaries;
                 this.working_tree_status = Some(wt_status);
                 this.rebuild_commit_rows(cx);
             });
@@ -772,18 +648,16 @@ impl GitHeader {
     pub fn refresh_working_tree_status(&mut self, cx: &mut Context<Self>) {
         self.working_tree_loading = true;
         let provider = self.git_provider.clone();
-        let provider2 = provider.clone();
         let provider3 = provider.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let (wt_status, diff_summaries, has_stash, is_repo) = smol::unblock(move || {
+            let (wt_status, has_stash, is_repo) = smol::unblock(move || {
                 let wt_status = provider.get_working_tree_status();
-                let diff_summaries = provider2.get_diff_file_summary();
                 let has_stash = provider3
                     .stash_list()
                     .map(|s| !s.is_empty())
                     .unwrap_or(false);
                 let is_repo = provider3.is_git_repo();
-                (wt_status, diff_summaries, has_stash, is_repo)
+                (wt_status, has_stash, is_repo)
             })
             .await;
 
@@ -793,7 +667,6 @@ impl GitHeader {
                 // open; the refresh keeps the missing-repo state current.
                 this.repo_missing = !is_repo;
                 this.working_tree_status = Some(wt_status);
-                this.diff_file_summaries = diff_summaries;
                 this.has_stash = has_stash;
                 this.rebuild_commit_rows(cx);
             });
@@ -801,174 +674,10 @@ impl GitHeader {
         .detach();
     }
 
-    /// Whether the commit log is currently visible.
-    pub fn is_commit_log_visible(&self) -> bool {
-        self.commit_log_visible
-    }
 
     // ── Rendering ───────────────────────────────────────────────────
 
-    /// Render the git status bar (branch, commit log button, diff stats).
-    ///
-    /// `current_branch` is the branch name from the git status watcher
-    /// (passed in because the watcher lives in the main app).
-    pub fn render_git_status(
-        &self,
-        status: Option<GitStatus>,
-        t: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let entity_handle = cx.entity().clone();
 
-        match status {
-            Some(status) if status.branch.is_some() => {
-                let has_changes = status.has_changes();
-                let lines_added = status.lines_added;
-                let lines_removed = status.lines_removed;
-                let project_id = self.project_id.clone();
-
-                h_flex()
-                    .flex_shrink_0()
-                    .gap(px(6.0))
-                    .text_size(ui_text_sm(cx))
-                    .line_height(px(12.0))
-                    // Diff stats (clickable, only if there are changes)
-                    .when(has_changes, |d: Div| {
-                        let request_broker = self.request_broker.clone();
-                        let project_id_for_click = self.project_id.clone();
-                        d.child(
-                            project_header::render_diff_stats_badge(lines_added, lines_removed, t)
-                                .id(ElementId::Name(
-                                    format!("git-diff-stats-{}", project_id).into(),
-                                ))
-                                .relative()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(t.bg_hover)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                                    if *hovered {
-                                        this.show_diff_popover(cx);
-                                    } else {
-                                        this.hide_diff_popover(cx);
-                                    }
-                                }))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.hide_diff_popover(cx);
-                                    request_broker.update(cx, |broker, cx| {
-                                        broker.push_overlay_request(
-                                            OverlayRequest::DiffViewer {
-                                                project_id: project_id_for_click.clone(),
-                                                file: None,
-                                                mode: None,
-                                                commit_message: None,
-                                                commits: None,
-                                                commit_index: None,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                }))
-                                // Invisible canvas to capture bounds for popover positioning
-                                .child(
-                                    canvas(
-                                        {
-                                            let entity_handle = entity_handle.clone();
-                                            move |bounds, _window, app| {
-                                                entity_handle.update(app, |this, _cx| {
-                                                    this.diff_stats_bounds = bounds;
-                                                });
-                                            }
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .size_full(),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
-            _ => div().into_any_element(), // Not a git repo - show nothing
-        }
-    }
-
-    /// Render the diff summary popover (anchored below the diff stats badge).
-    pub fn render_diff_popover(&self, t: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        if !self.diff_popover_visible || self.diff_file_summaries.is_empty() {
-            return div().size_0().into_any_element();
-        }
-
-        let entity_handle = cx.entity().clone();
-        let request_broker = self.request_broker.clone();
-        let project_id = self.project_id.clone();
-        let tree_elements = project_header::render_diff_file_list_interactive(
-            &self.diff_file_summaries,
-            move |file_path, _window, cx| {
-                let file_path = file_path.to_string();
-                let pid = project_id.clone();
-                entity_handle.update(cx, |this: &mut GitHeader, cx| {
-                    this.hide_diff_popover(cx);
-                });
-                request_broker.update(cx, |broker, cx| {
-                    broker.push_overlay_request(
-                        OverlayRequest::MainDiffViewer {
-                            project_id: pid,
-                            file: Some(file_path),
-                            mode: None,
-                            commit_message: None,
-                            commits: None,
-                            commit_index: None,
-                        },
-                        cx,
-                    );
-                });
-            },
-            t,
-            cx,
-        );
-
-        let bounds = self.diff_stats_bounds;
-        let position = point(
-            bounds.origin.x,
-            bounds.origin.y + bounds.size.height + px(4.0),
-        );
-
-        deferred(
-            anchored().position(position).snap_to_window().child(
-                div()
-                    .id("diff-summary-popover")
-                    .occlude()
-                    .min_w(px(280.0))
-                    .max_w(px(400.0))
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
-                    .bg(rgb(t.bg_primary))
-                    .border_1()
-                    .border_color(rgb(t.border))
-                    .rounded(px(6.0))
-                    .shadow_lg()
-                    .py(px(6.0))
-                    .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                        if *hovered {
-                            this.hover_token.fetch_add(1, Ordering::SeqCst);
-                        } else {
-                            this.hide_diff_popover(cx);
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_scroll_wheel(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .children(tree_elements),
-            ),
-        )
-        .into_any_element()
-    }
 
     /// Render the commit log as a panel (no popover wrapper).
     /// Used by the right-side git panel in RootView.
@@ -2744,37 +2453,6 @@ impl GitHeader {
         .detach();
     }
 
-    pub fn handle_stash_apply(&mut self, index: usize, cx: &mut Context<Self>) {
-        let provider = self.git_provider.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = smol::unblock(move || provider.stash_apply(index)).await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(e) = result {
-                    this.last_error = Some(e);
-                } else {
-                    this.last_error = None;
-                }
-                this.refresh_working_tree_status(cx);
-            });
-        })
-        .detach();
-    }
-
-    pub fn handle_stash_drop(&mut self, index: usize, cx: &mut Context<Self>) {
-        let provider = self.git_provider.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = smol::unblock(move || provider.stash_drop(index)).await;
-            let _ = this.update(cx, |this, cx| {
-                if let Err(e) = result {
-                    this.last_error = Some(e);
-                } else {
-                    this.last_error = None;
-                }
-                this.refresh_working_tree_status(cx);
-            });
-        })
-        .detach();
-    }
 
     pub fn handle_discard_all_tracked(&mut self, cx: &mut Context<Self>) {
         let provider = self.git_provider.clone();

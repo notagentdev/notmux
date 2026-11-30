@@ -74,14 +74,6 @@ impl AgentState {
             .max_by_key(|s| s.urgency())
     }
 
-    /// True for the states the default `wait` accepts: the agent has settled
-    /// and either needs the user or is ready for the next prompt.
-    pub fn is_settled(self) -> bool {
-        matches!(
-            self,
-            AgentState::Blocked | AgentState::Done | AgentState::Idle
-        )
-    }
 }
 
 impl std::fmt::Display for AgentState {

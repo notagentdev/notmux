@@ -302,10 +302,6 @@ impl DiffViewer {
         .detach();
     }
 
-    /// The fixed line height (whole pixels) the host should reserve per item.
-    pub fn inline_line_height(&self) -> f32 {
-        self.line_height()
-    }
 
     // Horizontal-scroll geometry, exposed so the host can draw a horizontal
     // scrollbar at the bottom of the diff block.
@@ -654,16 +650,6 @@ impl DiffViewer {
         self.finish_view_mode_change(cx);
     }
 
-    /// Explicit counterpart to `toggle_view_mode` (ported API); unused on this
-    /// branch but kept for symmetry with the notmux original.
-    #[allow(dead_code)]
-    fn set_view_mode(&mut self, view_mode: DiffViewMode, cx: &mut Context<Self>) {
-        if self.view_mode == view_mode {
-            return;
-        }
-        self.view_mode = view_mode;
-        self.finish_view_mode_change(cx);
-    }
 
     fn finish_view_mode_change(&mut self, cx: &mut Context<Self>) {
         self.selection.clear();

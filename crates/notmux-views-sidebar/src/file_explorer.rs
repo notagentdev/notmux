@@ -302,12 +302,6 @@ impl FileExplorer {
         }
     }
 
-    pub fn set_context_menu_target(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.context_menu_target != path {
-            self.context_menu_target = path;
-            cx.notify();
-        }
-    }
 
     pub fn clear_context_menu_target(&mut self, cx: &mut Context<Self>) {
         if self.context_menu_target.is_some() {

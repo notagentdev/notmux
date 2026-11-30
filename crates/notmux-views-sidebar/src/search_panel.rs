@@ -97,9 +97,6 @@ impl ContentSearchPanel {
         &self.project_id
     }
 
-    pub fn is_searching(&self) -> bool {
-        self.searching
-    }
 
     pub fn is_case_sensitive(&self) -> bool {
         self.case_sensitive

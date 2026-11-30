@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use notmux_git::{
-    CommitLogEntry, DiffMode, DiffResult, FileDiffSummary, FileStatusRefresh, StashEntry,
+    CommitLogEntry, DiffMode, DiffResult, FileStatusRefresh, StashEntry,
     WorkingTreeStatus,
 };
 
@@ -25,7 +25,6 @@ pub trait GitProvider: Send + Sync + 'static {
         file_path: &str,
         mode: DiffMode,
     ) -> (Option<String>, Option<String>);
-    fn get_diff_file_summary(&self) -> Vec<FileDiffSummary>;
     /// One page of the commit log (`skip`/`count`), newest first. Pages are
     /// appended by callers — a page fetch must never refetch the prefix.
     fn get_commit_log(
@@ -142,10 +141,6 @@ impl GitProvider for LocalGitProvider {
         mode: DiffMode,
     ) -> (Option<String>, Option<String>) {
         notmux_git::get_file_contents_for_diff(std::path::Path::new(&self.path), file_path, mode)
-    }
-
-    fn get_diff_file_summary(&self) -> Vec<FileDiffSummary> {
-        notmux_git::get_diff_file_summary(std::path::Path::new(&self.path))
     }
 
     fn get_commit_log(
@@ -345,18 +340,6 @@ impl GitProvider for RemoteGitProvider {
         }
     }
 
-    fn get_diff_file_summary(&self) -> Vec<FileDiffSummary> {
-        let action = notmux_core::api::ActionRequest::GitDiffSummary {
-            project_id: self.project_id.clone(),
-        };
-        match self.post_action(action) {
-            Ok(Some(value)) => serde_json::from_value(value).unwrap_or_else(|e| {
-                log::warn!("Failed to deserialize diff summary: {}", e);
-                Vec::new()
-            }),
-            _ => Vec::new(),
-        }
-    }
 
     fn get_commit_log(
         &self,

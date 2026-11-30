@@ -178,13 +178,6 @@ impl FileExplorer {
         &self.project_id
     }
 
-    /// Whether the inline rename/new-file/new-folder input currently has
-    /// keyboard focus (the host must not steal focus while the user types).
-    pub fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.active_input
-            .as_ref()
-            .is_some_and(|a| a.input.read(cx).focus_handle(cx).is_focused(window))
-    }
 
     // Host API for the (unwired) standalone files panel.
     #[allow(dead_code)]
@@ -369,13 +362,6 @@ impl FileExplorer {
     }
 
     // Host API for the (unwired) standalone files panel.
-    #[allow(dead_code)]
-    pub fn set_context_menu_target(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.context_menu_target != path {
-            self.context_menu_target = path;
-            cx.notify();
-        }
-    }
 
     pub fn clear_context_menu_target(&mut self, cx: &mut Context<Self>) {
         if self.context_menu_target.is_some() {

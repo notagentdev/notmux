@@ -34,23 +34,6 @@ struct Policy {
 
 const EMPTY: &[&str] = &[];
 
-impl Policy {
-    const fn base() -> Self {
-        Policy {
-            value_options: EMPTY,
-            optional_value_options: EMPTY,
-            variadic_options: EMPTY,
-            non_restorable_commands: EMPTY,
-            dropped_options: EMPTY,
-            dropped_option_prefixes: EMPTY,
-            reject_options: EMPTY,
-            resume_subcommand: None,
-            preserve_first_positional: false,
-            skip_claude_hook_settings: false,
-        }
-    }
-}
-
 // ── Policies ───────────────────────────────────────────────────────────────
 
 static CLAUDE_POLICY: Policy = Policy {
@@ -654,10 +637,6 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
 }
 
 // Keep the unused-field lint quiet for `Policy::base` on non-test builds.
-#[allow(dead_code)]
-fn _policy_base_is_available() -> Policy {
-    Policy::base()
-}
 
 #[cfg(test)]
 mod tests {

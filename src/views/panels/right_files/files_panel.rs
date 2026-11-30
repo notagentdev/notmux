@@ -127,20 +127,6 @@ impl FilesPanel {
         Arc::new(LocalProjectFs::new(self.project_path.clone()))
     }
 
-    /// Whether keyboard focus is inside this panel (the editor or an inline
-    /// explorer input). The app checks this before pulling focus back into
-    /// the chat composer — otherwise typing in the editor would be impossible.
-    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        if let Some(viewer) = &self.viewer
-            && viewer
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        {
-            return true;
-        }
-        self.explorer.read(cx).input_focused(window, cx)
-    }
 
     fn handle_overlay_request(&mut self, request: OverlayRequest, cx: &mut Context<Self>) {
         match request {

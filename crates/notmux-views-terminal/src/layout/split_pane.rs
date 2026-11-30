@@ -399,15 +399,6 @@ pub fn render_git_panel_divider(active_drag: &ActiveDrag, cx: &App) -> impl Into
     })
 }
 
-/// Render the file-explorer panel resize divider (left edge of file-explorer panel).
-pub fn render_file_explorer_panel_divider(active_drag: &ActiveDrag, cx: &App) -> impl IntoElement {
-    let t = theme(cx);
-    let active_drag = active_drag.clone();
-
-    ResizeHandle::new(false, t.border, t.border_active, move |_, _| {
-        *active_drag.borrow_mut() = Some(DragState::FileExplorerPanel);
-    })
-}
 
 /// Render the sidebar resize divider
 pub fn render_sidebar_divider(active_drag: &ActiveDrag, cx: &App) -> impl IntoElement {

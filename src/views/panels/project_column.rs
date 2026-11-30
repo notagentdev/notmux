@@ -1,10 +1,9 @@
 use crate::action_dispatch::ActionDispatcher;
-use crate::git;
 use crate::git::watcher::GitStatusWatcher;
 use crate::services::manager::ServiceManager;
 use crate::terminal::backend::TerminalBackend;
-use crate::theme::{ThemeColors, theme, with_alpha};
-use crate::ui::tokens::{ui_text_md, ui_text_ms, ui_text_sm, ui_text_xl};
+use crate::theme::{theme, with_alpha};
+use crate::ui::tokens::{ui_text_md, ui_text_ms, ui_text_xl};
 use crate::views::layout::editor_registry::EditorRegistry;
 use crate::views::layout::layout_container::LayoutContainer;
 use crate::views::layout::split_pane::ActiveDrag;
@@ -24,7 +23,6 @@ use crate::views::root::TerminalsRegistry;
 use notmux_core::api::ActionRequest;
 use notmux_views_services::service_panel::ServicePanel;
 use notmux_views_terminal::layout::board_pane::{BoardPane, GlobalBoards};
-use notmux_workspace::requests::OverlayRequest;
 
 /// Chrome insets for the column title bars: the window chrome floats over the
 /// first column's title bar on the left (traffic lights + sidebar toggle when
@@ -265,13 +263,6 @@ impl ProjectColumn {
         });
     }
 
-    /// Close the per-project service log panel.
-    #[allow(dead_code)]
-    pub fn close_service_panel(&mut self, cx: &mut Context<Self>) {
-        self.service_panel.update(cx, |sp, cx| {
-            sp.close(cx);
-        });
-    }
 
     /// Show a hook terminal in the hook panel.
     pub fn show_hook_terminal(&mut self, terminal_id: &str, cx: &mut Context<Self>) {
@@ -354,111 +345,6 @@ impl ProjectColumn {
     }
 
     #[allow(dead_code)]
-    fn render_hidden_taskbar(
-        &self,
-        project: &ProjectData,
-        t: ThemeColors,
-        cx: &App,
-    ) -> impl IntoElement {
-        let minimized_terminals = project
-            .layout
-            .as_ref()
-            .map(|l| l.collect_minimized_terminals())
-            .unwrap_or_default();
-        let detached_terminals = project
-            .layout
-            .as_ref()
-            .map(|l| l.collect_detached_terminals())
-            .unwrap_or_default();
-
-        if minimized_terminals.is_empty() && detached_terminals.is_empty() {
-            return div().into_any_element();
-        }
-
-        h_flex()
-            // Minimized terminals
-            .children(
-                minimized_terminals
-                    .into_iter()
-                    .map(|(terminal_id, layout_path)| {
-                        let workspace = self.workspace.clone();
-                        let project_id = self.project_id.clone();
-
-                        let terminal_name = {
-                            let osc_title = self
-                                .terminals
-                                .lock()
-                                .get(&terminal_id)
-                                .and_then(|t| t.title());
-                            project.terminal_display_name(&terminal_id, osc_title)
-                        };
-
-                        div()
-                            .id(ElementId::Name(format!("minimized-{}", terminal_id).into()))
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .border_l_1()
-                            .border_color(rgb(t.border))
-                            .hover(|s| s.bg(rgb(t.bg_hover)))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(ui_text_sm(cx))
-                            .child(
-                                svg()
-                                    .path("icons/terminal-minimized.svg")
-                                    .size(px(10.0))
-                                    .text_color(rgb(t.text_muted)),
-                            )
-                            .child(div().text_color(rgb(t.text_primary)).child(terminal_name))
-                            .on_click(move |_, _window, cx| {
-                                workspace.update(cx, |ws, cx| {
-                                    ws.restore_terminal(&project_id, &layout_path, cx);
-                                });
-                            })
-                    }),
-            )
-            // Detached terminals (with different styling)
-            .children(
-                detached_terminals
-                    .into_iter()
-                    .map(|(terminal_id, _layout_path)| {
-                        let workspace = self.workspace.clone();
-                        let terminal_id_for_click = terminal_id.clone();
-
-                        let terminal_name = {
-                            let osc_title = self
-                                .terminals
-                                .lock()
-                                .get(&terminal_id)
-                                .and_then(|t| t.title());
-                            project.terminal_display_name(&terminal_id, osc_title)
-                        };
-
-                        div()
-                            .id(ElementId::Name(format!("detached-{}", terminal_id).into()))
-                            .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .border_l_1()
-                            .border_color(rgb(t.border))
-                            .bg(rgb(t.bg_hover))
-                            .hover(|s| s.bg(rgb(t.bg_selection)))
-                            .text_size(ui_text_sm(cx))
-                            .text_color(rgb(t.text_primary))
-                            .child(format!("\u{2197} {}", terminal_name))
-                            .on_click(move |_, _window, cx| {
-                                workspace.update(cx, |ws, cx| {
-                                    ws.attach_terminal(&terminal_id_for_click, cx);
-                                });
-                            })
-                    }),
-            )
-            .into_any_element()
-    }
-
-    #[allow(dead_code)]
     /// The title-bar button behind the project name that switches the column
     /// between its terminals and its board tab.
     fn render_board_button(&self, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -495,188 +381,6 @@ impl ProjectColumn {
                     });
                 }
             })
-    }
-
-    fn render_header(&self, project: &ProjectData, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx);
-        let workspace = self.workspace.clone();
-        let project_id = self.project_id.clone();
-        let effective_color = self.workspace.read(cx).effective_folder_color(project);
-        let folder_color = t.get_folder_color(effective_color);
-
-        // Fetch git status once for both header badge and git status area
-        let git_status = self
-            .git_watcher
-            .as_ref()
-            .and_then(|w| w.read(cx).get(&self.project_id).cloned())
-            .or_else(|| {
-                self.workspace
-                    .read(cx)
-                    .remote_snapshot(&self.project_id)
-                    .and_then(|snap| snap.git_status.as_ref())
-                    .map(|g| git::GitStatus {
-                        branch: g.branch.clone(),
-                        lines_added: g.lines_added,
-                        lines_removed: g.lines_removed,
-                        pr_info: None,
-                    })
-            });
-
-        v_flex().child(
-            div()
-                .id("project-header")
-                .group("project-header")
-                .h(px(34.0))
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .bg(rgb(t.bg_header))
-                .border_b_1()
-                .border_color(rgb(t.border))
-                .on_mouse_down(MouseButton::Right, {
-                    let request_broker = self.request_broker.clone();
-                    let project_id = self.project_id.clone();
-                    move |event, _window, cx| {
-                        cx.stop_propagation();
-                        request_broker.update(cx, |broker, cx| {
-                            broker.push_overlay_request(
-                                OverlayRequest::ContextMenu {
-                                    project_id: project_id.clone(),
-                                    position: event.position,
-                                },
-                                cx,
-                            );
-                        });
-                    }
-                })
-                .child(
-                    h_flex()
-                        .gap(px(6.0))
-                        .overflow_hidden()
-                        .child(if project.worktree_info.is_some() {
-                            div()
-                                .flex_shrink_0()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(rgb(folder_color))
-                                .into_any_element()
-                        } else {
-                            div()
-                                .flex_shrink_0()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(folder_color))
-                                .into_any_element()
-                        })
-                        .child({
-                            let display_name = if let Some(ref wt_info) = project.worktree_info {
-                                let ws = self.workspace.read(cx);
-                                ws.project(&wt_info.parent_project_id)
-                                    .map(|p| p.name.clone())
-                                    .unwrap_or_else(|| project.name.clone())
-                            } else {
-                                project.name.clone()
-                            };
-                            let path_for_tooltip = project.path.clone();
-                            let project_id_for_click = self.project_id.clone();
-                            let request_broker_for_click = self.request_broker.clone();
-                            div()
-                                .id("project-name")
-                                .flex_shrink_0()
-                                .text_size(ui_text_md(cx))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.text_primary))
-                                .line_height(px(14.0))
-                                .text_ellipsis()
-                                .cursor_pointer()
-                                .rounded(px(3.0))
-                                .px(px(2.0))
-                                .hover(|s| s.bg(rgb(t.bg_hover)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_, _, cx| {
-                                    request_broker_for_click.update(cx, |broker, cx| {
-                                        broker.push_overlay_request(
-                                            OverlayRequest::FileBrowser {
-                                                project_id: project_id_for_click.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                })
-                                .tooltip(move |_window, cx| {
-                                    Tooltip::new(path_for_tooltip.clone()).build(_window, cx)
-                                })
-                                .child(display_name)
-                        })
-                        // Git status (delegated to GitHeader entity)
-                        .child({
-                            self.git_header
-                                .update(cx, |gh, cx| gh.render_git_status(git_status, &t, cx))
-                        }),
-                )
-                .child(
-                    // Right side: minimized taskbar + controls
-                    h_flex()
-                        .gap(px(8.0))
-                        .child(self.render_hidden_taskbar(project, t, cx))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(2.0))
-                                .opacity(0.0)
-                                .group_hover("project-header", |s| s.opacity(1.0))
-                                .child(
-                                    div()
-                                        .id("fullscreen-project-btn")
-                                        .cursor_pointer()
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(rgb(t.bg_hover)))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(move |_, _window, cx| {
-                                            cx.stop_propagation();
-                                            workspace.update(cx, |ws, cx| {
-                                                ws.set_focused_project(
-                                                    Some(project_id.clone()),
-                                                    cx,
-                                                );
-                                            });
-                                        })
-                                        .child(
-                                            svg()
-                                                .path("icons/focus.svg")
-                                                .size(px(14.0))
-                                                .text_color(rgb(t.border_active)),
-                                        )
-                                        .tooltip(|_window, cx| {
-                                            Tooltip::new("Focus Project").build(_window, cx)
-                                        }),
-                                ),
-                        )
-                        // Hook indicator (delegated to HookPanel entity)
-                        .child({
-                            self.hook_panel
-                                .update(cx, |hp, cx| hp.render_hook_indicator(&t, cx))
-                        })
-                        // Service indicator (delegated to ServicePanel entity)
-                        .child({
-                            self.service_panel
-                                .update(cx, |sp, cx| sp.render_service_indicator(&t, cx))
-                        }),
-                ),
-        )
     }
 
     /// Render empty state for bookmark projects (no terminal)
@@ -1187,11 +891,6 @@ impl Render for ProjectColumn {
                     .child({
                         self.service_panel
                             .update(cx, |sp, cx| sp.render_panel(&t, cx))
-                    })
-                    // Diff popover (delegated to GitHeader entity)
-                    .child({
-                        self.git_header
-                            .update(cx, |gh, cx| gh.render_diff_popover(&t, cx))
                     })
                     .into_any_element()
             }

@@ -165,25 +165,6 @@ impl HookPanel {
         cx.notify();
     }
 
-    /// Toggle the panel open with the first hook, or close if already open.
-    pub fn toggle(&mut self, cx: &mut Context<Self>) {
-        if self.panel_open {
-            self.close(cx);
-        } else {
-            // Open with the first hook terminal, or just open empty
-            let first_tid = self
-                .workspace
-                .read(cx)
-                .project(&self.project_id)
-                .and_then(|p| p.hook_terminals.keys().next().cloned());
-            if let Some(tid) = first_tid {
-                self.show_hook(&tid, cx);
-            } else {
-                self.panel_open = true;
-                cx.notify();
-            }
-        }
-    }
 
     /// Close the hook panel.
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -314,72 +295,6 @@ impl HookPanel {
 
     // ── Rendering ───────────────────────────────────────────────────
 
-    /// Render the hook indicator button for the project header.
-    pub fn render_hook_indicator(&self, t: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        let hooks = self.get_hook_list(cx);
-
-        if hooks.is_empty() {
-            return div().into_any_element();
-        }
-
-        // Compute aggregate status color
-        let has_failed = hooks
-            .iter()
-            .any(|(_, e)| matches!(e.status, HookTerminalStatus::Failed { .. }));
-        let has_running = hooks
-            .iter()
-            .any(|(_, e)| e.status == HookTerminalStatus::Running);
-        let all_succeeded = hooks
-            .iter()
-            .all(|(_, e)| e.status == HookTerminalStatus::Succeeded);
-
-        let dot_color = if has_failed {
-            t.term_red
-        } else if has_running {
-            t.term_yellow
-        } else if all_succeeded {
-            t.success
-        } else {
-            t.text_muted
-        };
-
-        let tooltip_text = format!(
-            "{} hook{}",
-            hooks.len(),
-            if hooks.len() == 1 { "" } else { "s" }
-        );
-        let entity = cx.entity().downgrade();
-
-        div()
-            .id("hook-indicator-btn")
-            .cursor_pointer()
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            .hover(|s| s.bg(rgb(t.bg_hover)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, _window, cx| {
-                cx.stop_propagation();
-                if let Some(e) = entity.upgrade() {
-                    e.update(cx, |this, cx| {
-                        this.toggle(cx);
-                    });
-                }
-            })
-            .child(
-                svg()
-                    .path("icons/terminal.svg")
-                    .size(px(12.0))
-                    .text_color(rgb(dot_color)),
-            )
-            .tooltip(move |_window, cx| Tooltip::new(tooltip_text.clone()).build(_window, cx))
-            .into_any_element()
-    }
 
     /// Render the hook panel (resize handle + tab header + terminal pane).
     pub fn render_panel(&self, t: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {

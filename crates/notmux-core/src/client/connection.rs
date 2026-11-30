@@ -94,24 +94,12 @@ impl<H: ConnectionHandler> RemoteClient<H> {
         &self.status
     }
 
-    pub fn status_mut(&mut self) -> &mut ConnectionStatus {
-        &mut self.status
-    }
-
     pub fn set_status(&mut self, status: ConnectionStatus) {
         self.status = status;
     }
 
     pub fn remote_state(&self) -> Option<&StateResponse> {
         self.remote_state.as_ref()
-    }
-
-    pub fn remote_state_mut(&mut self) -> Option<&mut StateResponse> {
-        self.remote_state.as_mut()
-    }
-
-    pub fn set_remote_state(&mut self, state: Option<StateResponse>) {
-        self.remote_state = state;
     }
 
     /// Update the shared token so WS reconnect loop uses the latest token.

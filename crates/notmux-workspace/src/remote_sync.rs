@@ -57,17 +57,11 @@ impl RemoteSyncState {
         self.snapshots.get(project_id)
     }
 
-    pub fn snapshot_mut(&mut self, project_id: &str) -> &mut RemoteProjectSnapshot {
-        self.snapshots.entry(project_id.to_string()).or_default()
-    }
 
     pub fn set_snapshot(&mut self, project_id: &str, snapshot: RemoteProjectSnapshot) {
         self.snapshots.insert(project_id.to_string(), snapshot);
     }
 
-    pub fn remove_snapshot(&mut self, project_id: &str) {
-        self.snapshots.remove(project_id);
-    }
 
     /// Remove all snapshots whose project ID starts with the given prefix.
     pub fn retain_not_starting_with(&mut self, prefix: &str) {

@@ -30,19 +30,6 @@ impl<P: Selectable + Default> SelectionState<P> {
         }
     }
 
-    /// Start a new selection at the given position.
-    pub fn start_at(&mut self, pos: P) {
-        self.start = Some(pos.clone());
-        self.end = Some(pos);
-        self.is_selecting = true;
-    }
-
-    /// Update the end position during drag.
-    pub fn update_end(&mut self, pos: P) {
-        if self.is_selecting {
-            self.end = Some(pos);
-        }
-    }
 
     /// Finish the selection (stop dragging).
     pub fn finish(&mut self) {

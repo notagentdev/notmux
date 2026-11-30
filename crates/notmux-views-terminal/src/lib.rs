@@ -121,12 +121,6 @@ pub fn terminal_view_settings(cx: &gpui::App) -> TerminalViewSettings {
         })
 }
 
-/// Write terminal view settings to ExtensionSettingsStore.
-pub fn set_terminal_view_settings(settings: &TerminalViewSettings, cx: &mut gpui::App) {
-    if let Ok(value) = serde_json::to_value(settings) {
-        notmux_extensions::ExtensionSettingsStore::update(SETTINGS_ID, value, cx);
-    }
-}
 
 /// Callback type for registering content panes for dirty notification.
 pub type RegisterContentPaneFn =

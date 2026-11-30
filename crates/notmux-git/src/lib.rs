@@ -340,13 +340,6 @@ pub fn refresh_git_status(path: &Path) -> Option<GitStatus> {
     status
 }
 
-/// Invalidate cache for a specific path (call when you know files changed)
-#[allow(dead_code)]
-pub fn invalidate_cache(path: &Path) {
-    with_cache(|cache| {
-        cache.remove(path);
-    });
-}
 
 /// Get per-file diff summary for a repository.
 /// Returns a list of files with their add/remove counts.

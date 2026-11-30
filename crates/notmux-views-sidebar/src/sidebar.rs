@@ -333,15 +333,6 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// Toggle between Projects and Files views.
-    pub fn toggle_view(&mut self, cx: &mut Context<Self>) {
-        let next = match self.view {
-            SidebarView::Projects => SidebarView::Files,
-            SidebarView::Files => SidebarView::Projects,
-            SidebarView::Search => SidebarView::Projects,
-        };
-        self.set_view(next, cx);
-    }
 
     pub fn set_project_fs_builder(&mut self, f: BuildProjectFsFn) {
         self.build_project_fs = Some(f);
