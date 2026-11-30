@@ -1930,6 +1930,9 @@ impl Render for RootView {
                                         .h(px(notmux_ui::tokens::TITLE_BAR_STRIP_H))
                                         .w_full()
                                         .flex_shrink_0()
+                                        // Windows: the OS drags via this hit-test
+                                        // area (start_window_move is a no-op there).
+                                        .window_control_area(WindowControlArea::Drag)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, _| {
