@@ -606,12 +606,29 @@ impl ServerClient {
         }
     }
 
-    /// Report the state of the agent in a terminal (its hooks).
+    /// Report the state of the agent in a terminal (its hooks). Returns once
+    /// the server has taken it: a hook process exits right after reporting,
+    /// and a message the server has not read yet is lost when it tears the
+    /// connection down (it does, once writing to the gone client fails).
     pub fn set_agent_state(&self, terminal_id: &str, state: &str) -> Result<()> {
         self.send_message(&ClientMessage::SetAgentState {
             terminal_id: terminal_id.to_string(),
             state: state.to_string(),
-        })
+        })?;
+        self.sync()
+    }
+
+    /// Wait until the server has handled everything this client sent
+    /// before: it handles one connection's messages in order, so the answer
+    /// to a request comes after them.
+    pub fn sync(&self) -> Result<()> {
+        match self.request(|request| ClientMessage::GetLayout {
+            request,
+            key: String::new(),
+        })? {
+            Reply::Layout { .. } => Ok(()),
+            other => anyhow::bail!("unexpected reply to sync: {other:?}"),
+        }
     }
 
     /// Set (`Some`) or clear (`None`) metadata values of a terminal.
