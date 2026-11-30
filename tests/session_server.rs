@@ -268,8 +268,11 @@ fn hook_commands_report_agent_states_to_the_server() -> Result<()> {
     // The CLI finds the server of its config directory; start it there.
     let server = TestServer::start_for_cli("hooks")?;
     let config = server.config.clone();
+    // A script, not a link to `sleep`: on the Linux CI runner such a link
+    // exited at once.
     let agent = server.dir.join("notagent-lite");
-    std::os::unix::fs::symlink("/bin/sleep", &agent)?;
+    std::fs::write(&agent, "#!/bin/sh\nsleep 60\n")?;
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let (client, _rx) = server.connect("hooks")?;
     client.spawn("t-agent", shell(&format!("exec '{}' 60", agent.display())), false, size(40, 6))?;
     let state = |client: &ServerClient| -> Option<String> {
