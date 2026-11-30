@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "notmux"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
