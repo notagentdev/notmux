@@ -328,16 +328,11 @@ impl AgentStatus {
         }
     }
 
-    /// The indicator for this state: the app's (spinner while working,
-    /// nothing when idle) with the app theme, else herdr's `dots` or
-    /// `symbols`.
+    /// The indicator for this state: herdr's `dots` or `symbols`; the app
+    /// theme shows the app's spinner while working.
     pub fn indicator(self, palette: &Palette, symbols: bool) -> &'static str {
-        if palette.app_style {
-            return match self {
-                Self::Working => spinner_frame(),
-                Self::Idle => "",
-                Self::Blocked | Self::Done | Self::Unknown => "●",
-            };
+        if palette.app_style && self == Self::Working {
+            return spinner_frame();
         }
         self.icon(symbols)
     }

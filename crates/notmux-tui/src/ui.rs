@@ -28,12 +28,9 @@ fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-/// The state icon of a sidebar row. The app style shows no icon for an idle
-/// agent; a blank keeps its column, so the names stay aligned with the rows
-/// that show one.
+/// The state icon of a sidebar row.
 fn row_icon(app: &App, status: AgentStatus) -> Value {
     let icon = status.indicator(&app.palette, app.config.ui.symbol_indicators);
-    let icon = if icon.is_empty() { " " } else { icon };
     Value::Icon(icon.into(), Style::new().fg(status.color(&app.palette)))
 }
 
@@ -540,10 +537,10 @@ fn draw_projects(app: &mut App, frame: &mut Frame, area: Rect, navigate: Option<
                 // and the name; below, always, the branch with ahead/behind.
                 let indent = "  ".repeat(usize::from(project.depth));
                 let (icon, icon_style) = match status {
-                    Some(s) => {
-                        let icon = s.indicator(&p, app.config.ui.symbol_indicators);
-                        (if icon.is_empty() { "○" } else { icon }, Style::new().fg(s.color(&p)))
-                    }
+                    Some(s) => (
+                        s.indicator(&p, app.config.ui.symbol_indicators),
+                        Style::new().fg(s.color(&p)),
+                    ),
                     None => ("·", Style::new().fg(p.overlay0)),
                 };
                 let name_style = if active {
