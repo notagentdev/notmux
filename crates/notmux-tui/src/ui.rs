@@ -28,6 +28,15 @@ fn truncate(text: &str, width: usize) -> String {
     out
 }
 
+/// The state icon of a sidebar row. The app style shows no icon for an idle
+/// agent; a blank keeps its column, so the names stay aligned with the rows
+/// that show one.
+fn row_icon(app: &App, status: AgentStatus) -> Value {
+    let icon = status.indicator(&app.palette, app.config.ui.symbol_indicators);
+    let icon = if icon.is_empty() { " " } else { icon };
+    Value::Icon(icon.into(), Style::new().fg(status.color(&app.palette)))
+}
+
 fn status_span(app: &App, status: Option<AgentStatus>) -> Option<Span<'static>> {
     status.map(|s| {
         Span::styled(
@@ -160,11 +169,11 @@ fn hidden_cursor_position(pane: Option<Position>, last_visible: Option<Position>
 /// compact form when the full one does not fit (notherdr's resource bar).
 fn draw_resource_bar(app: &App, frame: &mut Frame, area: Rect) {
     let p = app.palette;
-    // No band of its own: on the terminal's background the bar meets the
-    // window's bottom padding instead of floating above it (herdr with
-    // `panel_bg = "reset"`).
-    // herdr: overlay0 on panel_bg (the user's theme sets panel_bg = reset).
-    let style = Style::new().fg(p.overlay0).bg(p.panel_bg);
+    // No band of its own: on the terminal's background (the main color),
+    // as the panes' tab strips, so the bar meets the window's bottom padding
+    // instead of floating above it. Not `panel_bg`: the app theme makes that
+    // a lighter surface.
+    let style = Style::new().fg(p.overlay0).bg(ratatui::style::Color::Reset);
     frame.render_widget(Block::new().style(style), area);
     let (full, compact) = app
         .current_resources()
@@ -328,9 +337,7 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
         let metadata = app.workspace_metadata.get(&name).cloned().unwrap_or_default();
         let resolve = |token: &str| -> Option<Value> {
             match token {
-                "state_icon" => status.map(|s| {
-                    Value::Icon(s.indicator(&p, app.config.ui.symbol_indicators).into(), Style::new().fg(s.color(&p)))
-                }),
+                "state_icon" => status.map(|s| row_icon(app, s)),
                 "state_text" => status.map(|s| Value::Text(s.text().into(), Style::new().fg(s.color(&p)))),
                 "workspace" => Some(Value::Text(
                     name.clone(),
@@ -405,9 +412,7 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
         let resolve = |token: &str| -> Option<Value> {
             let text = |s: String, style: Style| (!s.is_empty()).then_some(Value::Text(s, style));
             match token {
-                "state_icon" => status.map(|s| {
-                    Value::Icon(s.indicator(&p, app.config.ui.symbol_indicators).into(), Style::new().fg(s.color(&p)))
-                }),
+                "state_icon" => status.map(|s| row_icon(app, s)),
                 "state_text" => status.map(|s| Value::Text(s.text().into(), Style::new().fg(s.color(&p)))),
                 "machine" => many.then(|| Value::Text(entry.pane.host.clone(), secondary)),
                 "workspace" => text(workspace.clone(), name_style),
@@ -622,8 +627,9 @@ fn draw_mode_bar(app: &App, frame: &mut Frame, bar: Rect) -> Option<Position> {
         return None;
     }
     let p = &app.palette;
-    let base = Style::new().fg(p.overlay0).bg(p.panel_bg);
-    let key = Style::new().fg(p.accent).bg(p.panel_bg).add_modifier(Modifier::BOLD);
+    // The resource bar's row: on the terminal's background, as the bar.
+    let base = Style::new().fg(p.overlay0).bg(ratatui::style::Color::Reset);
+    let key = Style::new().fg(p.accent).bg(ratatui::style::Color::Reset).add_modifier(Modifier::BOLD);
     let mode_fg = match p.panel_bg {
         ratatui::style::Color::Reset => p.surface_dim,
         color => color,

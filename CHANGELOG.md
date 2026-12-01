@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-01
+
+### Fixed
+
+- `notmux tui`: the resource bar (and the mode bar in its row) is on the
+  main background again, not on a lighter band, with an app theme.
+- `notmux tui`: an idle agent or workspace without a state icon keeps the
+  icon's column in the sidebar, so the names stay aligned.
+
 ## [0.3.1] - 2026-12-01
 
 ### Changed
