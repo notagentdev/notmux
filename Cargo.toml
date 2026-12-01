@@ -7,7 +7,7 @@ resolver = "2"
 # check each other's version at the session server's hello).
 # scripts/tag-version bumps this first `version =` line.
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 
 # Keep GPUI's sum_tree implementation without Zed's GPL profiling dependencies.
 [patch."https://github.com/zed-industries/zed"]
