@@ -339,9 +339,12 @@ interrupt the client: it reconnects and continues.
   enclosing tmux, NotMux, herdr, the terminal emulator) removed. Over SSH, the
   remote server builds them from its own environment, cleaned the same way.
   Nothing is frozen into a long-lived process or saved on disk.
-- **Two clients never fight over a terminal's size.** A client resizes a
-  terminal when its own view of it changes; a resize by another client is
-  followed, not undone.
+- **Two clients never fight over a terminal's size.** Every client tells the
+  server the size of its view of a terminal; the server gives the terminal
+  the size of the client the user works in (herdr's foreground client: the
+  latest typing, paste, click or scroll; this client also claims it on any
+  input in its own chrome, at most once a second). A client that leaves hands
+  the size to the one active before it.
 - **A listing never removes a terminal it could not know yet**: terminals
   this client started after a listing was asked for stay.
 - **The terminal is always restored**, on detach, on errors and on panics.

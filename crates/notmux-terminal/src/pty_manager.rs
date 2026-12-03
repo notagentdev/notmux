@@ -1864,6 +1864,14 @@ impl crate::terminal::TerminalTransport for PtyManager {
         self.resize(terminal_id, cols, rows)
     }
 
+    fn mark_active(&self, terminal_id: &str, cols: u16, rows: u16) {
+        if let Some(server) = &self.server
+            && self.server_terminals.lock().contains_key(terminal_id)
+        {
+            server.resize_active(terminal_id, crate::pty_server::TermSize { cols, rows });
+        }
+    }
+
     fn uses_mouse_backend(&self) -> bool {
         self.uses_mouse_backend()
     }

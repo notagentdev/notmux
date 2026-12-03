@@ -333,6 +333,11 @@ impl Element for TerminalElement {
             rs.size.cell_width = cell_width_f;
             rs.size.cell_height = line_height_f;
         }
+        // The window in front: the user works here, so this size wins over
+        // the other clients' of the session server (a TUI elsewhere).
+        if window.is_window_active() && self.terminal.is_resize_owner_local() {
+            self.terminal.mark_active();
+        }
 
         // Paint background using theme color (different for focused vs unfocused)
         let is_focused = self.focus_handle.is_focused(window);

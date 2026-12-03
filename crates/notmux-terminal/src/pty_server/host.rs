@@ -362,6 +362,10 @@ struct Entry {
     /// resize always reaches the program, so full-screen programs redraw
     /// for the new client even when the size did not change.
     needs_redraw: HashSet<u64>,
+    /// The size each client wants (its area for the terminal) and when it
+    /// said so. The terminal gets the one of the client active last
+    /// (`wanted_size`).
+    sizes: HashMap<u64, (TermSize, u64)>,
     /// Start order; listings are sorted by it.
     seq: u64,
     /// Replay end offset last written to disk.
@@ -408,6 +412,7 @@ impl Entry {
             screen_agent_state: None,
             listed_agent: None,
             needs_redraw: HashSet::new(),
+            sizes: HashMap::new(),
             seq,
             persisted_offset: 0,
             metadata: std::collections::BTreeMap::new(),
@@ -517,6 +522,27 @@ struct HostState {
     dirty: bool,
     /// Cell size in pixels the last client reported (Kitty images).
     cell: Option<(u32, u32)>,
+    /// When each client last had input for a terminal (typed, pasted,
+    /// clicked, scrolled), as herdr's foreground client: the client the
+    /// user works in sizes the terminals it shows.
+    activity: HashMap<u64, u64>,
+    /// The client with the latest input.
+    foreground: Option<u64>,
+    /// Counter for `activity` and the order of the wanted sizes.
+    stamp: u64,
+    /// Terminals whose wanted size may have changed with a client that
+    /// left (`settle_sizes`).
+    sizes_changed: Vec<String>,
+}
+
+/// The size a terminal gets: the one wanted by the client with the latest
+/// input; among clients without input, the size wanted last.
+fn wanted_size(entry: &Entry, activity: &HashMap<u64, u64>) -> Option<TermSize> {
+    entry
+        .sizes
+        .iter()
+        .max_by_key(|(client, (_, order))| (activity.get(client).copied().unwrap_or(0), *order))
+        .map(|(_, (size, _))| *size)
 }
 
 /// Cell size assumed until a client reports one.
@@ -608,12 +634,24 @@ impl HostState {
 
     fn drop_client(&mut self, client: u64) {
         self.clients.remove(&client);
-        for entry in self.terminals.values_mut() {
+        self.activity.remove(&client);
+        if self.foreground == Some(client) {
+            self.foreground = None;
+        }
+        for (terminal_id, entry) in &mut self.terminals {
             entry.subscribers.remove(&client);
             entry.viewers.remove(&client);
             entry.stale_viewers.remove(&client);
             entry.needs_redraw.remove(&client);
+            if entry.sizes.remove(&client).is_some() {
+                self.sizes_changed.push(terminal_id.clone());
+            }
         }
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.stamp += 1;
+        self.stamp
     }
 
     /// Send the viewers of a terminal what changed on its screen since
@@ -824,6 +862,68 @@ impl Host {
         }
         entry.surface_dirty = true;
         let _ = self.surface_wake.try_send(());
+    }
+
+    /// Give a terminal the size of its client with the latest input
+    /// (`wanted_size`). `except` is not told when it wanted that size
+    /// itself. `false` when the size stays.
+    fn apply_wanted_size(&self, state: &mut HostState, terminal_id: &str, except: Option<u64>) -> bool {
+        let (size, except) = {
+            let HostState { terminals, activity, .. } = &mut *state;
+            let Some(entry) = terminals.get_mut(terminal_id) else {
+                return false;
+            };
+            let Some(size) = wanted_size(entry, activity) else {
+                return false;
+            };
+            let Some(pty) = entry.pty.as_ref() else {
+                return false;
+            };
+            if entry.size == size {
+                return false;
+            }
+            pty.resize(size.cols, size.rows);
+            entry.screen.resize_grid_only(size.cols, size.rows);
+            entry.size = size;
+            self.screen_changed(entry);
+            let except = except.filter(|c| entry.sizes.get(c).map(|(wanted, _)| *wanted) == Some(size));
+            (size, except)
+        };
+        state.dirty = true;
+        let message = ServerMessage::Resized {
+            terminal_id: terminal_id.to_string(),
+            size,
+        };
+        state.notify(terminal_id, &message, except);
+        true
+    }
+
+    /// A client had input: it becomes the foreground client, and the
+    /// terminals it shows take its sizes.
+    fn client_active(&self, state: &mut HostState, client: u64) {
+        let stamp = state.next_stamp();
+        state.activity.insert(client, stamp);
+        if state.foreground == Some(client) {
+            return;
+        }
+        state.foreground = Some(client);
+        let shown: Vec<String> = state
+            .terminals
+            .iter()
+            .filter(|(_, entry)| entry.sizes.contains_key(&client))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for terminal_id in shown {
+            self.apply_wanted_size(state, &terminal_id, None);
+        }
+    }
+
+    /// Terminals a departed client sized take the size of the client
+    /// active next.
+    fn settle_sizes(&self, state: &mut HostState) {
+        for terminal_id in std::mem::take(&mut state.sizes_changed) {
+            self.apply_wanted_size(state, &terminal_id, None);
+        }
     }
 
     /// Tell the extension a terminal ended, off the caller's thread (which
@@ -1369,6 +1469,12 @@ fn serve_client(host: Arc<Host>, stream: Stream, token: Option<String>) {
                     // As typed: the view follows the output again.
                     entry.screen.send_bytes(&bytes);
                     host.screen_changed(entry);
+                    // Typing in a client that shows the server's surface
+                    // (raw subscribers also send their emulator's answers
+                    // to queries, which are no sign of the user).
+                    if entry.viewers.contains(&client) {
+                        host.client_active(&mut state, client);
+                    }
                 }
             }
             Ok(Some(Frame::Surface(_))) => {
@@ -1384,7 +1490,11 @@ fn serve_client(host: Arc<Host>, stream: Stream, token: Option<String>) {
             }
         }
     }
-    host.state.lock().drop_client(client);
+    {
+        let mut state = host.state.lock();
+        state.drop_client(client);
+        host.settle_sizes(&mut state);
+    }
     reader.shutdown();
     log::info!("server: client {client} disconnected");
 }
@@ -1509,6 +1619,8 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
             if let Some(entry) = state.terminals.get_mut(&terminal_id) {
                 apply_op(entry, op);
                 host.screen_changed(entry);
+                // Pasting, clicking, scrolling: the user works in this client.
+                host.client_active(&mut state, client);
             }
         }
         ClientMessage::Query {
@@ -1545,41 +1657,53 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
             }
         }
         ClientMessage::Detach { terminal_id } => {
-            if let Some(entry) = host.state.lock().terminals.get_mut(&terminal_id) {
-                entry.subscribers.remove(&client);
-                entry.viewers.remove(&client);
-                entry.stale_viewers.remove(&client);
-                entry.needs_redraw.remove(&client);
+            let mut state = host.state.lock();
+            let sized = match state.terminals.get_mut(&terminal_id) {
+                Some(entry) => {
+                    entry.subscribers.remove(&client);
+                    entry.viewers.remove(&client);
+                    entry.stale_viewers.remove(&client);
+                    entry.needs_redraw.remove(&client);
+                    entry.sizes.remove(&client).is_some()
+                }
+                None => false,
+            };
+            if sized {
+                host.apply_wanted_size(&mut state, &terminal_id, None);
             }
         }
-        ClientMessage::Resize { terminal_id, size } => {
+        ClientMessage::Resize {
+            terminal_id,
+            size,
+            active,
+        } => {
             let mut state = host.state.lock();
-            let Some(entry) = state.terminals.get_mut(&terminal_id) else {
-                return;
-            };
-            let Some(pty) = entry.pty.as_ref() else {
-                return;
-            };
-            let first_after_attach = entry.needs_redraw.remove(&client);
-            if entry.size == size {
-                if first_after_attach && size.rows > 1 {
-                    // Same size: a resize to the same value raises no
-                    // SIGWINCH, so step one row down and back.
-                    pty.resize(size.cols, size.rows - 1);
-                    pty.resize(size.cols, size.rows);
+            if active {
+                host.client_active(&mut state, client);
+            }
+            let order = state.next_stamp();
+            let first_after_attach = {
+                let Some(entry) = state.terminals.get_mut(&terminal_id) else {
+                    return;
+                };
+                if entry.pty.is_none() {
+                    return;
                 }
+                entry.sizes.insert(client, (size, order));
+                entry.needs_redraw.remove(&client)
+            };
+            if host.apply_wanted_size(&mut state, &terminal_id, Some(client)) || !first_after_attach {
                 return;
             }
-            pty.resize(size.cols, size.rows);
-            entry.screen.resize_grid_only(size.cols, size.rows);
-            entry.size = size;
-            host.screen_changed(entry);
-            state.dirty = true;
-            let message = ServerMessage::Resized {
-                terminal_id: terminal_id.clone(),
-                size,
-            };
-            state.notify(&terminal_id, &message, Some(client));
+            // The size stays: a resize to the same value raises no SIGWINCH,
+            // so step one row down and back for the new client's redraw.
+            if let Some(entry) = state.terminals.get(&terminal_id)
+                && let Some(pty) = entry.pty.as_ref()
+                && entry.size.rows > 1
+            {
+                pty.resize(entry.size.cols, entry.size.rows - 1);
+                pty.resize(entry.size.cols, entry.size.rows);
+            }
         }
         ClientMessage::Kill { terminal_id } => kill(host, &terminal_id, Some(client)),
         ClientMessage::Extension { request, body } => {
@@ -2651,6 +2775,31 @@ mod tests {
     use super::*;
     use crate::pty_server::protocol::ExactCommand;
     use crate::pty_server::{ClientEvent, LocalServer};
+
+    #[test]
+    fn the_client_with_the_latest_input_sizes_the_terminal() {
+        let size = |cols: u16| TermSize { cols, rows: 24 };
+        let mut entry = Entry::new("t", size(80), 1);
+        let mut activity = HashMap::new();
+        assert_eq!(wanted_size(&entry, &activity), None, "no client wanted a size yet");
+        // Without input anywhere the size wanted last wins.
+        entry.sizes.insert(1, (size(100), 1));
+        entry.sizes.insert(2, (size(60), 2));
+        assert_eq!(wanted_size(&entry, &activity), Some(size(60)));
+        // Client 1 had input: its size wins, even over a later wish of 2.
+        activity.insert(1, 3);
+        entry.sizes.insert(2, (size(50), 4));
+        assert_eq!(wanted_size(&entry, &activity), Some(size(100)));
+        // Client 2 has input after it.
+        activity.insert(2, 5);
+        assert_eq!(wanted_size(&entry, &activity), Some(size(50)));
+        // A client without a size for the terminal does not count.
+        activity.insert(3, 6);
+        assert_eq!(wanted_size(&entry, &activity), Some(size(50)));
+        // Client 2 left: the one active before it.
+        entry.sizes.remove(&2);
+        assert_eq!(wanted_size(&entry, &activity), Some(size(100)));
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

@@ -159,7 +159,16 @@ pub enum ClientMessage {
     CellSize { width: u32, height: u32 },
     /// Stop receiving a terminal's output; the terminal keeps running.
     Detach { terminal_id: String },
-    Resize { terminal_id: String, size: TermSize },
+    /// The size of this client's area for the terminal. `active`: the user
+    /// works in this client now (its input, its window in front), so its
+    /// sizes win over those of the other clients (herdr's foreground
+    /// client). Older servers ignore the field.
+    Resize {
+        terminal_id: String,
+        size: TermSize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        active: bool,
+    },
     Kill { terminal_id: String },
     /// Drop an exited or restorable terminal's record.
     Forget { terminal_id: String },

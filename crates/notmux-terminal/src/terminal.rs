@@ -25,6 +25,10 @@ pub trait TerminalTransport: Send + Sync {
     fn resize_debounce_ms(&self) -> u64 {
         16
     }
+    /// The user works in this client now (its window is in front): a
+    /// session server gives the terminals this client shows its sizes
+    /// rather than another client's.
+    fn mark_active(&self, _terminal_id: &str, _cols: u16, _rows: u16) {}
 }
 
 /// Process-global resize authority. "Last to interact wins" across all terminals
@@ -509,6 +513,8 @@ pub struct ResizeState {
     /// Timestamp of the last local resize (from TerminalElement::paint).
     /// Used to suppress redundant server resize echoes in remote mode.
     pub last_local_resize: std::time::Instant,
+    /// When `mark_active` last told the transport.
+    last_active: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -636,6 +642,7 @@ impl Terminal {
                 flush_timer_active: false,
                 pending_pty_resize: None,
                 last_local_resize: std::time::Instant::now() - std::time::Duration::from_secs(1),
+                last_active: None,
             })),
             transport,
             selection_state: Mutex::new(SelectionState::default()),
@@ -1229,6 +1236,20 @@ impl Terminal {
     /// the PTY.
     pub fn is_resize_owner_local(&self) -> bool {
         is_resize_authority_local()
+    }
+
+    /// Tell the transport the user works in this client (see
+    /// `TerminalTransport::mark_active`), at most once a second.
+    pub fn mark_active(&self) {
+        let size = {
+            let mut rs = self.resize_state.lock();
+            if rs.last_active.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+                return;
+            }
+            rs.last_active = Some(std::time::Instant::now());
+            rs.size
+        };
+        self.transport.mark_active(&self.terminal_id, size.cols, size.rows);
     }
 
     /// Flush any pending PTY resize (call this when resize operations complete)

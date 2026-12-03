@@ -137,6 +137,13 @@ ssh bridge ──┘   (0600, uid-checked)  └── PTY ── …
   The app skips its own scrollback snapshot for a re-attached terminal. The
   first resize after an attach always reaches the program, so full-screen
   programs redraw.
+- **Sizes**: each client's `Resize` is its wish for a terminal; the terminal
+  gets the wish of the client with the latest input (typing from a surface
+  client, any `Op`, or a `Resize` with `active`, which the app sends while
+  its window is in front and the TUI on input in its chrome), else the latest
+  wish. Typing from raw subscribers does not count: their emulators answer
+  queries through it. When a client disconnects, its terminals take the size
+  of the client active before it.
 - **Server-side screen**: the server runs its own emulator per terminal. It
   answers `read`, detects agents (from the foreground process and the same
   screen rules as the app) and reports their state in listings — for every

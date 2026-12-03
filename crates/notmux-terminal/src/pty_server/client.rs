@@ -671,6 +671,17 @@ impl ServerClient {
         let _ = self.send_message(&ClientMessage::Resize {
             terminal_id: terminal_id.to_string(),
             size,
+            active: false,
+        });
+    }
+
+    /// Resize, and tell the server the user works in this client now: the
+    /// terminals it shows take its sizes.
+    pub fn resize_active(&self, terminal_id: &str, size: TermSize) {
+        let _ = self.send_message(&ClientMessage::Resize {
+            terminal_id: terminal_id.to_string(),
+            size,
+            active: true,
         });
     }
 
