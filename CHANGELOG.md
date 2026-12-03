@@ -6,6 +6,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- `notmux project list|get|add|focus|rename|delete`, `notmux worktree
+  list|create|close [--merge]` and `notmux machine list|add|remove|status|
+  connect`: the app's projects, git worktrees and SSH machines from the CLI.
+- `notmux pane current|neighbor|edges|rename|process-info|zoom|input`. Zoom,
+  pane names and right-click passthrough are shared by the session server:
+  a pane zoomed in the TUI is fullscreen in the app and back.
+- "Send Right-Clicks to Pane" in the terminal menu of the app and the TUI:
+  right clicks reach programs with mouse support (with a modifier held the
+  menu still opens).
+- `notmux orchestrate spawn --target <pane> [--zone stack|left|right|up|down]`
+  stacks a worker onto a pane as a tab or places it beside one.
+- `notmux tui`: the app's project menu (create, merge and close worktrees,
+  fold worktree groups, Close Project), and an empty middle with a
+  "Start Terminal" button, as the app's empty project.
+- The project's board opens over the whole middle; a board button sits
+  beside the bell in the app.
+
+### Changed
+
+- A terminal shown by several clients (app, TUI windows) takes the size of
+  the client the user works in: the latest input, the app window in front.
+  Before, the last client to resize won, so a TUI behind another window
+  could shrink a pane right after it was enlarged.
+- `notmux tui` no longer opens a new workspace when the last one closes.
+
+### Fixed
+
+- `notmux tui`: the last pane of a project can be closed again (it closes as
+  in the app, the project stays).
+- `notmux tui`: the close question no longer crashes in windows narrower
+  than 30 columns, and it disappears once answered.
+- `notmux tui`: herdr's state icons for idle and unknown agents.
+
 ## [0.3.2] - 2026-12-01
 
 ### Fixed
