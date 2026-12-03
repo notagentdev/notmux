@@ -69,7 +69,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Cursor blink** - Toggleable cursor blinking
 - **Bell notification** - Visual indicator when a terminal rings the bell
 - **Per-terminal shell selection** - Choose a different shell for each terminal
-- **Context menu** - Right-click for copy, paste, select all, and link actions
+- **Context menu** - Right-click for copy, paste, select all, and link actions; "Send Right-Clicks to Pane" hands right clicks to programs with mouse support instead (with a modifier held the menu still opens), shared with `notmux tui`
 
 ### Session Persistence
 - **NotMux session server (experimental)** - A backend that owns the terminals itself; see [Session Server](#session-server-experimental)
@@ -140,7 +140,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Claude Code usage** - OAuth-based usage tracking (5-hour, 7-day rate limits, credits)
 - **Codex status & usage** - OpenAI Codex status monitoring with OAuth token refresh
 - Both integrations are opt-in via settings toggles
-- **Agent orchestration** - `notmux orchestrate lead --harness notagent|notagent-lite|claude|codex` opens an orchestrator pane that directs up to 16 live worker panes; workers never spawn workers, agents start unattended with per-folder trust, and every task, result and message goes through `notmux orchestrate`. See [docs/agent-orchestration.md](docs/agent-orchestration.md)
+- **Agent orchestration** - `notmux orchestrate lead --harness notagent|notagent-lite|claude|codex` opens an orchestrator pane that directs up to 16 live worker panes; workers never spawn workers, agents start unattended with per-folder trust, and every task, result and message goes through `notmux orchestrate`. `spawn --target <pane> [--zone stack|left|right|up|down]` stacks a worker onto a pane as a tab or places it beside one. See [docs/agent-orchestration.md](docs/agent-orchestration.md)
 - **Kanban board** - Every project has a board of its assignments (Planned, Queued, Running, Done, Failed, Cancelled); the user and the root plan tickets, and the board opens as a pane in the app and in `notmux tui` (`notmux orchestrate board`, `notmux pane board`)
 - **Agent automation** - `notmux agent list|read|prompt|wait|report|start` drives a recognized agent in a pane from scripts or another agent; it runs in the session server. See [docs/agent-automation.md](docs/agent-automation.md)
 
@@ -173,6 +173,10 @@ notmux state                         # full workspace state as JSON
 notmux action '<json>'               # any raw ActionRequest
 notmux events --follow               # tail the event log
 notmux pane list                     # the panes of a project (also move, swap, split, resize)
+notmux pane zoom self                # zoom a pane (also current, neighbor, edges, rename, process-info)
+notmux project list                  # the app's projects (also get, add, focus, rename, delete)
+notmux worktree create --branch feature/x --project shop --focus   # a git worktree as a project (also list, close [--merge])
+notmux machine add devbox            # machines over SSH (also list, remove, status, connect)
 notmux server status                 # the session server (see below)
 notmux tui                           # terminal client (see below)
 notmux plugin list                   # plugins (see below)
@@ -192,7 +196,8 @@ the session backend in Settings → Terminal, or start the app with
 `NOTMUX_SESSION_BACKEND=server`.
 
 - **Server-side screen** - The server runs its own emulator per terminal: it renders the screen, answers the program's queries, detects agents and their state, and keeps selection, scroll position and Kitty graphics per terminal for every client
-- **Many clients at once** - The app, any number of `notmux tui` windows and the CLI attach to the same server; pane layouts, focus and the sidebar order are shared between them
+- **Many clients at once** - The app, any number of `notmux tui` windows and the CLI attach to the same server; pane layouts, focus, zoom, pane names and the sidebar order are shared between them
+- **Sizes follow you** - A terminal shown by several clients takes the size of the client you work in (your latest input, the app window in front), as herdr's foreground client; when that client leaves, the one active before takes over
 - **Upgrades without stopping terminals** - `notmux server upgrade` hands every PTY to a server of the new version
 - **Restore after a restart** - The server saves its terminals and their rendered history; after a stop, crash or reboot they come back, and agent conversations are resumed (`claude --resume`, `codex resume`, …)
 - **Slow clients never stall the server** - A client that cannot keep up skips stale frames and gets the current screen once it catches up
@@ -216,6 +221,7 @@ any terminal and organises the terminals of this machine and other machines in
 workspaces of tabs of split panes; detaching leaves every terminal running.
 
 - **Sidebar** - The NotMux projects (drag-and-drop to reorder), workspaces with their most urgent agent state, git branch and ahead/behind, and every agent
+- **Projects as in the app** - The project menu creates, merges and closes worktrees, folds worktree groups and closes a project's panes; a closed last pane leaves the middle with a "Start Terminal" button, as the app's empty project
 - **herdr's keymap** - Prefix key, navigate, resize and copy modes, a go-to picker, rename dialogs, pane swap and border dragging, context menus and popups
 - **Agent attention** - The pane's frame flashes when an agent finishes or needs input (`flash_panes`, on by default); toasts, terminal or system notifications and sounds for background agents
 - **Kitty graphics**, a git panel, board panes, custom commands and plugins
