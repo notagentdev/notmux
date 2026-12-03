@@ -194,6 +194,12 @@ fn clean_stale_worktree_dir(repo_path: &Path, target_path: &Path) -> Result<(), 
     Ok(())
 }
 
+/// Whether `reference` (e.g. `refs/remotes/origin/main`) exists in `repo`.
+fn ref_exists(repo: &str, reference: &str) -> bool {
+    safe_output(command("git").args(["-C", repo, "rev-parse", "--verify", "--quiet", reference]))
+        .is_ok_and(|output| output.status.success())
+}
+
 /// Create a new worktree
 /// Returns Ok(()) on success, Err(error_message) on failure
 pub fn create_worktree(
@@ -212,7 +218,9 @@ pub fn create_worktree(
 
     // When creating a new branch, fetch the remote default branch first,
     // then base the worktree on origin/{default} so it starts from the
-    // latest remote state instead of a potentially stale local ref.
+    // latest remote state instead of a potentially stale local ref. A
+    // repository without that remote branch (no origin) starts from its
+    // local default branch.
     let start_point;
     if create_branch {
         args.push("-b");
@@ -226,7 +234,12 @@ pub fn create_worktree(
                 "origin",
                 &default_branch,
             ]));
-            start_point = format!("origin/{}", default_branch);
+            let remote = format!("origin/{}", default_branch);
+            start_point = if ref_exists(repo_str, &format!("refs/remotes/{remote}")) {
+                remote
+            } else {
+                default_branch
+            };
             args.push(&start_point);
         }
     } else {
@@ -265,9 +278,16 @@ pub fn create_worktree_with_start_point(
 
     let mut args = vec!["-C", repo_str, "worktree", "add", "-b", branch, target_str];
 
+    // origin/<start_branch>, or the local branch when there is no such
+    // remote branch (no origin).
     let start_point;
     if let Some(sb) = start_branch {
-        start_point = format!("origin/{}", sb);
+        let remote = format!("origin/{}", sb);
+        start_point = if ref_exists(repo_str, &format!("refs/remotes/{remote}")) {
+            remote
+        } else {
+            sb.to_string()
+        };
         args.push(&start_point);
     }
 

@@ -14,7 +14,7 @@
 
 use crate::{LayoutNode, SplitDirection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// The `kind` of a server extension request carrying a [`LayoutRequest`].
 pub const REQUEST_KIND: &str = "layout";
@@ -78,6 +78,16 @@ pub enum Zone {
     Right,
     Up,
     Down,
+}
+
+/// Who handles a right click on a pane ([`PaneOp::Input`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightClick {
+    /// NotMux's context menu (the default).
+    Notmux,
+    /// The program in the pane, when it reads the mouse.
+    Pane,
 }
 
 /// A side of a pane: where a split puts the new pane, which edge a resize
@@ -154,6 +164,22 @@ pub enum PaneOp {
     Close { pane: String },
     /// Show the pane (its tab) and focus it, in every client.
     Focus { pane: String },
+    /// Name a terminal pane (the app's "Rename"); `None` clears the name.
+    Rename {
+        pane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Zoom the pane over its project (the app's fullscreen terminal, the
+    /// TUI's zoom) and focus it; `Some(false)` unzooms, `None` toggles.
+    Zoom {
+        pane: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zoom: Option<bool>,
+    },
+    /// Who gets right clicks on the pane: NotMux's menu, or the program in
+    /// it (vim, htop, … with mouse reporting).
+    Input { pane: String, right_click: RightClick },
     /// Replace a project's whole tree (`notmux layout apply`).
     Apply { project: String, layout: LayoutNode },
     /// Show the project's kanban board: focus its board pane, or open one
@@ -191,6 +217,9 @@ pub enum LayoutRequest {
     /// The order of the sidebar's top-level entries (project and folder
     /// ids, the app's `project_order`) after a client moved one.
     Order { order: Vec<String> },
+    /// The projects whose worktrees are folded away in the sidebar (main
+    /// project ids) after a client folded or unfolded one.
+    Collapsed { groups: Vec<String> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -221,6 +250,17 @@ pub enum LayoutResponse {
         /// set one.
         #[serde(default)]
         order: Vec<String>,
+        /// The projects whose worktrees are folded away
+        /// (`LayoutRequest::Collapsed`).
+        #[serde(default)]
+        collapsed: Vec<String>,
+        /// The zoomed pane of each project that has one ([`PaneOp::Zoom`]).
+        #[serde(default)]
+        zoomed: BTreeMap<String, String>,
+        /// The panes whose right clicks go to their program
+        /// ([`PaneOp::Input`]).
+        #[serde(default)]
+        right_click: Vec<String>,
     },
     Accepted { revision: u64 },
     /// The push was made on an older revision: this is the current one.
@@ -247,6 +287,12 @@ pub enum LayoutEvent {
     LayoutFocus { focus: SharedFocus },
     /// The sidebar order changed.
     OrderChanged { order: Vec<String> },
+    /// The projects whose worktrees are folded away changed.
+    CollapsedChanged { groups: Vec<String> },
+    /// A pane was zoomed or unzoomed: the zoomed pane of each project.
+    ZoomChanged { zoomed: BTreeMap<String, String> },
+    /// The panes whose right clicks go to their program changed.
+    RightClickChanged { panes: Vec<String> },
 }
 
 /// `ids` (a sidebar's top-level entries in its order) arranged by the
@@ -298,6 +344,16 @@ pub struct PaneInfo {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// Zoomed over its project ([`PaneOp::Zoom`]).
+    #[serde(default)]
+    pub zoomed: bool,
+    /// Who gets its right clicks ([`PaneOp::Input`]).
+    #[serde(default = "default_right_click")]
+    pub right_click: RightClick,
+}
+
+fn default_right_click() -> RightClick {
+    RightClick::Notmux
 }
 
 /// Why an operation could not be carried out.
@@ -734,6 +790,8 @@ fn collect(
                 y: rect.y,
                 width: rect.w,
                 height: rect.h,
+                zoomed: false,
+                right_click: RightClick::Notmux,
             });
         }
     }

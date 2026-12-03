@@ -5331,6 +5331,7 @@ dependencies = [
  "notmux-agent-hooks",
  "notmux-config",
  "notmux-core",
+ "notmux-git",
  "notmux-layout",
  "notmux-orchestration",
  "notmux-terminal",

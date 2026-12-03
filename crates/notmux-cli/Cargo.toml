@@ -23,6 +23,7 @@ notmux-config = { path = "../notmux-config" }
 notmux-agent-hooks = { path = "../notmux-agent-hooks" }
 notmux-orchestration = { path = "../notmux-orchestration" }
 notmux-tui = { path = "../notmux-tui" }
+notmux-git = { path = "../notmux-git" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

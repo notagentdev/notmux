@@ -5,7 +5,9 @@ use crate::remote::types::{
 use crate::services::manager::{ServiceManager, ServiceStatus};
 use crate::terminal::backend::TerminalBackend;
 use crate::views::root::TerminalsRegistry;
-use crate::workspace::actions::execute::{ensure_terminal, execute_action};
+use crate::workspace::actions::execute::{
+    close_worktree_parts, ensure_terminal, execute_action, run_close_worktree,
+};
 use crate::workspace::state::Workspace;
 use gpui::*;
 use std::collections::{HashMap, HashSet};
@@ -110,6 +112,32 @@ pub(crate) async fn remote_command_loop(
                         cx,
                     );
                 });
+                continue;
+            }
+            // Closing a worktree runs git and hooks for a while: answered
+            // when it ended, so the caller (the TUI) hears how it went.
+            BridgeMessage {
+                command: RemoteCommand::Action(ActionRequest::CloseWorktree { project_id, merge }),
+                reply,
+            } => {
+                let ws = workspace.clone();
+                let parts = cx.update(|cx| close_worktree_parts(ws.read(cx), &project_id, merge, cx));
+                match parts {
+                    Ok(parts) => {
+                        cx.spawn(async move |cx| {
+                            let result = run_close_worktree(ws, parts, cx).await;
+                            if let Some(reply) = reply {
+                                let _ = reply.send(result.into_command_result());
+                            }
+                        })
+                        .detach();
+                    }
+                    Err(e) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(CommandResult::Err(e));
+                        }
+                    }
+                }
                 continue;
             }
             other => other,

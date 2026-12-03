@@ -8,11 +8,11 @@
 
 use notmux_layout::LayoutNode;
 use notmux_layout::shared::{
-    self, LayoutEvent, LayoutResponse, OpError, PaneInfo, PaneOp, SharedFocus, SharedProject, Side, Zone,
+    self, LayoutEvent, LayoutResponse, OpError, PaneInfo, PaneOp, RightClick, SharedFocus, SharedProject, Side, Zone,
 };
 use notmux_terminal::pty_server::host::ServerContext;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -28,6 +28,30 @@ struct State {
     /// The sidebar's top-level entries (project and folder ids) in order.
     #[serde(default)]
     order: Vec<String>,
+    /// The projects whose worktrees are folded away in the sidebar.
+    #[serde(default)]
+    collapsed: Vec<String>,
+    /// The zoomed pane of each project that has one.
+    #[serde(default)]
+    zoomed: BTreeMap<String, String>,
+    /// The panes whose right clicks go to their program.
+    #[serde(default)]
+    right_click: BTreeSet<String>,
+}
+
+impl State {
+    fn shows(&self, project_id: &str, pane: &str) -> bool {
+        self.projects
+            .get(project_id)
+            .and_then(|p| p.layout.as_ref())
+            .is_some_and(|t| t.find_pane_path(pane).is_some())
+    }
+
+    fn shown_anywhere(&self, pane: &str) -> bool {
+        self.projects
+            .values()
+            .any(|p| p.layout.as_ref().is_some_and(|t| t.find_pane_path(pane).is_some()))
+    }
 }
 
 /// A run's pane to place (an orchestrated worker or a `lead` root).
@@ -43,6 +67,9 @@ pub struct WorkerPane<'a> {
     pub previous: Option<&'a str>,
     /// Take the focus (`lead`).
     pub focus: bool,
+    /// Put the pane at this zone of this pane (`spawn --target --zone`;
+    /// `Stack`: as a tab of its stack) instead of beside the root.
+    pub at: Option<(&'a str, Zone)>,
 }
 
 pub struct LayoutStore {
@@ -109,7 +136,49 @@ impl LayoutStore {
         state.projects.insert(project.id.clone(), project);
         self.save(state);
         Self::send(context, &event);
+        self.forget_gone_panes(state, context);
         state.revision
+    }
+
+    /// Drop the zoom and right-click settings of panes no tree shows any
+    /// more (closed, moved away by a client).
+    fn forget_gone_panes(&self, state: &mut State, context: &ServerContext) {
+        let gone_zooms: Vec<String> = state
+            .zoomed
+            .iter()
+            .filter(|(project, pane)| !state.shows(project, pane))
+            .map(|(project, _)| project.clone())
+            .collect();
+        if !gone_zooms.is_empty() {
+            for project in gone_zooms {
+                state.zoomed.remove(&project);
+            }
+            self.save(state);
+            Self::send(
+                context,
+                &LayoutEvent::ZoomChanged {
+                    zoomed: state.zoomed.clone(),
+                },
+            );
+        }
+        let gone_inputs: Vec<String> = state
+            .right_click
+            .iter()
+            .filter(|pane| !state.shown_anywhere(pane))
+            .cloned()
+            .collect();
+        if !gone_inputs.is_empty() {
+            for pane in gone_inputs {
+                state.right_click.remove(&pane);
+            }
+            self.save(state);
+            Self::send(
+                context,
+                &LayoutEvent::RightClickChanged {
+                    panes: state.right_click.iter().cloned().collect(),
+                },
+            );
+        }
     }
 
     fn set_focus(&self, state: &mut State, context: &ServerContext, focus: SharedFocus) {
@@ -118,7 +187,80 @@ impl LayoutStore {
         }
         state.focus = Some(focus.clone());
         self.save(state);
-        Self::send(context, &LayoutEvent::LayoutFocus { focus });
+        Self::send(context, &LayoutEvent::LayoutFocus { focus: focus.clone() });
+        // A zoomed project shows its focused pane (the TUI's zoom): the zoom
+        // follows the focus.
+        if let Some(pane) = focus.pane
+            && let Some(zoomed) = state.zoomed.get(&focus.project_id)
+            && *zoomed != pane
+            && state.shows(&focus.project_id, &pane)
+        {
+            state.zoomed.insert(focus.project_id, pane);
+            self.save(state);
+            Self::send(
+                context,
+                &LayoutEvent::ZoomChanged {
+                    zoomed: state.zoomed.clone(),
+                },
+            );
+        }
+    }
+
+    /// Zoom `pane` of `project` (`Some(false)`: unzoom, `None`: toggle) and
+    /// focus it; every client hears it.
+    fn zoom(&self, context: &ServerContext, project: &str, pane: &str, zoom: Option<bool>) -> Result<bool, OpError> {
+        let mut state = self.lock();
+        if !state.shows(project, pane) {
+            return Err(OpError::new("pane_not_found", format!("no pane {pane}")));
+        }
+        let zoomed_now = state.zoomed.get(project).is_some_and(|z| z == pane);
+        let on = zoom.unwrap_or(!zoomed_now);
+        let changed = if on {
+            state.zoomed.insert(project.to_string(), pane.to_string()).as_deref() != Some(pane)
+        } else {
+            state.zoomed.remove(project).is_some()
+        };
+        if changed {
+            self.save(&state);
+            Self::send(
+                context,
+                &LayoutEvent::ZoomChanged {
+                    zoomed: state.zoomed.clone(),
+                },
+            );
+        }
+        if on {
+            self.set_focus(
+                &mut state,
+                context,
+                SharedFocus {
+                    project_id: project.to_string(),
+                    pane: Some(pane.to_string()),
+                },
+            );
+        }
+        Ok(on)
+    }
+
+    fn set_right_click(&self, context: &ServerContext, pane: &str, right_click: RightClick) -> Result<(), OpError> {
+        let mut state = self.lock();
+        if !state.shown_anywhere(pane) {
+            return Err(OpError::new("pane_not_found", format!("no pane {pane}")));
+        }
+        let changed = match right_click {
+            RightClick::Pane => state.right_click.insert(pane.to_string()),
+            RightClick::Notmux => state.right_click.remove(pane),
+        };
+        if changed {
+            self.save(&state);
+            Self::send(
+                context,
+                &LayoutEvent::RightClickChanged {
+                    panes: state.right_click.iter().cloned().collect(),
+                },
+            );
+        }
+        Ok(())
     }
 
     pub fn list(&self) -> LayoutResponse {
@@ -127,7 +269,22 @@ impl LayoutStore {
             projects: state.projects.values().cloned().collect(),
             focus: state.focus.clone(),
             order: state.order.clone(),
+            collapsed: state.collapsed.clone(),
+            zoomed: state.zoomed.clone(),
+            right_click: state.right_click.iter().cloned().collect(),
         }
+    }
+
+    /// The projects whose worktrees a client folded away; every client
+    /// hears it.
+    pub fn set_collapsed(&self, context: &ServerContext, groups: Vec<String>) {
+        let mut state = self.lock();
+        if state.collapsed == groups {
+            return;
+        }
+        state.collapsed = groups.clone();
+        self.save(&state);
+        Self::send(context, &LayoutEvent::CollapsedChanged { groups });
     }
 
     /// The sidebar order a client set (it moved an entry); every client
@@ -180,6 +337,7 @@ impl LayoutStore {
                 project_id: project_id.to_string(),
             },
         );
+        self.forget_gone_panes(&mut state, context);
     }
 
     pub fn focus(&self, context: &ServerContext, focus: SharedFocus) {
@@ -189,11 +347,17 @@ impl LayoutStore {
 
     pub fn panes(&self) -> LayoutResponse {
         let state = self.lock();
-        let panes: Vec<PaneInfo> = state
+        let mut panes: Vec<PaneInfo> = state
             .projects
             .values()
             .flat_map(|p| shared::panes_of(p, state.focus.as_ref()))
             .collect();
+        for pane in &mut panes {
+            pane.zoomed = state.zoomed.get(&pane.project_id) == Some(&pane.pane);
+            if state.right_click.contains(&pane.pane) {
+                pane.right_click = RightClick::Pane;
+            }
+        }
         LayoutResponse::Panes {
             panes,
             focus: state.focus.clone(),
@@ -304,20 +468,26 @@ impl LayoutStore {
         project.layout = Some(match project.layout.take() {
             None => leaf,
             Some(mut tree) => {
-                let stack_onto = (pane.root.is_none() && pane.focus)
-                    .then_some(focused.as_deref())
-                    .flatten()
-                    .filter(|f| tree.find_pane_path(f).is_some());
+                // The spawn's own place, else a new root stacks onto the
+                // focused pane.
+                let stack_onto = pane
+                    .at
+                    .map(|(target, zone)| (target.to_string(), zone))
+                    .or_else(|| {
+                        (pane.root.is_none() && pane.focus)
+                            .then(|| focused.clone().map(|f| (f, Zone::Stack)))
+                            .flatten()
+                    })
+                    .filter(|(target, _)| tree.find_pane_path(target).is_some());
                 match stack_onto {
-                    Some(target) => {
-                        let target = target.to_string();
-                        // Stack the new root onto the focused pane.
+                    Some((target, zone)) => {
                         let mut placed = tree.clone();
-                        place_beside(&mut placed, &target, leaf.clone(), Zone::Stack);
-                        if placed.find_pane_path(pane.terminal_id).is_some() {
+                        if place_beside(&mut placed, &target, leaf.clone(), zone)
+                            && placed.find_pane_path(pane.terminal_id).is_some()
+                        {
                             placed
                         } else {
-                            shared::place_worker(&mut tree, None, None, leaf);
+                            shared::place_worker(&mut tree, pane.root, pane.previous, leaf);
                             tree
                         }
                     }
@@ -460,6 +630,39 @@ impl LayoutStore {
                 );
                 Ok(None)
             }
+            PaneOp::Rename { pane, name } => {
+                let (project, _) = project_of(&pane)?;
+                let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                self.mutate(context, &project, |p| {
+                    let tree = tree_of(p)?;
+                    let path = tree
+                        .find_pane_path(&pane)
+                        .ok_or_else(|| OpError::new("pane_not_found", format!("no pane {pane}")))?;
+                    let terminal = tree
+                        .get_at_path(&path)
+                        .and_then(|n| n.terminal_id().map(str::to_string))
+                        .ok_or_else(|| OpError::new("invalid", "only terminal panes have names"))?;
+                    match name {
+                        Some(name) => p.terminal_names.insert(terminal, name),
+                        None => p.terminal_names.remove(&terminal),
+                    };
+                    Ok(())
+                })?;
+                Ok(None)
+            }
+            PaneOp::Zoom { pane, zoom } => {
+                let (project, _) = project_of(&pane)?;
+                if zoom != Some(false) {
+                    // A zoomed pane in a stack shows as its stack's tab.
+                    self.mutate(context, &project, |p| shared::reveal(tree_of(p)?, &pane))?;
+                }
+                self.zoom(context, &project, &pane, zoom)?;
+                Ok(None)
+            }
+            PaneOp::Input { pane, right_click } => {
+                self.set_right_click(context, &pane, right_click)?;
+                Ok(None)
+            }
             PaneOp::Close { pane } => {
                 let (project, _) = project_of(&pane)?;
                 let terminal = self.mutate(context, &project, |p| {
@@ -599,13 +802,14 @@ fn tree_of(project: &mut SharedProject) -> Result<&mut LayoutNode, OpError> {
 }
 
 /// Insert `leaf` at `zone` of `target` (a new pane, not a moved one).
-fn place_beside(tree: &mut LayoutNode, target: &str, leaf: LayoutNode, zone: Zone) {
+/// False (the tree then holds the leaf anywhere) when it could not go there.
+fn place_beside(tree: &mut LayoutNode, target: &str, leaf: LayoutNode, zone: Zone) -> bool {
     let Some(id) = leaf
         .terminal_id()
         .or_else(|| leaf.slot_id())
         .map(str::to_string)
     else {
-        return;
+        return false;
     };
     // Put the leaf anywhere, then move it with the shared drop-zone rules.
     let old = std::mem::replace(tree, LayoutNode::new_terminal());
@@ -616,12 +820,15 @@ fn place_beside(tree: &mut LayoutNode, target: &str, leaf: LayoutNode, zone: Zon
     };
     if shared::move_pane(tree, &id, target, zone).is_err() {
         log::warn!("layouts: could not place {id} at {target}");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn leaf(id: &str) -> LayoutNode {
         LayoutNode::new_terminal_with_ids(format!("slot-{id}"), id)
@@ -705,6 +912,7 @@ mod tests {
             root: Some("root"),
             previous,
             focus: false,
+            at: None,
         };
         store.place_worker(&context, worker("s1", "w1", None), "/tmp");
         store.place_worker(&context, worker("s2", "w2", Some("w1")), "/tmp");
@@ -726,6 +934,7 @@ mod tests {
                 root: None,
                 previous: None,
                 focus: true,
+                at: None,
             },
             "/tmp",
         );
@@ -739,6 +948,117 @@ mod tests {
         assert_eq!((lead.tabs, root.tabs), (2, 2));
         assert!(lead.visible && lead.focused && w1.run_id.as_deref() == Some("run"));
         assert_eq!(focus.and_then(|f| f.pane).as_deref(), Some("lead"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_spawn_with_a_place_stacks_onto_or_goes_beside_its_target() -> Result<(), String> {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        store.push(&context, project("p", leaf("root")), 0);
+        let worker = |slot: &'static str, terminal: &'static str, at: Option<(&'static str, Zone)>| WorkerPane {
+            project_id: "p",
+            slot_id: slot,
+            terminal_id: terminal,
+            run_id: "run",
+            name: "w",
+            root: Some("root"),
+            previous: None,
+            focus: false,
+            at,
+        };
+        store.place_worker(&context, worker("s1", "w1", None), "/tmp");
+        store.place_worker(&context, worker("s2", "w2", Some(("w1", Zone::Stack))), "/tmp");
+        store.place_worker(&context, worker("s3", "w3", Some(("root", Zone::Down))), "/tmp");
+        // An unknown target falls back to the place beside the root.
+        store.place_worker(&context, worker("s4", "w4", Some(("gone", Zone::Stack))), "/tmp");
+        let LayoutResponse::Panes { panes, .. } = store.panes() else {
+            return Err("no panes".into());
+        };
+        let get = |id: &str| panes.iter().find(|p| p.pane == id).ok_or(format!("{id} missing: {panes:?}"));
+        let (root, w1, w2, w3, w4) = (get("root")?, get("w1")?, get("w2")?, get("w3")?, get("w4")?);
+        assert_eq!((w1.tabs, w2.tabs), (2, 2), "w2 is a tab of w1's stack");
+        assert!(w3.x == root.x && w3.y > root.y, "w3 below the root");
+        assert!(w4.x > root.x && w4.tabs == 1);
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_follows_the_focus_and_ends_with_its_pane() -> Result<(), String> {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        let tree = LayoutNode::Split {
+            direction: notmux_layout::SplitDirection::Vertical,
+            sizes: vec![50.0, 50.0],
+            children: vec![leaf("a"), leaf("b")],
+        };
+        store.push(&context, project("p", tree), 0);
+        let zoom = |pane: &str, zoom: Option<bool>| {
+            store
+                .op(&context, PaneOp::Zoom { pane: pane.into(), zoom }, |_| Err("no shell".into()), |_| {})
+                .map_err(|e| e.message)
+        };
+        let zoomed = |store: &LayoutStore| match store.list() {
+            LayoutResponse::Projects { zoomed, .. } => zoomed,
+            _ => BTreeMap::new(),
+        };
+        zoom("a", None)?;
+        assert_eq!(zoomed(&store).get("p").map(String::as_str), Some("a"));
+        store.focus(
+            &context,
+            SharedFocus {
+                project_id: "p".into(),
+                pane: Some("b".into()),
+            },
+        );
+        assert_eq!(zoomed(&store).get("p").map(String::as_str), Some("b"), "the zoom follows the focus");
+        zoom("b", None)?;
+        assert!(zoomed(&store).is_empty(), "a toggle unzooms");
+        zoom("a", Some(true))?;
+        store
+            .op(&context, PaneOp::Close { pane: "a".into() }, |_| Err("no shell".into()), |_| {})
+            .map_err(|e| e.message)?;
+        assert!(zoomed(&store).is_empty(), "a closed pane is no longer zoomed");
+        assert!(zoom("gone", None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_names_terminals_and_input_marks_panes() -> Result<(), String> {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        store.push(&context, project("p", leaf("a")), 0);
+        let op = |op: PaneOp| {
+            store
+                .op(&context, op, |_| Err("no shell".into()), |_| {})
+                .map_err(|e| e.message)
+        };
+        let names = |store: &LayoutStore| match store.list() {
+            LayoutResponse::Projects { projects, .. } => {
+                projects.first().map(|p| p.terminal_names.clone()).unwrap_or_default()
+            }
+            _ => HashMap::new(),
+        };
+        op(PaneOp::Rename {
+            pane: "a".into(),
+            name: Some(" build ".into()),
+        })?;
+        assert_eq!(names(&store).get("a").map(String::as_str), Some("build"));
+        op(PaneOp::Rename { pane: "a".into(), name: None })?;
+        assert!(names(&store).is_empty());
+        op(PaneOp::Input {
+            pane: "a".into(),
+            right_click: RightClick::Pane,
+        })?;
+        let LayoutResponse::Panes { panes, .. } = store.panes() else {
+            return Err("no panes".into());
+        };
+        assert_eq!(panes.first().map(|p| p.right_click), Some(RightClick::Pane));
+        op(PaneOp::Input {
+            pane: "a".into(),
+            right_click: RightClick::Notmux,
+        })?;
+        assert!(matches!(store.list(), LayoutResponse::Projects { right_click, .. } if right_click.is_empty()));
         Ok(())
     }
 

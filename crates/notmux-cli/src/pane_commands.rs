@@ -8,7 +8,9 @@
 //! `self` is the terminal this runs in.
 
 use notmux_layout::LayoutNode;
-use notmux_layout::shared::{LayoutEnvelope, LayoutRequest, LayoutResponse, PaneInfo, PaneOp, Side, SharedProject, Zone};
+use notmux_layout::shared::{
+    LayoutEnvelope, LayoutRequest, LayoutResponse, PaneInfo, PaneOp, RightClick, Side, SharedProject, Zone,
+};
 use std::time::Duration;
 
 const USAGE: &str = "\
@@ -24,6 +26,14 @@ Usage:
   notmux pane ratio <pane> <0-1>
   notmux pane focus <pane>
   notmux pane close <pane>
+  notmux pane current                         (the pane this runs in)
+  notmux pane neighbor <pane> --side right|down|left|up
+  notmux pane edges <pane>                    (per side: at the project's edge, else the neighbor)
+  notmux pane rename <pane> <name> | --clear
+  notmux pane process-info <pane>             (pid, command, cwd, foreground program, agent)
+  notmux pane zoom <pane> [--on|--off]        (toggles without a flag; the app shows it fullscreen)
+  notmux pane input <pane> --right-click notmux|pane
+                                  (right clicks to NotMux's menu or to the program in the pane)
   notmux pane board [<pane>] [--project ID] [--side right|down|left|up] [--ratio 0-1]
                                   (show the project's kanban board; opens one beside the pane)
   notmux layout export [<pane>] [--project ID]
@@ -42,7 +52,7 @@ struct Args {
     flags: Vec<(String, Option<String>)>,
 }
 
-const SWITCHES: &[&str] = &["focus", "help", "json"];
+const SWITCHES: &[&str] = &["focus", "help", "json", "clear", "on", "off"];
 
 fn parse(args: &[String]) -> Args {
     let mut out = Args {
@@ -139,6 +149,9 @@ enum Plan {
     Get { pane: String },
     Layout { pane: Option<String>, project: Option<String> },
     Apply { project: String, file: Option<String> },
+    Neighbor { pane: String, side: Side },
+    Edges { pane: String },
+    ProcessInfo { pane: String },
 }
 
 fn plan(verb: &str, a: &Args) -> Result<Plan, String> {
@@ -186,6 +199,43 @@ fn plan(verb: &str, a: &Args) -> Result<Plan, String> {
         }),
         "focus" => Plan::Op(PaneOp::Focus { pane: a.pane(0)? }),
         "close" => Plan::Op(PaneOp::Close { pane: a.pane(0)? }),
+        "current" => Plan::Get {
+            pane: resolve_self("self")?,
+        },
+        "neighbor" => Plan::Neighbor {
+            pane: a.pane(0)?,
+            side: side(a.flag("side"))?,
+        },
+        "edges" => Plan::Edges { pane: a.pane(0)? },
+        "process-info" => Plan::ProcessInfo { pane: a.pane(0)? },
+        "rename" => {
+            let name = match (a.has("clear"), a.positional.get(1)) {
+                (true, None) => None,
+                (false, Some(name)) if !name.trim().is_empty() => Some(name.trim().to_string()),
+                (false, Some(_)) => return Err("the name is empty; --clear drops a name".into()),
+                (true, Some(_)) => return Err("give a name or --clear, not both".into()),
+                (false, None) => return Err("missing <name> (or --clear)".into()),
+            };
+            Plan::Op(PaneOp::Rename { pane: a.pane(0)?, name })
+        }
+        "zoom" => {
+            let zoom = match (a.has("on"), a.has("off")) {
+                (true, true) => return Err("--on or --off, not both".into()),
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            };
+            Plan::Op(PaneOp::Zoom { pane: a.pane(0)?, zoom })
+        }
+        "input" => {
+            let right_click = match a.flag("right-click") {
+                Some("notmux") => RightClick::Notmux,
+                Some("pane") => RightClick::Pane,
+                Some(other) => return Err(format!("unknown --right-click {other:?} (notmux or pane)")),
+                None => return Err("missing --right-click notmux|pane".into()),
+            };
+            Plan::Op(PaneOp::Input { pane: a.pane(0)?, right_click })
+        }
         "board" => {
             // The project by name, else the project of the pane (`self` by
             // default).
@@ -281,6 +331,63 @@ fn run(plan: Plan) -> Result<serde_json::Value, (String, String)> {
             .find(|p| p.pane == pane)
             .map(|p| serde_json::json!({ "pane": json(&p) }))
             .ok_or(("pane_not_found".to_string(), format!("no pane {pane}"))),
+        Plan::Neighbor { pane, side } => {
+            let list = panes()?;
+            let found = list
+                .iter()
+                .find(|p| p.pane == pane)
+                .ok_or(("pane_not_found".to_string(), format!("no pane {pane}")))?;
+            Ok(serde_json::json!({ "neighbor": neighbor(&list, found, side).map(|p| json(p)) }))
+        }
+        Plan::Edges { pane } => {
+            let list = panes()?;
+            let found = list
+                .iter()
+                .find(|p| p.pane == pane)
+                .ok_or(("pane_not_found".to_string(), format!("no pane {pane}")))?;
+            let mut edges = serde_json::Map::new();
+            for (name, side) in [("left", Side::Left), ("right", Side::Right), ("up", Side::Up), ("down", Side::Down)] {
+                edges.insert(
+                    name.to_string(),
+                    serde_json::json!({
+                        "edge": at_edge(found, side),
+                        "neighbor": neighbor(&list, found, side).map(|p| p.pane.clone()),
+                    }),
+                );
+            }
+            Ok(serde_json::json!({ "pane": pane, "edges": edges }))
+        }
+        Plan::ProcessInfo { pane } => {
+            let server = super::server_commands::local_server();
+            let client = server
+                .connect("notmux-pane", Box::new(|_| {}))
+                .map_err(|e| ("unavailable".to_string(), format!("cannot reach the notmux server: {e:#}")))?;
+            let list = client
+                .list()
+                .map_err(|e| ("unavailable".to_string(), format!("{e:#}")))?;
+            let info = list
+                .into_iter()
+                .find(|t| t.terminal_id == pane)
+                .ok_or(("pane_not_found".to_string(), format!("no terminal {pane} (only terminal panes run processes)")))?;
+            Ok(serde_json::json!({
+                "pane": pane,
+                "pid": info.pid,
+                "command": info.command,
+                "argv": info.argv,
+                "cwd": info.cwd,
+                "foreground": info.foreground,
+                "foreground_pid": info.foreground_pid,
+                "at_prompt": info.foreground_pid.is_some() && info.foreground_pid == info.pid,
+                "agent": info.agent_kind,
+                "agent_state": info.agent_state,
+                "managed": info.managed,
+                "exited": info.exited,
+                "exit_code": info.exit_code,
+                "cols": info.size.cols,
+                "rows": info.size.rows,
+                "clients": info.clients,
+            }))
+        }
         Plan::Layout { pane, project } => {
             let id = project_of(pane.as_deref(), project.as_deref())?;
             let project = projects()?
@@ -326,6 +433,54 @@ fn run(plan: Plan) -> Result<serde_json::Value, (String, String)> {
     }
 }
 
+/// Shares closer than this are the same line.
+const EPSILON: f32 = 0.001;
+
+/// Whether the pane's side lies on the project's edge.
+fn at_edge(p: &PaneInfo, side: Side) -> bool {
+    match side {
+        Side::Left => p.x <= EPSILON,
+        Side::Up => p.y <= EPSILON,
+        Side::Right => p.x + p.width >= 1.0 - EPSILON,
+        Side::Down => p.y + p.height >= 1.0 - EPSILON,
+    }
+}
+
+/// The shown pane of the same project across `side` of `pane`: the one
+/// sharing the longest stretch of that edge (ties: the first, top-left).
+fn neighbor<'a>(panes: &'a [PaneInfo], pane: &PaneInfo, side: Side) -> Option<&'a PaneInfo> {
+    let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.0);
+    panes
+        .iter()
+        .filter(|q| q.visible && q.project_id == pane.project_id && q.pane != pane.pane)
+        .filter_map(|q| {
+            let (touches, shared) = match side {
+                Side::Right => (
+                    (q.x - (pane.x + pane.width)).abs() < EPSILON,
+                    overlap(pane.y, pane.y + pane.height, q.y, q.y + q.height),
+                ),
+                Side::Left => (
+                    ((q.x + q.width) - pane.x).abs() < EPSILON,
+                    overlap(pane.y, pane.y + pane.height, q.y, q.y + q.height),
+                ),
+                Side::Down => (
+                    (q.y - (pane.y + pane.height)).abs() < EPSILON,
+                    overlap(pane.x, pane.x + pane.width, q.x, q.x + q.width),
+                ),
+                Side::Up => (
+                    ((q.y + q.height) - pane.y).abs() < EPSILON,
+                    overlap(pane.x, pane.x + pane.width, q.x, q.x + q.width),
+                ),
+            };
+            (touches && shared > EPSILON).then_some((q, shared))
+        })
+        .fold(None, |best: Option<(&PaneInfo, f32)>, (q, shared)| match best {
+            Some((_, s)) if s >= shared - EPSILON => best,
+            _ => Some((q, shared)),
+        })
+        .map(|(q, _)| q)
+}
+
 fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
 }
@@ -366,7 +521,10 @@ pub fn cli_pane(args: &[String]) -> i32 {
     main_with(
         args.first().map(String::as_str),
         args.get(1..).unwrap_or_default(),
-        &["list", "get", "layout", "move", "swap", "split", "tab", "resize", "ratio", "focus", "close", "board"],
+        &[
+            "list", "get", "layout", "move", "swap", "split", "tab", "resize", "ratio", "focus", "close", "board",
+            "current", "neighbor", "edges", "rename", "process-info", "zoom", "input",
+        ],
     )
 }
 
@@ -404,6 +562,81 @@ mod tests {
         ));
         assert!(plan("split", &args(&["p", "--side", "down", "--ratio", "x"])).is_err());
         assert!(plan("split", &args(&["p"])).is_err());
+    }
+
+    fn place(pane: &str, x: f32, y: f32, width: f32, height: f32) -> PaneInfo {
+        PaneInfo {
+            pane: pane.into(),
+            project_id: "p".into(),
+            project_name: "p".into(),
+            slot_id: pane.into(),
+            kind: "terminal".into(),
+            name: None,
+            run_id: None,
+            visible: true,
+            focused: false,
+            tab: 0,
+            tabs: 1,
+            x,
+            y,
+            width,
+            height,
+            zoomed: false,
+            right_click: RightClick::Notmux,
+        }
+    }
+
+    /// a | b over c (b and c right of a, stacked).
+    fn grid() -> Vec<PaneInfo> {
+        vec![
+            place("a", 0.0, 0.0, 0.5, 1.0),
+            place("b", 0.5, 0.0, 0.5, 0.3),
+            place("c", 0.5, 0.3, 0.5, 0.7),
+        ]
+    }
+
+    #[test]
+    fn the_neighbor_shares_the_longest_stretch_of_the_edge() {
+        let g = grid();
+        assert_eq!(neighbor(&g, &g[0], Side::Right).map(|p| p.pane.as_str()), Some("c"));
+        assert_eq!(neighbor(&g, &g[1], Side::Down).map(|p| p.pane.as_str()), Some("c"));
+        assert_eq!(neighbor(&g, &g[2], Side::Up).map(|p| p.pane.as_str()), Some("b"));
+        assert_eq!(neighbor(&g, &g[1], Side::Left).map(|p| p.pane.as_str()), Some("a"));
+        assert_eq!(neighbor(&g, &g[0], Side::Left), None);
+    }
+
+    #[test]
+    fn hidden_tabs_and_other_projects_are_no_neighbors() {
+        let mut g = grid();
+        g[2].visible = false;
+        g[1].project_id = "q".into();
+        assert_eq!(neighbor(&g, &g[0], Side::Right), None);
+    }
+
+    #[test]
+    fn edges_are_the_projects_borders() {
+        let g = grid();
+        assert!(at_edge(&g[0], Side::Left) && at_edge(&g[0], Side::Up) && at_edge(&g[0], Side::Down));
+        assert!(!at_edge(&g[0], Side::Right));
+        assert!(at_edge(&g[1], Side::Up) && !at_edge(&g[1], Side::Down));
+    }
+
+    #[test]
+    fn rename_zoom_and_input_read_their_flags() {
+        assert!(matches!(
+            plan("rename", &args(&["p", "build"])),
+            Ok(Plan::Op(PaneOp::Rename { name: Some(ref n), .. })) if n == "build"
+        ));
+        assert!(matches!(plan("rename", &args(&["p", "--clear"])), Ok(Plan::Op(PaneOp::Rename { name: None, .. }))));
+        assert!(plan("rename", &args(&["p"])).is_err());
+        assert!(matches!(plan("zoom", &args(&["p"])), Ok(Plan::Op(PaneOp::Zoom { zoom: None, .. }))));
+        assert!(matches!(plan("zoom", &args(&["p", "--off"])), Ok(Plan::Op(PaneOp::Zoom { zoom: Some(false), .. }))));
+        assert!(plan("zoom", &args(&["p", "--on", "--off"])).is_err());
+        assert!(matches!(
+            plan("input", &args(&["p", "--right-click", "pane"])),
+            Ok(Plan::Op(PaneOp::Input { right_click: RightClick::Pane, .. }))
+        ));
+        assert!(plan("input", &args(&["p", "--right-click", "herdr"])).is_err());
     }
 
     #[test]

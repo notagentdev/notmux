@@ -10,8 +10,10 @@
 use super::*;
 use notmux_layout::LayoutNode;
 use notmux_layout::shared::{
-    LayoutEnvelope, LayoutEvent, LayoutRequest, LayoutResponse, PaneOp, SharedFocus, SharedProject, Side,
+    LayoutEnvelope, LayoutEvent, LayoutRequest, LayoutResponse, PaneOp, RightClick, SharedFocus, SharedProject,
+    Side,
 };
+use std::collections::BTreeMap;
 
 /// Project id prefix of this client's own workspaces on the server.
 pub(crate) const OWN_PREFIX: &str = "tui:";
@@ -31,6 +33,10 @@ pub(crate) struct Shared {
     pub(crate) seeded: HashSet<String>,
     /// The focus last sent.
     pub(crate) sent_focus: Option<SharedFocus>,
+    /// The zoomed pane of each project that has one (`pane zoom`).
+    pub(crate) zoomed: BTreeMap<String, String>,
+    /// The panes whose right clicks go to their program (`pane input`).
+    pub(crate) right_click: HashSet<String>,
 }
 
 /// The TUI's tree as the server's: splits keep direction and ratio, stacks
@@ -108,12 +114,22 @@ impl App {
     /// Fetch every tree from the server (start, reconnect).
     pub(super) fn fetch_shared(&mut self) {
         match self.layout_request(LayoutRequest::List) {
-            Ok(LayoutResponse::Projects { projects, focus, order }) => {
+            Ok(LayoutResponse::Projects {
+                projects,
+                focus,
+                order,
+                collapsed,
+                zoomed,
+                right_click,
+            }) => {
                 self.shared.projects = projects.into_iter().map(|p| (p.id.clone(), p)).collect();
                 self.shared.focus = focus;
                 self.shared.ready = true;
+                self.shared.right_click = right_click.into_iter().collect();
                 self.projects.set_order(order);
+                self.projects.set_collapsed(collapsed);
                 self.refresh_known_for_shared();
+                self.take_zoom(zoomed);
             }
             Ok(_) => log::debug!("tui: unexpected answer to the layout listing"),
             Err(e) => log::debug!("tui: no arrangement from the server: {e}"),
@@ -164,10 +180,27 @@ impl App {
                     self.sync_projects();
                 }
             }
+            LayoutEvent::CollapsedChanged { groups } => {
+                if self.projects.set_collapsed(groups) {
+                    self.sync_projects();
+                }
+            }
+            LayoutEvent::ZoomChanged { zoomed } => self.take_zoom(zoomed),
+            LayoutEvent::RightClickChanged { panes } => {
+                self.shared.right_click = panes.into_iter().collect();
+            }
             LayoutEvent::LayoutFocus { focus } => {
                 self.shared.sent_focus = Some(focus.clone());
                 self.shared.focus = Some(focus.clone());
                 let host = self.machines[index].name.clone();
+                // A project without a pane (`notmux project focus`): its
+                // workspace, when this client shows it.
+                if focus.pane.is_none()
+                    && let Some(w) = self.layout.project_workspace(&focus.project_id)
+                    && w != self.layout.active
+                {
+                    self.switch_workspace(w);
+                }
                 if let Some(id) = focus.pane {
                     let pane = PaneRef { host, id };
                     if self.layout.locate(&pane).is_some() && self.focused().as_ref() != Some(&pane) {
@@ -207,6 +240,102 @@ impl App {
                 }
             }
             Err(e) => self.say(format!("moving the project failed: {e}")),
+        }
+    }
+
+    /// Fold or unfold a main project's worktrees: the change goes to the
+    /// server, which tells every client (this one and the app).
+    pub(crate) fn toggle_worktree_group(&mut self, id: &str) {
+        let groups = self.projects.toggled_collapsed(id);
+        match self.layout_request(LayoutRequest::Collapsed { groups: groups.clone() }) {
+            // Shown at once; the server's event confirms it.
+            Ok(_) => {
+                if self.projects.set_collapsed(groups) {
+                    self.sync_projects();
+                }
+            }
+            Err(e) => self.say(format!("folding the worktrees failed: {e}")),
+        }
+    }
+
+    /// The server's zooms: a workspace of a server project is zoomed when
+    /// the server names a zoomed pane for it (the focus, which the server
+    /// moves to that pane, picks which one shows).
+    pub(super) fn take_zoom(&mut self, zoomed: BTreeMap<String, String>) {
+        self.shared.zoomed = zoomed;
+        let mut changed = false;
+        for ws in &mut self.layout.workspaces {
+            let Some(project) = ws.project.as_ref() else {
+                continue;
+            };
+            if !self.shared.projects.contains_key(project) {
+                continue;
+            }
+            let on = self.shared.zoomed.contains_key(project);
+            if let Some(tab) = ws.tabs.first_mut()
+                && tab.zoom != on
+            {
+                tab.zoom = on;
+                changed = true;
+            }
+        }
+        if changed {
+            self.layout_changed();
+        }
+    }
+
+    /// Zoom or unzoom a pane of a server project through the server, so
+    /// every client (the app's fullscreen terminal too) follows. False when
+    /// the pane is this client's own (the caller zooms it here).
+    pub(crate) fn zoom_shared(&mut self, pane: &PaneRef) -> bool {
+        if board::board_tab_project(&pane.id).is_some() {
+            return false;
+        }
+        let Some(project) = self.backed(pane) else {
+            return false;
+        };
+        let zoom = self.shared.zoomed.get(&project) != Some(&pane.id);
+        let _ = self.pane_op(PaneOp::Zoom {
+            pane: pane.id.clone(),
+            zoom: Some(zoom),
+        });
+        true
+    }
+
+    /// Name a pane of a server project for every client (`None` clears).
+    pub(crate) fn rename_shared(&mut self, pane: &PaneRef, name: Option<String>) {
+        if self.backed(pane).is_some() && !self.is_board(pane) {
+            let _ = self.pane_op(PaneOp::Rename {
+                pane: pane.id.clone(),
+                name,
+            });
+        }
+    }
+
+    /// Whether right clicks on the pane go to its program (herdr's "Send
+    /// right-clicks to pane"; the server keeps it for every client).
+    pub(crate) fn right_click_to_pane(&self, pane: &PaneRef) -> bool {
+        self.local_index()
+            .is_some_and(|index| pane.host == self.machines[index].name)
+            && self.shared.right_click.contains(&pane.id)
+    }
+
+    /// Send right clicks on the pane to its program, or back to the menu.
+    pub(crate) fn set_right_click(&mut self, pane: &PaneRef, to_pane: bool) {
+        let right_click = if to_pane { RightClick::Pane } else { RightClick::Notmux };
+        if self
+            .pane_op(PaneOp::Input {
+                pane: pane.id.clone(),
+                right_click,
+            })
+            .is_ok()
+        {
+            // Shown at once; the server's event confirms it.
+            if to_pane {
+                self.shared.right_click.insert(pane.id.clone());
+            } else {
+                self.shared.right_click.remove(&pane.id);
+            }
         }
     }
 
@@ -361,6 +490,12 @@ impl App {
         if self.pane_op(PaneOp::Close { pane: pane.id.clone() }).is_ok() {
             return;
         }
+        // The last pane of an app project (the server keeps it): closed
+        // as in the app.
+        if !project.starts_with(OWN_PREFIX) && self.project_panes(project) <= 1 {
+            self.close_project_panes(project);
+            return;
+        }
         if project.starts_with(OWN_PREFIX) {
             self.say_clear();
             if let Some(index) = self.machine_index(&pane.host) {
@@ -369,6 +504,55 @@ impl App {
             let _ = self.layout_request(LayoutRequest::Remove {
                 project_id: project.to_string(),
             });
+        }
+    }
+
+    /// How many panes the project's shared arrangement has.
+    pub(super) fn project_panes(&self, project: &str) -> usize {
+        self.shared
+            .projects
+            .get(project)
+            .and_then(|p| p.layout.as_ref())
+            .map_or(0, |l| l.collect_pane_ids().len())
+    }
+
+    /// Close every pane of an app project: as in the app after its last
+    /// pane closed, the project stays without a layout and its terminals
+    /// end.
+    pub(super) fn close_project_panes(&mut self, project: &str) {
+        let Some(current) = self.shared.projects.get(project).cloned() else {
+            return;
+        };
+        let terminals = current.layout.as_ref().map(|l| l.collect_terminal_ids()).unwrap_or_default();
+        let emptied = SharedProject {
+            layout: None,
+            terminal_names: HashMap::new(),
+            managed_runs: HashMap::new(),
+            ..current.clone()
+        };
+        match self.layout_request(LayoutRequest::Push {
+            project: emptied,
+            base: current.revision,
+        }) {
+            Ok(LayoutResponse::Accepted { .. }) => {}
+            Ok(LayoutResponse::Stale { .. }) => {
+                self.say(format!("{} changed meanwhile, try again", current.name));
+                return;
+            }
+            Ok(other) => {
+                self.say(format!("closing {} failed: {other:?}", current.name));
+                return;
+            }
+            Err(e) => {
+                self.say(format!("closing {} failed: {e}", current.name));
+                return;
+            }
+        }
+        self.say_clear();
+        if let Some(index) = self.local_index() {
+            for terminal in &terminals {
+                self.machines[index].client.kill(terminal);
+            }
         }
     }
 

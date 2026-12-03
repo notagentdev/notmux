@@ -513,9 +513,11 @@ fn draw_projects(app: &mut App, frame: &mut Frame, area: Rect, navigate: Option<
                 y += 1;
             }
             Row::Project(project) => {
+                // A folded group's row shows its worktrees' agents too.
                 let panes: Vec<PaneRef> = project
                     .terminals
                     .iter()
+                    .chain(&project.folded_terminals)
                     .map(|id| PaneRef {
                         host: local.clone(),
                         id: id.clone(),
@@ -571,6 +573,17 @@ fn draw_projects(app: &mut App, frame: &mut Frame, area: Rect, navigate: Option<
                 let rect = Rect::new(area.x, y, area.width, height);
                 frame.render_widget(Paragraph::new(vec![first, second]).style(Style::new().bg(bg)), rect);
                 app.view.hits.push((rect, Hit::Project(project.id.clone())));
+                // herdr's group toggle: at the right end of a main project
+                // with worktrees, ▾ open, ▸ folded.
+                if project.worktrees > 0 && rect.width > 0 {
+                    let toggle = Rect::new(rect.right() - 1, rect.y, 1, 1);
+                    let arrow = if project.collapsed { "▸" } else { "▾" };
+                    frame.render_widget(
+                        Paragraph::new(arrow).style(Style::new().fg(p.accent).bg(bg)),
+                        toggle,
+                    );
+                    app.view.hits.push((toggle, Hit::GroupToggle(project.id.clone())));
+                }
                 if app.projects.top.contains(&project.id) {
                     app.view.entries.push((project.id.clone(), rect));
                 }
@@ -826,6 +839,14 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
     // The app's `show_focused_border`: every pane gets room for a frame;
     // the focused one's is drawn (blinking frames use it too).
     let bordered = app.config.ui.show_focused_border;
+    if app.layout.active_tab().is_none() {
+        draw_no_terminal(app, frame, area);
+        app.view.splits.clear();
+        app.view.panes.clear();
+        app.view.pane_cursor = None;
+        return None;
+    }
+    app.last_project = app.layout.workspace().and_then(|w| w.project.clone());
     if let Some(tab) = app.layout.active_tab() {
         if tab.zoom {
             if let Some((panes, active)) = tab.root.leaf_of(&tab.focus) {
@@ -1012,6 +1033,78 @@ fn draw_panes(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Position> 
     app.view.panes = panes;
     app.view.pane_cursor = pane_cursor;
     cursor
+}
+
+/// The middle without a terminal, as the app's empty project column: what
+/// is missing and a button that starts a terminal (in the project shown
+/// last, else in a new workspace).
+fn draw_no_terminal(app: &mut App, frame: &mut Frame, area: Rect) {
+    let p = app.palette;
+    let project = app
+        .last_project
+        .as_ref()
+        .and_then(|id| app.projects.project(id))
+        .map(|project| (project.id.clone(), project.name.clone()));
+    let (title, hint) = match &project {
+        Some(_) => (
+            "No terminal attached",
+            "This project is saved as a bookmark. Start a terminal to begin working.",
+        ),
+        None => ("No terminal open", "Start a terminal to begin working."),
+    };
+    let width = area.width.saturating_sub(4).min(44);
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some((_, name)) = &project {
+        lines.push(Line::from(Span::styled(
+            truncate(name, usize::from(width)),
+            Style::new().fg(p.overlay1).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(Span::styled(title, Style::new().fg(p.overlay1))));
+    lines.extend(
+        wrap_words(hint, usize::from(width))
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, Style::new().fg(p.overlay0)))),
+    );
+    lines.push(Line::default());
+    let button = " ▶ Start Terminal ";
+    let button_width = button.chars().count() as u16;
+    let height = lines.len() as u16 + 1;
+    if area.height < height || area.width < button_width {
+        return;
+    }
+    let top = area.y + (area.height - height) / 2;
+    for (row, line) in lines.into_iter().enumerate() {
+        let rect = Rect::new(area.x, top + row as u16, area.width, 1);
+        frame.render_widget(Paragraph::new(line).alignment(ratatui::layout::Alignment::Center), rect);
+    }
+    let at = Rect::new(area.x + (area.width - button_width) / 2, top + height - 1, button_width, 1);
+    frame.render_widget(
+        Paragraph::new(button).style(Style::new().fg(p.panel_bg).bg(p.accent).add_modifier(Modifier::BOLD)),
+        at,
+    );
+    app.view.hits.push((at, Hit::StartTerminal(project.map(|(id, _)| id))));
+}
+
+/// `text` in lines of at most `width` characters, broken between words.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let fits = line.is_empty() || line.chars().count() + 1 + word.chars().count() <= width;
+        if !fits {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// notherdr's badge text: full when it fits, else short, else nothing (never
@@ -1229,8 +1322,9 @@ fn draw_overlays(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Positio
                 crate::app::Prompt::RenameWorkspace(_) => "rename workspace",
                 crate::app::Prompt::RenamePane(_) => "rename pane",
                 crate::app::Prompt::NewWorktree => "new worktree: branch",
+                crate::app::Prompt::CreateWorktree(_) => "create worktree: branch",
                 crate::app::Prompt::BoardAdd(_) => "new ticket: title",
-                crate::app::Prompt::BoardRename(..) => "rename ticket",
+                crate::app::Prompt::BoardRename(..) => "edit ticket: title",
                 crate::app::Prompt::BoardBody(..) => "ticket description (empty: the title is the task)",
             };
             let inner = panel(app, frame, area, 48, 4, title);
@@ -1246,7 +1340,7 @@ fn draw_overlays(app: &mut App, frame: &mut Frame, area: Rect) -> Option<Positio
         }
         Mode::Confirm(_) => {
             let text = app.message.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-            let width = (text.chars().count() as u16 + 4).clamp(30, area.width);
+            let width = (text.chars().count() as u16 + 4).clamp(30.min(area.width), area.width);
             let inner = panel(app, frame, area, width, 4, "confirm");
             frame.render_widget(
                 Paragraph::new(vec![
@@ -1391,7 +1485,7 @@ fn board_card_keys(card: &notmux_core::board::BoardCard, board: &notmux_core::bo
         .is_some_and(|r| r.process_state.is_live());
     let mut keys: Vec<&str> = match card.column {
         Column::Planned => vec![
-            "e title",
+            "e edit",
             "b description",
             if card.on_hold { "H release" } else { "H hold" },
             "J/K move",
@@ -1414,7 +1508,10 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
     use notmux_core::board::Column;
     use notmux_core::orchestration::{Outcome, RunRole};
     let p = app.palette;
-    frame.render_widget(Block::new().style(Style::new().bg(p.panel_bg)), area);
+    // On the terminal's background (the theme's main color), as a terminal
+    // pane: `panel_bg` is the lighter popup surface in the app theme.
+    let board_bg = ratatui::style::Color::Reset;
+    frame.render_widget(Block::new().style(Style::new().bg(board_bg)), area);
     if area.width < 8 || area.height < 3 {
         return;
     }
@@ -1496,22 +1593,62 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
             let total = board.column(kind).count();
             let (cards, hidden) = visible_cards(&board, column, app.boards.is_expanded(&project, column));
             let active = column == sel_column && focused;
-            let title = if shown.len() == 1 {
-                format!(" ‹ {} {total} › ", kind.title())
-            } else {
-                format!(" {} {total} ", kind.title())
-            };
             let block = Block::new()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(if active { color } else { p.surface1 }))
-                .title(Span::styled(
-                    truncate(&title, usize::from(w.saturating_sub(2))),
-                    Style::new().fg(color).add_modifier(Modifier::BOLD),
-                ));
+                .border_style(Style::new().fg(if active { color } else { p.surface1 }));
             let rect = Rect::new(x, columns_area.y, w, columns_area.height);
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
+            app.view.hits.push((rect, Hit::BoardColumn(pane.clone(), column)));
+            // The app's column head: a dot in the column's color (the
+            // spinner while workers run), the name, the count on the right,
+            // `+` on the planned column; a rule below.
+            let marker = if kind == Column::Running && total > 0 {
+                crate::theme::spinner_frame()
+            } else {
+                "●"
+            };
+            let single = shown.len() == 1;
+            let mut left = vec![];
+            if single {
+                left.push(Span::styled("‹ ", Style::new().fg(p.overlay1)));
+            }
+            left.push(Span::styled(format!("{marker} "), Style::new().fg(color)));
+            left.push(Span::styled(
+                kind.title().to_string(),
+                Style::new().fg(p.text).add_modifier(Modifier::BOLD),
+            ));
+            let mut right = vec![Span::styled(total.to_string(), Style::new().fg(color).add_modifier(Modifier::BOLD))];
+            let plus = kind == Column::Planned;
+            if plus {
+                right.push(Span::styled(" +", Style::new().fg(p.text).add_modifier(Modifier::BOLD)));
+            }
+            if single {
+                right.push(Span::styled(" ›", Style::new().fg(p.overlay1)));
+            }
+            let width_of = |spans: &[Span]| spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
+            let gap = usize::from(inner.width).saturating_sub(width_of(&left) + width_of(&right));
+            let mut head = left;
+            head.push(Span::raw(" ".repeat(gap)));
+            head.extend(right);
+            if inner.height > 0 {
+                frame.render_widget(
+                    Paragraph::new(crate::tokens::fit(head, usize::from(inner.width))),
+                    Rect::new(inner.x, inner.y, inner.width, 1),
+                );
+                if plus && inner.width > 2 {
+                    let at = inner.right() - 1 - u16::from(single) * 2;
+                    app.view.hits.push((Rect::new(at, inner.y, 1, 1), Hit::BoardPlan(pane.clone())));
+                }
+            }
+            if inner.height > 1 {
+                frame.render_widget(
+                    Paragraph::new("─".repeat(usize::from(inner.width))).style(Style::new().fg(p.surface1)),
+                    Rect::new(inner.x, inner.y + 1, inner.width, 1),
+                );
+            }
+            let inner = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
             if cards.is_empty() {
                 let empty = match kind {
                     Column::Planned => "n plans a ticket",
@@ -1546,7 +1683,7 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
                 let bg = match (selected, focused) {
                     (true, true) => p.selection_bg,
                     (true, false) => p.surface0,
-                    _ => p.panel_bg,
+                    _ => board_bg,
                 };
                 let edge = Span::styled("▌ ", Style::new().fg(color));
                 let mut title = vec![edge.clone()];
@@ -1644,7 +1781,7 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
             }
         }
         None => lines.push(Line::from(Span::styled(
-            truncate(" n new ticket · ←→↑↓ select · Enter details · r reload", iw),
+            truncate(" n new ticket · ←→↑↓ select · Enter details · r reload · right click: menu", iw),
             Style::new().fg(p.overlay0),
         ))),
     }
@@ -1654,6 +1791,18 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_wrap_between_words() {
+        assert_eq!(
+            wrap_words("Start a terminal to begin working.", 16),
+            vec!["Start a terminal", "to begin", "working."]
+        );
+        assert_eq!(wrap_words("one", 10), vec!["one"]);
+        // A word longer than the line gets a line of its own.
+        assert_eq!(wrap_words("a verylongword b", 4), vec!["a", "verylongword", "b"]);
+        assert!(wrap_words("   ", 10).is_empty());
+    }
 
     #[test]
     fn a_hidden_cursor_rests_in_the_focused_pane() {

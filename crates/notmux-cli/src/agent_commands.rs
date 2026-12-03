@@ -85,7 +85,10 @@ impl Args {
 const ALLOWED_FLAGS: &[(&str, &[&str])] = &[
     ("register", &["harness", "budget", "run"]),
     ("lead", &["harness", "budget", "project", "cwd", "name", "executable", "run"]),
-    ("spawn", &["name", "harness", "task", "task-file", "ticket", "cwd", "executable", "completion", "pane", "run"]),
+    (
+        "spawn",
+        &["name", "harness", "task", "task-file", "ticket", "cwd", "executable", "completion", "pane", "target", "zone", "run"],
+    ),
     ("board", &["project", "run"]),
     ("ticket list", &["project", "run"]),
     ("ticket add", &["title", "body", "body-file", "project", "index", "run"]),
@@ -188,6 +191,33 @@ fn harness_arg(args: &Args) -> Result<HarnessKind, String> {
         .ok_or_else(|| format!("unknown harness {name:?}; use notagent, notagent-lite, claude, codex or generic"))
 }
 
+/// `--target <pane> [--zone stack|left|right|up|down]`: where a worker's
+/// pane goes (default zone: stack, as a tab of the target's stack).
+fn place_arg(args: &Args) -> Result<Option<PanePlace>, String> {
+    let zone = match args.flag("zone") {
+        Some(z) => Some(PlaceZone::parse(z).ok_or_else(|| format!("unknown zone {z:?}; use stack, left, right, up or down"))?),
+        None => None,
+    };
+    let Some(target) = args.flag("target") else {
+        return match zone {
+            Some(_) => Err("--zone needs --target <pane>".into()),
+            None => Ok(None),
+        };
+    };
+    let target = if target == "self" {
+        std::env::var("NOTMUX_TERMINAL_ID")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .ok_or("`--target self` needs NOTMUX_TERMINAL_ID (run inside a NotMux terminal)")?
+    } else {
+        target.to_string()
+    };
+    Ok(Some(PanePlace {
+        target,
+        zone: zone.unwrap_or(PlaceZone::Stack),
+    }))
+}
+
 fn harness() -> String {
     std::env::var(ENV_AGENT_HARNESS).unwrap_or_default()
 }
@@ -200,6 +230,9 @@ fn print_usage() {
     eprintln!("                                                         Open a new orchestrator pane (not from a worker)");
     eprintln!("  spawn --name <n> --harness <h> --task <t>|--task-file <f> [--cwd <dir>] [--executable <path>] [-- <program> [args…]]");
     eprintln!("                                                         Start a worker (root only)");
+    eprintln!("    [--target <pane>|self [--zone stack|left|right|up|down]]");
+    eprintln!("                                                         Its pane at that pane: stacked as a tab (default)");
+    eprintln!("                                                         or beside it; without, beside the root");
     eprintln!("  assign --worker <run-id> --name <n> --task <t>|--task-file <f>   Queue an assignment (root only)");
     eprintln!("  list                                                   Runs of my group");
     eprintln!("  get <run-id> | task <task-id> | tasks --worker <run-id> [--after <seq>]");
@@ -522,6 +555,7 @@ fn build(verb: &str, args: &Args) -> Result<Built, CliError> {
                 completion,
                 agent_args: if generic { Vec::new() } else { args.rest.clone() },
                 pane_id: args.flag("pane").map(str::to_string),
+                place: place_arg(args)?,
             };
             if let Some(ticket_id) = ticket {
                 let request = BoardRequest::Spawn {

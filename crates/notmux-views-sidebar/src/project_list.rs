@@ -1095,7 +1095,7 @@ let (terminal_name, has_bell, idle_label, agent_working) = {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = theme(cx);
-        let is_expanded = self.is_project_expanded(&project.id, true);
+        let is_expanded = self.is_project_expanded(&project.id, true, cx);
         let project_id = project.id.clone();
         let project_name = project.name.clone();
         let is_renaming = is_renaming(&self.project_rename, &project.id);
@@ -1200,7 +1200,7 @@ let (terminal_name, has_bell, idle_label, agent_working) = {
                     this.start_project_rename(project_id.clone(), project_name.clone(), window, cx);
                 } else {
                     this.cursor_index = None;
-                    this.toggle_worktrees_collapsed(&project_id);
+                    this.toggle_worktrees_collapsed(&project_id, cx);
                     this.workspace.update(cx, |ws, cx| {
                         ws.set_focused_project(Some(project_id.clone()), cx);
                     });
@@ -1217,7 +1217,7 @@ let (terminal_name, has_bell, idle_label, agent_working) = {
             .on_click(cx.listener({
                 let project_id = project_id.clone();
                 move |this, _, _window, cx| {
-                    this.toggle_worktrees_collapsed(&project_id);
+                    this.toggle_worktrees_collapsed(&project_id, cx);
                     cx.notify();
                     cx.stop_propagation();
                 }

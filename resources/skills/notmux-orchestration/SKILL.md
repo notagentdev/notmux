@@ -45,7 +45,7 @@ and a stable `code` such as `root_only`, `capacity_exceeded`,
 |---|---|---|
 | `notmux orchestrate register --harness <claude\|codex\|notagent\|notagent-lite> [--budget <n>]` | a pane that wants to become root | Bind this pane as root. Idempotent. |
 | `notmux orchestrate lead --harness <h> [--budget <n>] [--cwd <dir>] [--name <text>]` | any pane that is not a worker | Open a new orchestrator pane. A worker is refused (`root_only`). |
-| `notmux orchestrate spawn --name <name> --harness <h> --task <text> \| --task-file <file> [--cwd <dir>] [--pane <terminal-id>] [-- <agent args…>]` | root | Start a worker with its first assignment. Prints the run and the task. `--pane` uses an existing idle shell pane and keeps the layout; for claude/codex, args after `--` (such as `--model …`, `--effort …`) are added to the launch. |
+| `notmux orchestrate spawn --name <name> --harness <h> --task <text> \| --task-file <file> [--cwd <dir>] [--pane <terminal-id> \| --target <pane> [--zone stack\|left\|right\|up\|down]] [-- <agent args…>]` | root | Start a worker with its first assignment. Prints the run and the task. `--pane` uses an existing idle shell pane and keeps the layout; `--target` puts the new pane onto (stack, the default) or beside that pane; for claude/codex, args after `--` (such as `--model …`, `--effort …`) are added to the launch. |
 | `notmux orchestrate spawn --name <n> --harness generic --task <t> [--pane <terminal-id>] -- <program> [args…]` | root | Start any executable; its exit code is the result. |
 | `notmux orchestrate assign --worker <run-id> --name <name> --task <text> \| --task-file <file>` | root | Queue another assignment on a running worker. |
 | `notmux orchestrate list` | any | Every run of your group with process state, availability, and the root's budget. |
@@ -99,9 +99,12 @@ before you build on it. Worker panes sit beside yours.
 ### Arranging panes
 
 The server places each worker pane (right of yours, then below the previous
-worker) and every client shows the same arrangement. To arrange panes
-differently, use `notmux pane` (JSON output; a pane is a terminal id, or
-`self`):
+worker) and every client shows the same arrangement. To start a worker
+elsewhere, give `spawn` a place: `--target <pane> [--zone stack|left|right|up|down]`
+(default `stack`: a tab of the target's stack, e.g. `--target <worker
+terminal>` to stack workers instead of opening more rows). To arrange
+panes afterwards, use `notmux pane` (JSON output; a pane is a terminal id,
+or `self`):
 
 | Command | What |
 |---|---|
@@ -111,6 +114,9 @@ differently, use `notmux pane` (JSON output; a pane is a terminal id, or
 | `notmux pane split <pane> --side right\|down [--ratio 0-1]` / `notmux pane tab <pane>` | A new shell beside / stacked onto a pane. |
 | `notmux pane resize <pane> --side … [--amount 0-1]`, `notmux pane ratio <pane> <0-1>` | Sizes. |
 | `notmux pane focus <pane>`, `notmux pane close <pane>` | Show and focus a pane; close it (kills its terminal). |
+| `notmux pane current`, `notmux pane neighbor <pane> --side …`, `notmux pane edges <pane>` | This pane; the shown pane across a side; per side the project's edge or the neighbor. |
+| `notmux pane rename <pane> <name>\|--clear`, `notmux pane zoom <pane> [--on\|--off]` | Name a pane for every client; zoom it over its project. |
+| `notmux pane process-info <pane>` | pid, command, cwd, the program in the foreground, the agent and its state. |
 | `notmux layout export` / `notmux layout apply --project ID` | The whole tree as JSON. |
 
 Panes move only within their project. Stack overflow workers onto a worker

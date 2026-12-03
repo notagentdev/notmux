@@ -36,8 +36,10 @@ pub struct Boards {
     open: Vec<String>,
     /// Terminals to show and focus (a worker's pane, from a card).
     focus: Vec<String>,
-    /// Projects whose column shows the board tab instead of the terminals.
-    tabs: HashSet<String>,
+    /// The project whose board covers the whole middle instead of the
+    /// project columns (the board belongs to the project, its worktrees
+    /// included).
+    center: Option<String>,
 }
 
 /// The app's [`Boards`].
@@ -58,21 +60,29 @@ impl Boards {
         self.watched.contains(project_id)
     }
 
-    /// Whether the project's column shows its board tab.
-    pub fn is_tab_open(&self, project_id: &str) -> bool {
-        self.tabs.contains(project_id)
+    /// The project whose board covers the middle.
+    pub fn center(&self) -> Option<&str> {
+        self.center.as_deref()
     }
 
-    /// Show (`true`) or leave (`false`) the project's board tab.
-    pub fn set_tab_open(&mut self, project_id: &str, open: bool, cx: &mut Context<Self>) {
-        let changed = if open {
-            self.tabs.insert(project_id.to_string())
-        } else {
-            self.tabs.remove(project_id)
-        };
-        if changed {
+    /// Show a project's board over the middle (`None`: the columns again).
+    /// The board is asked for here, on the click: a request queued while
+    /// the pane first renders would wait for the next event.
+    pub fn set_center(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        if self.center != project_id {
+            if let Some(id) = &project_id {
+                self.watch(id, cx);
+            }
+            self.center = project_id;
             cx.notify();
         }
+    }
+
+    /// Show the project's board over the middle, or the columns when it is
+    /// shown already.
+    pub fn toggle_center(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let next = (self.center() != Some(project_id)).then(|| project_id.to_string());
+        self.set_center(next, cx);
     }
 
     /// Keep a project's board current; asks for it the first time.
@@ -298,6 +308,9 @@ pub struct BoardPane {
     body_input: Entity<SimpleInputState>,
     /// Finished columns shown in full.
     expanded: HashSet<Column>,
+    /// Room kept free left and right of the header (the window chrome that
+    /// floats over the board shown over the middle).
+    header_insets: (f32, f32),
     _observe: Subscription,
     /// Redraws running cards every second (their running time).
     _ticker: Task<()>,
@@ -341,8 +354,19 @@ impl BoardPane {
             title_input,
             body_input,
             expanded: HashSet::new(),
+            header_insets: (0.0, 0.0),
             _observe: observe,
             _ticker: ticker,
+        }
+    }
+
+    /// Keep `left` and `right` pixels of the header free (the window's
+    /// traffic lights and title-bar buttons over the board over the
+    /// middle, as the column title bars do).
+    pub fn set_header_insets(&mut self, left: f32, right: f32, cx: &mut Context<Self>) {
+        if self.header_insets != (left, right) {
+            self.header_insets = (left, right);
+            cx.notify();
         }
     }
 
@@ -472,11 +496,9 @@ impl BoardPane {
                 if !terminal.is_empty()
                     && let Some(boards) = Self::boards(cx)
                 {
-                    // From the board tab, the pane only shows on the
-                    // terminals tab.
-                    let project = self.project_id.clone();
+                    // The pane shows among the columns: leave the board.
                     boards.update(cx, |b, cx| {
-                        b.set_tab_open(&project, false, cx);
+                        b.set_center(None, cx);
                         b.focus_pane(&terminal, cx);
                     });
                 }
@@ -1194,10 +1216,13 @@ impl BoardPane {
                 .child("no orchestrator running")
                 .into_any_element(),
         };
+        let (inset_left, inset_right) = self.header_insets;
         div()
             .flex()
             .items_center()
             .gap(px(10.0))
+            .pl(px(inset_left))
+            .pr(px(inset_right))
             .child(
                 div()
                     .flex()
@@ -1234,8 +1259,38 @@ impl BoardPane {
                         }
                     })),
             )
+            // Over the middle, the board closes back to the columns.
+            .when(self.covers_center(cx), |el| {
+                el.child(
+                    div()
+                        .id("board-close")
+                        .p(px(4.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(t.bg_hover)))
+                        .tooltip(|window, cx| Tooltip::new("Close the board").build(window, cx))
+                        .child(svg().path("icons/close.svg").size(px(12.0)).text_color(rgb(t.text_secondary)))
+                        .on_click(cx.listener(|_, _, _w, cx| {
+                            if let Some(boards) = Self::boards(cx) {
+                                boards.update(cx, |b, cx| b.set_center(None, cx));
+                            }
+                        })),
+                )
+            })
             .into_any_element()
     }
+
+    /// Whether this pane is the board over the middle (not a pane in a
+    /// layout).
+    fn covers_center(&self, cx: &App) -> bool {
+        Self::boards(cx).is_some_and(|b| b.read(cx).center() == Some(self.project_id.as_str()))
+            && self.slot_id == center_slot(&self.project_id)
+    }
+}
+
+/// The slot id of the board over the middle.
+pub fn center_slot(project_id: &str) -> String {
+    format!("board-center-{project_id}")
 }
 
 impl Render for BoardPane {

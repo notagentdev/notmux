@@ -66,7 +66,7 @@ pub struct TerminalColors {
 /// The spinner the app shows for a working agent, as text frames.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-fn spinner_frame() -> &'static str {
+pub(crate) fn spinner_frame() -> &'static str {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())

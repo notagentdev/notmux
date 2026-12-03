@@ -1,3 +1,4 @@
+pub mod close_worktree;
 pub mod close_worktree_dialog;
 pub mod diff_hscrollbar;
 pub mod diff_viewer;

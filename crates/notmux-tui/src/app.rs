@@ -28,8 +28,9 @@ use ratatui::layout::{Position, Rect};
 use ratatui::DefaultTerminal;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use notmux_core::api::ActionRequest;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub(crate) mod board;
@@ -40,6 +41,9 @@ pub(crate) const MESSAGE_TTL: Duration = Duration::from_secs(4);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// notherdr's resource bar refresh.
 const RESOURCES_INTERVAL: Duration = Duration::from_secs(2);
+/// How long an action handed to the app may take (the server gives a
+/// worktree 90 s).
+const APP_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// Key under which the layout is stored on the server.
 const LAYOUT_KEY: &str = "tui";
@@ -91,6 +95,8 @@ pub(crate) enum Hit {
     Project(String),
     /// A folder row of the projects list (drag it to move it).
     Folder(String),
+    /// The fold toggle of a main project with worktrees.
+    GroupToggle(String),
     Workspace(usize),
     Agent(PaneRef),
     /// A tab of a pane's strip (show it, or drag it) and the `+` behind the
@@ -101,6 +107,13 @@ pub(crate) enum Hit {
     MenuItem(usize),
     /// A card of a board pane: column and row.
     BoardCard(PaneRef, usize, usize),
+    /// A column of a board pane (its menu: plan, reload, show more).
+    BoardColumn(PaneRef, usize),
+    /// The `+` of a board's planned column: plan a ticket.
+    BoardPlan(PaneRef),
+    /// "Start Terminal" of the empty middle: in the project (its id) last
+    /// shown, else in a new workspace.
+    StartTerminal(Option<String>),
 }
 
 /// Ask the outer terminal for a mouse pointer shape (OSC 22, a CSS cursor
@@ -137,6 +150,9 @@ pub(crate) enum Prompt {
     RenameWorkspace(usize),
     RenamePane(PaneRef),
     NewWorktree,
+    /// The branch of a new worktree of an app project (its id): the app's
+    /// "Create Worktree...".
+    CreateWorktree(String),
     /// A new ticket on a project's board (project id).
     BoardAdd(String),
     /// A planned ticket's title (project id, ticket id).
@@ -149,6 +165,12 @@ pub(crate) enum Prompt {
 pub(crate) enum Confirm {
     ClosePane(PaneRef),
     CloseWorkspace(usize),
+    /// The app's "Close Worktree" of a worktree project (its id), merging
+    /// first or not.
+    CloseWorktree(String, bool),
+    /// Close every pane of an app project (its id); the project stays,
+    /// as in the app after its last pane closed.
+    CloseProject(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +179,25 @@ pub(crate) enum MenuAction {
     Run(Option<PaneRef>, Action),
     RunOnWorkspace(usize, Action),
     Theme(&'static str),
+    /// Open the project (project id), then run the action in it.
+    RunOnProject(String, Action),
+    /// Open the project (project id).
+    FocusProject(String),
+    CopyPath(String),
+    /// Fold or unfold a main project's worktrees (project id).
+    ToggleWorktrees(String),
+    /// A board command on a board pane (its selected card or the board).
+    Board(PaneRef, board::BoardCommand),
+    /// Ask for a branch and let the app make the worktree (project id).
+    CreateWorktree(String),
+    /// Ask before the app closes the worktree (project id, merge first).
+    CloseWorktree(String, bool),
+    /// Right clicks on the pane go to its program (true) or open the menu.
+    RightClickToPane(PaneRef, bool),
+    /// Drop the pane's name.
+    ClearPaneName(PaneRef),
+    /// Ask before closing every pane of the project (project id).
+    CloseProject(String),
 }
 
 pub(crate) struct Menu {
@@ -344,6 +385,10 @@ pub struct App {
     lists: Receiver<(usize, Instant, Vec<TerminalInfo>)>,
     /// Resource usage answers per machine.
     resource_answers: Receiver<(usize, Option<ResourceUsage>)>,
+    /// Actions handed to the app (worktrees): where their threads answer,
+    /// and the answers.
+    app_action_tx: Sender<String>,
+    app_action_answers: Receiver<String>,
     /// Each machine's last resource usage (`None`: not known).
     pub(crate) resources: Vec<Option<ResourceUsage>>,
     /// Every terminal of every machine, in each server's start order.
@@ -371,6 +416,9 @@ pub struct App {
     pub(crate) entry_drag: Option<EntryDrag>,
     /// The mouse pointer shape last asked of the outer terminal (OSC 22).
     pointer: &'static str,
+    /// The project of the workspace shown last: the empty middle offers to
+    /// start a terminal in it again.
+    pub(crate) last_project: Option<String>,
     /// A tab being dragged.
     pub(crate) tab_drag: Option<TabDrag>,
     /// The pane a mouse press went to (for drags and releases).
@@ -410,6 +458,11 @@ pub struct App {
     /// The NotMux app's projects (workspace.json).
     pub(crate) projects: crate::projects::Projects,
     projects_checked: Instant,
+    /// The user works here (input): the next draw sends the sizes of the
+    /// shown terminals as this client's, so they win over the other
+    /// clients' (the server's foreground client). At most once a second.
+    assert_sizes: bool,
+    sizes_asserted: Option<Instant>,
     /// Per project, the app's terminals last mirrored: the app layout is
     /// mirrored again only when it changes, so the TUI's own arrangement
     /// (stacked, moved, added panes) stays otherwise.
@@ -519,6 +572,7 @@ impl App {
                     }
                 })?;
         }
+        let (app_action_tx, app_action_answers) = std::sync::mpsc::channel();
         let (resource_tx, resource_answers) = std::sync::mpsc::channel();
         for (index, machine) in machines.iter().enumerate() {
             let client = machine.client.clone();
@@ -557,6 +611,8 @@ impl App {
             events,
             lists,
             resource_answers,
+            app_action_tx,
+            app_action_answers,
             // One entry per machine (`known` has one per machine as well).
             resources: vec![None; known.len()],
             known,
@@ -577,6 +633,7 @@ impl App {
             last_divider_click: None,
             entry_drag: None,
             pointer: "default",
+            last_project: None,
             tab_drag: None,
             mouse_target: None,
             selecting: None,
@@ -597,6 +654,8 @@ impl App {
             input_source: crate::inputsource::Switcher::default(),
             projects: crate::projects::Projects::new(&options.config_dir),
             projects_checked: Instant::now(),
+            assert_sizes: false,
+            sizes_asserted: None,
             mirrored: HashMap::new(),
             shared: shared::Shared::default(),
             boards: board::Boards::default(),
@@ -634,6 +693,18 @@ impl App {
             self.layout.add_tab(pane.clone());
         }
         self.focus_pane(&pane);
+        // A pane of a server project zooms through the server, which keeps
+        // the zoom for every client.
+        if self.backed(&pane).is_some()
+            && self
+                .pane_op(notmux_layout::shared::PaneOp::Zoom {
+                    pane: pane.id.clone(),
+                    zoom: Some(true),
+                })
+                .is_ok()
+        {
+            return;
+        }
         if let Some(tab) = self.layout.active_tab_mut() {
             tab.zoom = true;
         }
@@ -830,6 +901,22 @@ impl App {
         }
         for p in &projects {
             let revision = self.shared.projects.get(&p.id).map(|s| s.revision);
+            // The server keeps the names of its projects' panes: a name it
+            // dropped (`pane rename --clear`, another client) goes here too.
+            if revision.is_some()
+                && let Some(layout) = &p.layout
+            {
+                for id in layout.collect_terminal_ids() {
+                    let key = PaneRef {
+                        host: host.clone(),
+                        id: id.clone(),
+                    }
+                    .key();
+                    if !p.terminal_names.contains_key(&id) && self.layout.pane_names.remove(&key).is_some() {
+                        changed = true;
+                    }
+                }
+            }
             for (id, name) in &p.terminal_names {
                 let key = PaneRef {
                     host: host.clone(),
@@ -992,6 +1079,9 @@ impl App {
         }
         if changed {
             self.layout_changed();
+            // New workspaces of zoomed server projects start zoomed.
+            let zoomed = self.shared.zoomed.clone();
+            self.take_zoom(zoomed);
         }
     }
 
@@ -1423,6 +1513,7 @@ impl App {
             self.share_focus();
             dirty |= self.drain_lists();
             dirty |= self.drain_resources();
+            dirty |= self.drain_app_actions();
             dirty |= self.deliver_notices();
             dirty |= self.tick_git_panel();
             dirty |= self.update_flashes();
@@ -1468,6 +1559,10 @@ impl App {
                 }
                 self.place_images();
                 self.mark_visible_seen();
+                if self.assert_sizes {
+                    self.assert_sizes = false;
+                    self.sizes_asserted = Some(Instant::now());
+                }
                 dirty = false;
                 last_draw = Instant::now();
             }
@@ -1687,9 +1782,8 @@ impl App {
             self.watch_git();
             self.fetch_workspace_metadata();
         }
-        if self.layout.workspaces.is_empty() && self.exit.is_none() && !self.machines.is_empty() {
-            self.new_workspace();
-        }
+        // No workspace left (the last pane closed): as in herdr, none is
+        // opened; the middle offers to start a terminal.
         changed
     }
 
@@ -2100,12 +2194,18 @@ impl App {
     }
 
     fn handle_event(&mut self, event: Event) {
+        let input = matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_));
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             Event::Paste(text) if self.git_paste(&text) => {}
             Event::Paste(text) => self.paste(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             _ => {}
+        }
+        if input
+            && self.sizes_asserted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
+            self.assert_sizes = true;
         }
         self.sync_input_source();
     }
@@ -2202,6 +2302,8 @@ impl App {
             Mode::Prompt { purpose, field } => return self.prompt_key(key, purpose, field),
             Mode::Confirm(confirm) => {
                 if matches!(key.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter) {
+                    // The question is answered.
+                    self.message = None;
                     self.confirmed(confirm);
                 } else {
                     self.say("kept running");
@@ -2446,8 +2548,124 @@ impl App {
                     self.kill(&pane);
                 }
             }
+            Confirm::CloseWorktree(id, merge) => {
+                let name = self.projects.project(&id).map(|p| p.name.clone()).unwrap_or_default();
+                let (doing, done) = if merge {
+                    (format!("merging and closing {name}…"), format!("{name} merged and closed"))
+                } else {
+                    (format!("closing {name}…"), format!("{name} closed"))
+                };
+                self.send_app_action(ActionRequest::CloseWorktree { project_id: id, merge }, doing, done);
+            }
+            Confirm::CloseProject(id) => self.close_project_panes(&id),
         }
         self.layout_changed();
+    }
+
+    /// The app project a new worktree of project `id` belongs to: a main
+    /// project in a git repository itself, a worktree's main project.
+    fn worktree_owner(&self, id: &str) -> Option<String> {
+        let project = self.projects.project(id)?;
+        let main = match &project.parent {
+            Some(parent) => self.projects.project(parent)?,
+            None => project,
+        };
+        notmux_git::is_git_repo(Path::new(&main.path)).then(|| main.id.clone())
+    }
+
+    /// The app's "Create Worktree...": ask for the branch.
+    fn ask_worktree_branch(&mut self, project_id: String) {
+        self.mode = Mode::Prompt {
+            purpose: Prompt::CreateWorktree(project_id),
+            field: TextField::default(),
+        };
+    }
+
+    /// The app's "Close Worktree" asks first (its dialog); always, as it
+    /// can lose work.
+    fn ask_close_worktree(&mut self, project_id: String, merge: bool) {
+        let Some(project) = self.projects.project(&project_id) else {
+            return;
+        };
+        let dirty = notmux_git::has_uncommitted_changes(Path::new(&project.path));
+        let question = match (merge, dirty) {
+            (true, _) => format!("merge {} into its main branch and close it? y to confirm", project.name),
+            (false, true) => format!(
+                "close {} and lose its uncommitted changes? y to confirm",
+                project.name
+            ),
+            (false, false) => format!("close worktree {}? y to confirm", project.name),
+        };
+        self.say(question);
+        self.mode = Mode::Confirm(Confirm::CloseWorktree(project_id, merge));
+    }
+
+    /// The app's "Create Worktree..." with `branch` (a new one unless the
+    /// repository has it).
+    fn create_app_worktree(&mut self, project_id: String, branch: String) {
+        let Some(project) = self.projects.project(&project_id) else {
+            return;
+        };
+        let create_branch = !notmux_git::list_branches(Path::new(&project.path)).contains(&branch);
+        let doing = format!("creating worktree {branch}…");
+        let done = format!("worktree {branch} created");
+        self.send_app_action(
+            ActionRequest::CreateWorktree {
+                project_id,
+                branch,
+                create_branch,
+            },
+            doing,
+            done,
+        );
+    }
+
+    /// Hand an action to the NotMux app of this machine through the session
+    /// server (as apps on other machines do), on a thread: worktrees take a
+    /// while. The answer comes back as a message; the project list shows
+    /// the change once the app saved it.
+    fn send_app_action(&mut self, action: ActionRequest, doing: String, done: String) {
+        use notmux_core::remote_project::{ProjectEnvelope, ProjectRequest, ProjectResponse};
+        let Some(index) = self.local_index() else {
+            self.say("no local session server");
+            return;
+        };
+        let body = match serde_json::to_string(&ProjectEnvelope::new(ProjectRequest::Action { action })) {
+            Ok(body) => body,
+            Err(e) => {
+                self.say(format!("cannot encode the request: {e}"));
+                return;
+            }
+        };
+        let client = self.machines[index].client.clone();
+        let tx = self.app_action_tx.clone();
+        self.say(doing);
+        let spawned = std::thread::Builder::new().name("tui-app-action".into()).spawn(move || {
+            let message = match client.extension(&body, APP_ACTION_TIMEOUT) {
+                Ok(answer) => match serde_json::from_str::<ProjectResponse>(&answer) {
+                    Ok(ProjectResponse::Ok { .. }) => done,
+                    Ok(ProjectResponse::Error { message }) => message,
+                    Ok(_) | Err(_) => "unexpected answer from the session server".to_string(),
+                },
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = tx.send(message);
+        });
+        if let Err(e) = spawned {
+            self.say(format!("cannot start the request: {e}"));
+        }
+    }
+
+    /// Answers of actions handed to the app.
+    fn drain_app_actions(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(message) = self.app_action_answers.try_recv() {
+            self.say(message);
+            self.projects.refresh();
+            self.sync_projects();
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn do_action(&mut self, action: Action) {
@@ -2462,6 +2680,13 @@ impl App {
             Action::Settings => self.open_settings(),
             Action::NewWorkspace => self.new_workspace_asked(),
             Action::NewWorktree => {
+                // In an app project the app makes it (its hooks, a project
+                // under the main one); elsewhere a plain git worktree.
+                let project = self.layout.workspace().and_then(|w| w.project.clone());
+                if let Some(main) = project.and_then(|id| self.worktree_owner(&id)) {
+                    self.ask_worktree_branch(main);
+                    return;
+                }
                 if self.worktree_repo().is_none() {
                     self.say("the focused terminal is not in a local git repository");
                     return;
@@ -2599,6 +2824,11 @@ impl App {
                 }
             }
             Action::Zoom => {
+                if let Some(pane) = self.focused()
+                    && self.zoom_shared(&pane)
+                {
+                    return;
+                }
                 if let Some(tab) = self.layout.active_tab_mut() {
                     tab.zoom = !tab.zoom;
                 }
@@ -2887,15 +3117,24 @@ impl App {
                 }
             }
             Prompt::RenamePane(pane) => {
-                if text.is_empty() {
+                let name = text.trim().to_string();
+                if name.is_empty() {
                     self.layout.pane_names.remove(&pane.key());
                 } else {
-                    self.layout.pane_names.insert(pane.key(), text);
+                    self.layout.pane_names.insert(pane.key(), name.clone());
                 }
+                // A pane of a server project: every client shows the name.
+                self.rename_shared(&pane, (!name.is_empty()).then_some(name));
             }
             Prompt::NewWorktree => {
                 if !text.is_empty() {
                     self.create_worktree(&text);
+                }
+            }
+            Prompt::CreateWorktree(project_id) => {
+                let branch = text.trim().to_string();
+                if !branch.is_empty() {
+                    self.create_app_worktree(project_id, branch);
                 }
             }
             board @ (Prompt::BoardAdd(_) | Prompt::BoardRename(..) | Prompt::BoardBody(..)) => {
@@ -3444,6 +3683,33 @@ impl App {
                 self.switch_workspace(w);
                 self.do_action(action);
             }
+            MenuAction::RunOnProject(id, action) => {
+                self.activate_project(&id);
+                self.do_action(action);
+            }
+            MenuAction::FocusProject(id) => self.activate_project(&id),
+            MenuAction::CopyPath(path) => self.copy_to_clipboard(&path),
+            MenuAction::ToggleWorktrees(id) => self.toggle_worktree_group(&id),
+            MenuAction::Board(pane, command) => {
+                self.focus_pane(&pane);
+                self.board_command(&pane, command);
+            }
+            MenuAction::CreateWorktree(id) => self.ask_worktree_branch(id),
+            MenuAction::CloseWorktree(id, merge) => self.ask_close_worktree(id, merge),
+            MenuAction::CloseProject(id) => {
+                let name = self.projects.project(&id).map(|p| p.name.clone()).unwrap_or_default();
+                let n = self.project_panes(&id);
+                self.ask(
+                    Confirm::CloseProject(id),
+                    format!("close project {name} and kill its {n} pane(s)? y to confirm"),
+                );
+            }
+            MenuAction::RightClickToPane(pane, to_pane) => self.set_right_click(&pane, to_pane),
+            MenuAction::ClearPaneName(pane) => {
+                self.layout.pane_names.remove(&pane.key());
+                self.rename_shared(&pane, None);
+                self.layout_changed();
+            }
             MenuAction::Theme(name) => {
                 if name == "notmux" || Palette::named(name).is_some() {
                     self.config.theme.name = name.to_string();
@@ -3684,6 +3950,20 @@ impl App {
     fn mouse_down(&mut self, button: MouseButton, at: Position, mouse: &MouseEvent) {
         let hit = self.hit_at(at);
         if button == MouseButton::Right {
+            // "Send right-clicks to pane": a program reading the mouse gets
+            // a plain right click on its content (herdr: a modifier still
+            // opens the menu).
+            if mouse.modifiers.is_empty()
+                && let Some((pane, _, content)) = self.pane_at(at)
+                && content.contains(at)
+                && self.right_click_to_pane(&pane)
+                && self.panes.get(&pane).is_some_and(|p| p.term.is_mouse_mode())
+            {
+                self.focus_pane(&pane);
+                self.mouse_target = Some(pane.clone());
+                self.forward_mouse(&pane, at, Some((button, true)), false);
+                return;
+            }
             self.context_menu(at, hit);
             return;
         }
@@ -3702,6 +3982,10 @@ impl App {
             return;
         }
         match hit {
+            Some(Hit::GroupToggle(id)) => {
+                self.toggle_worktree_group(&id);
+                return;
+            }
             Some(Hit::Project(id)) => {
                 // Open it; a drag from a top-level one moves it.
                 if self.projects.top.contains(&id) {
@@ -3744,6 +4028,19 @@ impl App {
             Some(Hit::BoardCard(pane, column, row)) => {
                 self.focus_pane(&pane);
                 self.board_click(&pane, column, row);
+                return;
+            }
+            // The app's `+` on the planned column.
+            Some(Hit::BoardPlan(pane)) => {
+                self.focus_pane(&pane);
+                self.board_command(&pane, board::BoardCommand::Plan);
+                return;
+            }
+            Some(Hit::StartTerminal(project)) => {
+                match project.filter(|id| self.projects.project(id).is_some()) {
+                    Some(id) => self.activate_project(&id),
+                    None => self.do_action(Action::NewWorkspace),
+                }
                 return;
             }
             _ => {}
@@ -3857,6 +4154,43 @@ impl App {
 
     fn context_menu(&mut self, at: Position, hit: Option<Hit>) {
         let (title, items) = match hit {
+            // The app's project menu, as far as the TUI can do it (names and
+            // order as in notmux-views-sidebar's context menu).
+            Some(Hit::Project(id) | Hit::GroupToggle(id)) => {
+                let Some(project) = self.projects.project(&id) else {
+                    return;
+                };
+                let mut items = vec![
+                    ("Add Terminal".to_string(), MenuAction::RunOnProject(id.clone(), Action::NewTab)),
+                    ("Copy Path".to_string(), MenuAction::CopyPath(project.path.clone())),
+                    ("Focus Project".to_string(), MenuAction::FocusProject(id.clone())),
+                ];
+                match &project.parent {
+                    // A worktree: as the app, back to its main project or
+                    // closed (merged first or not, the close dialog's two
+                    // answers).
+                    Some(parent) => {
+                        items.push(("Focus Parent Project".to_string(), MenuAction::FocusProject(parent.clone())));
+                        items.push(("Merge & Close".to_string(), MenuAction::CloseWorktree(id.clone(), true)));
+                        items.push(("Close Worktree".to_string(), MenuAction::CloseWorktree(id.clone(), false)));
+                    }
+                    None if notmux_git::is_git_repo(Path::new(&project.path)) => {
+                        items.push(("Create Worktree...".to_string(), MenuAction::CreateWorktree(id.clone())));
+                    }
+                    None => {}
+                }
+                // herdr's group entry (the app folds by its arrow, no menu
+                // entry to name it after).
+                if project.worktrees > 0 {
+                    let label = if project.collapsed { "Expand" } else { "Collapse" };
+                    items.push((label.to_string(), MenuAction::ToggleWorktrees(id.clone())));
+                }
+                // As "close workspace": every pane of the project.
+                if self.project_panes(&id) > 0 {
+                    items.push(("Close Project".to_string(), MenuAction::CloseProject(id)));
+                }
+                (project.name.clone(), items)
+            }
             Some(Hit::Workspace(w)) => (
                 self.layout.workspaces.get(w).map(|ws| ws.name.clone()).unwrap_or_default(),
                 vec![
@@ -3866,6 +4200,28 @@ impl App {
                     ("new workspace".to_string(), MenuAction::Run(None, Action::NewWorkspace)),
                 ],
             ),
+            // The board's menus: a card's actions, a column's.
+            Some(Hit::BoardCard(pane, column, row)) => {
+                self.focus_pane(&pane);
+                match self.board_card_menu(&pane, column, row) {
+                    Some((title, items)) if !items.is_empty() => (title, items),
+                    _ => return,
+                }
+            }
+            Some(Hit::BoardColumn(pane, column)) => {
+                self.focus_pane(&pane);
+                match self.board_column_menu(&pane, column) {
+                    Some(menu) => menu,
+                    None => return,
+                }
+            }
+            Some(Hit::BoardPlan(pane)) => {
+                self.focus_pane(&pane);
+                match self.board_column_menu(&pane, 0) {
+                    Some(menu) => menu,
+                    None => return,
+                }
+            }
             Some(Hit::StackTab(pane)) => (
                 self.pane_label(&pane),
                 vec![
@@ -3889,17 +4245,26 @@ impl App {
                     return;
                 };
                 let some = Some(pane.clone());
-                (
-                    self.pane_label(&pane),
-                    vec![
-                        ("split right".to_string(), MenuAction::Run(some.clone(), Action::SplitVertical)),
-                        ("split down".to_string(), MenuAction::Run(some.clone(), Action::SplitHorizontal)),
-                        ("zoom".to_string(), MenuAction::Run(some.clone(), Action::Zoom)),
-                        ("copy mode".to_string(), MenuAction::Run(some.clone(), Action::CopyMode)),
-                        ("rename pane".to_string(), MenuAction::Run(some.clone(), Action::RenamePane)),
-                        ("close pane".to_string(), MenuAction::Run(some, Action::ClosePane)),
-                    ],
-                )
+                let mut items = vec![
+                    ("split right".to_string(), MenuAction::Run(some.clone(), Action::SplitVertical)),
+                    ("split down".to_string(), MenuAction::Run(some.clone(), Action::SplitHorizontal)),
+                    ("zoom".to_string(), MenuAction::Run(some.clone(), Action::Zoom)),
+                    ("copy mode".to_string(), MenuAction::Run(some.clone(), Action::CopyMode)),
+                    ("rename pane".to_string(), MenuAction::Run(some.clone(), Action::RenamePane)),
+                ];
+                if self.layout.pane_name(&pane).is_some() {
+                    items.push(("clear pane name".to_string(), MenuAction::ClearPaneName(pane.clone())));
+                }
+                // herdr's passthrough; kept by the server, so only for its
+                // panes. With it on, a right click with a modifier still
+                // opens this menu.
+                if self.backed(&pane).is_some() && !self.is_board(&pane) {
+                    let to_pane = self.right_click_to_pane(&pane);
+                    let label = if to_pane { "use notmux right-click menu" } else { "send right-clicks to pane" };
+                    items.push((label.to_string(), MenuAction::RightClickToPane(pane.clone(), !to_pane)));
+                }
+                items.push(("close pane".to_string(), MenuAction::Run(some, Action::ClosePane)));
+                (self.pane_label(&pane), items)
             }
         };
         self.mode = Mode::Menu(Menu {
@@ -3925,12 +4290,16 @@ impl App {
         let Some(pane) = self.panes.get_mut(pane_ref) else {
             return;
         };
-        if pane.lost || pane.sent_size == Some(size) {
+        if pane.lost || (pane.sent_size == Some(size) && !self.assert_sizes) {
             return;
         }
         pane.size = size;
         pane.sent_size = Some(size);
-        self.machines[index].client.resize(&pane_ref.id, size);
+        if self.assert_sizes {
+            self.machines[index].client.resize_active(&pane_ref.id, size);
+        } else {
+            self.machines[index].client.resize(&pane_ref.id, size);
+        }
     }
 }
 

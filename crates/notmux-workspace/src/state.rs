@@ -11,7 +11,7 @@ use crate::lifecycle::ProjectLifecycleTracker;
 use crate::remote_sync::{RemoteProjectSnapshot, RemoteSyncState};
 use crate::visibility::compute_visible_projects;
 use gpui::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use notmux_core::theme::FolderColor;
 
 pub use notmux_layout::{LayoutNode, PinnedNode, SplitDirection};
@@ -60,6 +60,13 @@ pub struct Workspace {
     /// layer (the workspace crate has no backend access). Drained by an
     /// observer in the main app.
     pub(crate) pending_terminal_cleanup: Vec<TerminalCleanup>,
+    /// Main projects whose worktrees the sidebar folds away. Not in
+    /// `workspace.json`: the session server keeps it for every client.
+    collapsed_worktrees: BTreeSet<String>,
+    /// Panes (terminal ids) whose right clicks go to their program instead
+    /// of the context menu. Not in `workspace.json`: the session server
+    /// keeps it for every client.
+    right_click_panes: BTreeSet<String>,
 }
 
 impl Workspace {
@@ -73,6 +80,8 @@ impl Workspace {
             data_version: 0,
             active_folder_filter: None,
             pending_terminal_cleanup: Vec::new(),
+            collapsed_worktrees: BTreeSet::new(),
+            right_click_panes: BTreeSet::new(),
         };
         workspace.restore_focus_from_data();
         workspace.sync_pinned_layouts();
@@ -82,6 +91,77 @@ impl Workspace {
     /// Current data version (incremented on persistent data mutations)
     pub fn data_version(&self) -> u64 {
         self.data_version
+    }
+
+    /// The project whose board `project_id` shows: a worktree's main
+    /// project, else the project itself (the board belongs to the project).
+    pub fn board_project_id(&self, project_id: &str) -> String {
+        self.project(project_id)
+            .and_then(|p| p.worktree_info.as_ref())
+            .map(|w| w.parent_project_id.clone())
+            .unwrap_or_else(|| project_id.to_string())
+    }
+
+    /// Whether the sidebar folds away this main project's worktrees.
+    pub fn worktrees_collapsed(&self, project_id: &str) -> bool {
+        self.collapsed_worktrees.contains(project_id)
+    }
+
+    /// Fold or unfold a main project's worktrees in the sidebar.
+    pub fn toggle_worktrees_collapsed(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_worktrees.remove(project_id) {
+            self.collapsed_worktrees.insert(project_id.to_string());
+        }
+        cx.notify();
+    }
+
+    /// The main projects with folded worktrees, sorted.
+    pub fn collapsed_worktree_groups(&self) -> Vec<String> {
+        self.collapsed_worktrees.iter().cloned().collect()
+    }
+
+    /// Fold exactly the worktrees of `groups` (the session server's, from
+    /// another client).
+    pub fn apply_shared_collapsed(&mut self, groups: &[String], cx: &mut Context<Self>) {
+        let groups: BTreeSet<String> = groups.iter().cloned().collect();
+        if groups != self.collapsed_worktrees {
+            self.collapsed_worktrees = groups;
+            cx.notify();
+        }
+    }
+
+    /// Whether right clicks on the pane go to its program ("Send
+    /// right-clicks to pane").
+    pub fn right_click_to_pane(&self, pane: &str) -> bool {
+        self.right_click_panes.contains(pane)
+    }
+
+    /// Send right clicks on the pane to its program (`true`) or back to the
+    /// context menu.
+    pub fn set_right_click_to_pane(&mut self, pane: &str, to_pane: bool, cx: &mut Context<Self>) {
+        let changed = if to_pane {
+            self.right_click_panes.insert(pane.to_string())
+        } else {
+            self.right_click_panes.remove(pane)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// The panes whose right clicks go to their program, sorted.
+    pub fn right_click_panes(&self) -> Vec<String> {
+        self.right_click_panes.iter().cloned().collect()
+    }
+
+    /// Exactly the panes of `panes` pass right clicks on (the session
+    /// server's, from another client).
+    pub fn apply_shared_right_click(&mut self, panes: &[String], cx: &mut Context<Self>) {
+        let panes: BTreeSet<String> = panes.iter().cloned().collect();
+        if panes != self.right_click_panes {
+            self.right_click_panes = panes;
+            cx.notify();
+        }
     }
 
     /// Read-only access to persistent workspace data.

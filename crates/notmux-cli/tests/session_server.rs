@@ -260,6 +260,42 @@ fn the_sidebar_order_is_kept_by_the_server_for_every_client() -> Result<()> {
     Ok(())
 }
 
+/// Folded worktree groups live in the server like the order: one client
+/// (the TUI or the app) folds a group, every other client hears it, and it
+/// survives a restart.
+#[test]
+fn folded_worktree_groups_are_kept_by_the_server_for_every_client() -> Result<()> {
+    use notmux_layout::shared::{LayoutEvent, LayoutRequest, LayoutResponse};
+    let mut server = TestServer::start("collapsed")?;
+    let (folder, _rx) = server.connect("folder")?;
+    let (watcher, watcher_rx) = server.connect("watcher")?;
+    let groups: Vec<String> = vec!["p1".to_string()];
+    layout_request(&folder, LayoutRequest::Collapsed { groups: groups.clone() })?;
+
+    let deadline = Instant::now() + TIMEOUT;
+    let heard = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = watcher_rx.recv_timeout(left).context("no collapsed event")?;
+        if let ClientEvent::Extension { body } = event
+            && let Ok(LayoutEvent::CollapsedChanged { groups }) = serde_json::from_str::<LayoutEvent>(&body)
+        {
+            break groups;
+        }
+    };
+    assert_eq!(heard, groups);
+    drop(watcher);
+
+    folder.stop_server()?;
+    wait_until("the server stopped", || server.local().connect("probe", Box::new(|_| {})).is_err())?;
+    server.restart()?;
+    let (client, _rx) = server.connect("later")?;
+    match layout_request(&client, LayoutRequest::List)? {
+        LayoutResponse::Projects { collapsed, .. } => assert_eq!(collapsed, groups),
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    }
+    Ok(())
+}
+
 /// The agent hooks' CLI calls reach the session server: an agent without
 /// screen rules (here a program named `notagent-lite`) gets its state from
 /// `notmux agent-status` and `notmux notify`, also without the app.

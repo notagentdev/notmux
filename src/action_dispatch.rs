@@ -736,6 +736,10 @@ pub(crate) fn strip_remote_ids(action: ActionRequest, connection_id: &str) -> Ac
                 force,
             }
         }
+        ActionRequest::CloseWorktree { project_id, merge } => ActionRequest::CloseWorktree {
+            project_id: s(&project_id),
+            merge,
+        },
         ActionRequest::CreateFolder { name } => ActionRequest::CreateFolder { name },
         ActionRequest::DeleteFolder { folder_id } => ActionRequest::DeleteFolder { folder_id },
         ActionRequest::RenameFolder { folder_id, name } => {

@@ -173,11 +173,6 @@ pub struct Sidebar {
     pub(crate) workspace: Entity<Workspace>,
     pub request_broker: Entity<RequestBroker>,
     pub(crate) expanded_projects: HashSet<String>,
-    /// Projects whose worktree children list is collapsed.
-    /// Uses negative-sense (collapsed) because worktrees should be visible by default.
-    /// This is the inverse of `expanded_projects` which uses positive-sense because
-    /// terminal details should be hidden by default.
-    pub(crate) collapsed_worktrees: HashSet<String>,
     pub terminals: TerminalsRegistry,
     /// Terminal rename state: (project_id, terminal_id)
     pub terminal_rename: Option<RenameState<(String, String)>>,
@@ -261,7 +256,6 @@ impl Sidebar {
             workspace,
             request_broker,
             expanded_projects: HashSet::new(),
-            collapsed_worktrees: HashSet::new(),
             terminals,
             terminal_rename: None,
             terminal_click_detector: ClickDetector::new(),
@@ -512,10 +506,12 @@ impl Sidebar {
     }
 
     /// Whether a project row should show its children (layout or worktrees).
-    /// Worktree parents use negative-sense (collapsed set), others use positive-sense (expanded set).
-    pub fn is_project_expanded(&self, project_id: &str, has_worktrees: bool) -> bool {
+    /// Worktrees show unless folded (the workspace keeps that, shared with
+    /// every client through the session server); terminal details show
+    /// only when expanded.
+    pub fn is_project_expanded(&self, project_id: &str, has_worktrees: bool, cx: &App) -> bool {
         if has_worktrees {
-            !self.collapsed_worktrees.contains(project_id)
+            !self.workspace.read(cx).worktrees_collapsed(project_id)
         } else {
             self.expanded_projects.contains(project_id)
         }
@@ -529,12 +525,9 @@ impl Sidebar {
         }
     }
 
-    pub fn toggle_worktrees_collapsed(&mut self, project_id: &str) {
-        if self.collapsed_worktrees.contains(project_id) {
-            self.collapsed_worktrees.remove(project_id);
-        } else {
-            self.collapsed_worktrees.insert(project_id.to_string());
-        }
+    pub fn toggle_worktrees_collapsed(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |ws, cx| ws.toggle_worktrees_collapsed(project_id, cx));
     }
 
     /// Spawn quick worktree creation on a background thread.
@@ -1272,6 +1265,7 @@ impl Sidebar {
                                 continue;
                             }
                             self.push_project_cursor_items(
+                                workspace,
                                 project,
                                 &worktree_children_map,
                                 &service_names,
@@ -1294,6 +1288,7 @@ impl Sidebar {
                     continue;
                 }
                 self.push_project_cursor_items(
+                    workspace,
                     project,
                     &worktree_children_map,
                     &service_names,
@@ -1309,6 +1304,7 @@ impl Sidebar {
     /// Helper: push a project row + its expanded terminals/services + worktree children into cursor items
     fn push_project_cursor_items(
         &self,
+        workspace: &Workspace,
         project: &ProjectData,
         worktree_children_map: &HashMap<String, Vec<&ProjectData>>,
         service_names: &HashMap<String, Vec<String>>,
@@ -1326,7 +1322,7 @@ impl Sidebar {
                 project_id: project.id.clone(),
             });
 
-            let is_expanded = self.is_project_expanded(&project.id, true);
+            let is_expanded = !workspace.worktrees_collapsed(&project.id);
             if is_expanded {
                 // Main project as first child
                 cursor_items.push(SidebarCursorItem::WorktreeProject {
@@ -1750,7 +1746,7 @@ impl Sidebar {
                     .worktree_child_ids(&project_id)
                     .is_empty();
                 if has_worktrees {
-                    self.toggle_worktrees_collapsed(&project_id);
+                    self.toggle_worktrees_collapsed(&project_id, cx);
                 } else {
                     self.toggle_expanded(&project_id);
                 }
@@ -2648,7 +2644,7 @@ impl Render for Sidebar {
                         );
                         flat_idx += 1;
 
-                        let is_expanded = self.is_project_expanded(&project.id, true);
+                        let is_expanded = self.is_project_expanded(&project.id, true, cx);
                         if is_expanded {
                             // Main project as first child — highlights when focused individual
                             let is_cursor = cursor_index == Some(flat_idx);
@@ -2835,7 +2831,7 @@ impl Render for Sidebar {
                                 });
                                 flat_idx += 1;
 
-                                let is_expanded = self.is_project_expanded(&fp.id, true);
+                                let is_expanded = self.is_project_expanded(&fp.id, true, cx);
                                 if is_expanded {
                                     // Main project as first child
                                     let is_cursor = cursor_index == Some(flat_idx);

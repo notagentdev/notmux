@@ -109,6 +109,27 @@ fn app_projects() -> Vec<(String, String, HashSet<String>)> {
         .collect()
 }
 
+/// The project whose board `project_id` uses in `data`: a worktree's main
+/// project, else the project itself. The board belongs to the project, not
+/// to one of its worktrees.
+fn board_owner_in(data: &notmux_state::WorkspaceData, project_id: &str) -> String {
+    data.projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .and_then(|p| p.worktree_info.as_ref())
+        .map(|w| w.parent_project_id.clone())
+        .unwrap_or_else(|| project_id.to_string())
+}
+
+/// [`board_owner_in`] with the app's `workspace.json`.
+fn board_owner(project_id: String) -> String {
+    let path = notmux_config::persistence::config_dir().join("workspace.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<notmux_state::WorkspaceData>(&text).ok())
+        .map_or(project_id.clone(), |data| board_owner_in(&data, &project_id))
+}
+
 /// An app project's saved arrangement from `workspace.json`: the start of
 /// the server's tree for a project no client sent yet.
 fn saved_app_project(project_id: &str) -> Option<layout_shared::SharedProject> {
@@ -177,6 +198,17 @@ fn spawn_shell(context: &ServerContext, cwd: &str) -> Result<String, String> {
     Ok(terminal_id)
 }
 
+/// The pane arrangement's drop zone of a spawn's place.
+fn zone_of(zone: PlaceZone) -> layout_shared::Zone {
+    match zone {
+        PlaceZone::Stack => layout_shared::Zone::Stack,
+        PlaceZone::Left => layout_shared::Zone::Left,
+        PlaceZone::Right => layout_shared::Zone::Right,
+        PlaceZone::Up => layout_shared::Zone::Up,
+        PlaceZone::Down => layout_shared::Zone::Down,
+    }
+}
+
 /// The [`Host`] of one request: terminals through the server, panes and
 /// run states as events sent to every client once the request is done.
 pub struct ServerHost {
@@ -186,6 +218,8 @@ pub struct ServerHost {
     events: Vec<OrchestrationEvent>,
     /// The server's pane arrangement: launched panes are placed in it.
     layouts: Option<Arc<LayoutStore>>,
+    /// Where the spawn of this request puts its pane (`spawn --target`).
+    place: Option<PanePlace>,
 }
 
 impl ServerHost {
@@ -195,6 +229,7 @@ impl ServerHost {
             caller_terminal,
             events: Vec::new(),
             layouts,
+            place: None,
         }
     }
 
@@ -236,6 +271,11 @@ impl ServerHost {
                 root,
                 previous: previous.as_deref(),
                 focus: placement.focus,
+                at: self
+                    .place
+                    .as_ref()
+                    .filter(|_| placement.root_terminal_id.is_some())
+                    .map(|p| (p.target.as_str(), zone_of(p.zone))),
             },
             &path,
         );
@@ -529,6 +569,9 @@ impl ServerOrchestration {
         let AgentEnvelope { caller, request } = envelope;
         request.validate()?;
         let mut host = ServerHost::new(context, caller.terminal_id.clone(), self.layouts.get().cloned());
+        if let AgentRequest::Spawn { place, .. } = &request {
+            host.place = place.clone();
+        }
         let result = match &request {
             AgentRequest::Spawn { .. } | AgentRequest::Lead { .. } => {
                 // Trust files may block: bounded by the launch deadline.
@@ -574,6 +617,10 @@ impl ServerOrchestration {
                 layouts.set_order(context, order);
                 LayoutResponse::Done { pane: None }
             }
+            LayoutRequest::Collapsed { groups } => {
+                layouts.set_collapsed(context, groups);
+                LayoutResponse::Done { pane: None }
+            }
             LayoutRequest::Op { op } => match layouts.op(context, op, |cwd| spawn_shell(context, cwd), |t| context.kill(t)) {
                 Ok(pane) => LayoutResponse::Done { pane },
                 Err(e) => LayoutResponse::Error {
@@ -615,10 +662,10 @@ impl ServerOrchestration {
         };
         match request {
             BoardRequest::Show { project_id } => {
-                let project_id = match project_id {
+                let project_id = board_owner(match project_id {
                     Some(p) => p,
                     None => project_of_caller()?,
-                };
+                });
                 Ok(ServerResponse::Board {
                     board: runtime.store().read(|m| m.board(&project_id)),
                 })
@@ -629,10 +676,10 @@ impl ServerOrchestration {
                 body,
                 index,
             } => {
-                let project_id = match project_id {
+                let project_id = board_owner(match project_id {
                     Some(p) => p,
                     None => project_of_caller()?,
-                };
+                });
                 let planner = planner()?;
                 let id = super::new_id();
                 let ticket = runtime.store().mutate(move |m| {
@@ -913,6 +960,23 @@ mod tests {
     use crate::runtime::test_support::FakeHost;
     use std::sync::Arc;
 
+    /// A worktree's board is its main project's; other projects and unknown
+    /// ids keep their own.
+    #[test]
+    fn a_worktree_uses_its_main_projects_board() -> Result<(), String> {
+        let data: notmux_state::WorkspaceData = serde_json::from_str(
+            r#"{"version": 1, "projects": [
+                {"id": "shop", "name": "shop", "path": "/s", "worktree_ids": ["wt"]},
+                {"id": "wt", "name": "wt", "path": "/w", "worktree_info": {"parent_project_id": "shop"}}
+            ], "project_order": ["shop"]}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(board_owner_in(&data, "wt"), "shop");
+        assert_eq!(board_owner_in(&data, "shop"), "shop");
+        assert_eq!(board_owner_in(&data, "dir:/tmp"), "dir:/tmp");
+        Ok(())
+    }
+
     struct Setup {
         _dir: tempfile::TempDir,
         runtime: Runtime,
@@ -954,6 +1018,7 @@ mod tests {
             completion: None,
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         let AgentResponse::Run(worker) = runtime.handle(&by_term, spawn, &mut host).map_err(|e| e.message)? else {
             return Err("spawn answered something else".into());

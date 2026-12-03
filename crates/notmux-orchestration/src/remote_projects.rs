@@ -135,7 +135,10 @@ fn forward_timeout(request: &AppRequest) -> Duration {
     use notmux_core::api::ActionRequest;
     match request {
         AppRequest::Action {
-            action: ActionRequest::CreateWorktree { .. } | ActionRequest::RemoveWorktreeProject { .. },
+            action:
+                ActionRequest::CreateWorktree { .. }
+                | ActionRequest::RemoveWorktreeProject { .. }
+                | ActionRequest::CloseWorktree { .. },
         } => SLOW_FORWARD_TIMEOUT,
         _ => FORWARD_TIMEOUT,
     }

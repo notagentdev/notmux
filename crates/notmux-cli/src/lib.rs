@@ -10,9 +10,11 @@ mod commands;
 pub mod event_log;
 mod hooks;
 pub mod local_auth;
+mod machine_commands;
 pub mod machines;
 mod pane_commands;
 pub mod plugin_commands;
+mod project_commands;
 pub mod server_commands;
 mod terminal_commands;
 #[cfg(test)]
@@ -48,6 +50,9 @@ pub fn run_args(args: &[String]) -> i32 {
         "services" => commands::cli_services(rest),
         "service" => commands::cli_service(rest),
         "projects" => terminal_commands::cli_projects(rest),
+        "project" => project_commands::cli_project(rest),
+        "worktree" => project_commands::cli_worktree(rest),
+        "machine" => machine_commands::cli_machine(rest),
         "terminals" => terminal_commands::cli_terminals(rest),
         "send" => terminal_commands::cli_send(rest),
         "run" => terminal_commands::cli_run(rest),
@@ -105,6 +110,12 @@ fn print_help() {
     eprintln!("  state                              Print workspace state (JSON)");
     eprintln!("  action <json>                      Execute a raw action (JSON ActionRequest)");
     eprintln!("  projects [--json]                  List projects (id, name, path; * = focused)");
+    eprintln!("  project <command> …                The app's projects (list, get, add, focus, rename, delete);");
+    eprintln!("                                     see `notmux project help`");
+    eprintln!("  worktree <command> …               A project's git worktrees (list, create, close [--merge]);");
+    eprintln!("                                     see `notmux worktree help`");
+    eprintln!("  machine <command> …                Machines reached over SSH (list, add, remove, status, connect);");
+    eprintln!("                                     see `notmux machine help`");
     eprintln!("  terminals [project] [--json]       List terminals (id, name, project)");
     eprintln!("  send <text> [--terminal <id>] [--enter]  Type text into a terminal");
     eprintln!("  run <command> [--terminal <id>]    Run a command in a terminal (text + Enter)");

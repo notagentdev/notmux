@@ -14,6 +14,59 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Finished columns show this many cards until `a` shows all.
 pub(crate) const FINISHED_SHOWN: usize = 10;
 
+/// What a board does on its selected card or for itself, by key or menu
+/// entry (the app's card actions and its board buttons).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BoardCommand {
+    Plan,
+    Edit,
+    EditDescription,
+    Hold,
+    Up,
+    Down,
+    Delete,
+    Stop,
+    Cancel,
+    PauseQueue,
+    Retry,
+    ShowPane,
+    /// Queue a planned ticket on this worker.
+    QueueOn(String),
+    /// Show all or fewer cards of a finished column.
+    ToggleMore(usize),
+    Reload,
+}
+
+/// A card's actions with the app's names, in its order (the detail
+/// panel's full set, `card_actions(.., all: true)` in the app's board).
+pub(crate) fn card_actions(card: &BoardCard, board: &Board) -> Vec<(&'static str, BoardCommand)> {
+    let pause = if board.queue_paused(card) { "Resume queue" } else { "Pause queue" };
+    let worker_live = card
+        .worker_id
+        .as_deref()
+        .and_then(|w| board.run(w))
+        .is_some_and(|r| r.process_state.is_live() && !r.terminal_id.is_empty());
+    let hold = if card.on_hold { "Release" } else { "Hold" };
+    let mut actions = match card.column {
+        Column::Planned => vec![
+            ("Edit", BoardCommand::Edit),
+            ("Edit description", BoardCommand::EditDescription),
+            (hold, BoardCommand::Hold),
+            ("Up", BoardCommand::Up),
+            ("Down", BoardCommand::Down),
+            ("Delete", BoardCommand::Delete),
+        ],
+        Column::Queued => vec![(pause, BoardCommand::PauseQueue), ("Cancel", BoardCommand::Cancel)],
+        Column::Running => vec![(pause, BoardCommand::PauseQueue), ("Stop worker", BoardCommand::Stop)],
+        Column::Done => vec![],
+        Column::Failed | Column::Cancelled => vec![("Retry", BoardCommand::Retry)],
+    };
+    if worker_live {
+        actions.insert(0, ("Show pane", BoardCommand::ShowPane));
+    }
+    actions
+}
+
 /// The boards this client shows and the selection per board pane.
 #[derive(Default)]
 pub(crate) struct Boards {
@@ -55,12 +108,14 @@ impl Boards {
 }
 
 impl App {
-    /// The project whose board a board pane shows.
+    /// The project whose board a board pane shows: a worktree shows its
+    /// main project's (the board belongs to the project).
     pub(crate) fn board_project(&self, pane: &PaneRef) -> Option<String> {
-        if let Some(project) = board_tab_project(&pane.id) {
-            return Some(project.to_string());
-        }
-        self.backed(pane)
+        let project = match board_tab_project(&pane.id) {
+            Some(project) => project.to_string(),
+            None => self.backed(pane)?,
+        };
+        Some(self.projects.project(&project).and_then(|p| p.parent.clone()).unwrap_or(project))
     }
 
     fn board_call(&self, request: BoardRequest) -> Result<ServerResponse, String> {
@@ -136,121 +191,54 @@ impl App {
             return;
         };
         let (mut column, mut row) = self.boards.cursor.get(pane).copied().unwrap_or((0, 0));
-        let planned_count = column_cards(&board, 0).len();
         let selected = self.selected_card(pane, &project, &board);
-        let planned_ticket = selected
-            .as_ref()
-            .filter(|c| c.column == Column::Planned)
-            .and_then(|c| c.ticket_id.clone());
-        let task = selected.as_ref().and_then(|c| c.task_id.clone());
-        let column_of = selected.as_ref().map(|c| c.column);
-        match key.code {
-            KeyCode::Left | KeyCode::Char('h') => column = column.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => column = (column + 1).min(Column::ALL.len() - 1),
-            KeyCode::Up | KeyCode::Char('k') => row = row.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => row += 1,
+        let command = match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                column = column.saturating_sub(1);
+                None
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                column = (column + 1).min(Column::ALL.len() - 1);
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                row = row.saturating_sub(1);
+                None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                row += 1;
+                None
+            }
             KeyCode::Esc => {
                 self.boards.detail_open.remove(pane);
+                None
             }
             KeyCode::Enter => {
                 if !self.boards.detail_open.remove(pane) && selected.is_some() {
                     self.boards.detail_open.insert(pane.clone());
                 }
+                None
             }
-            KeyCode::Char('n') => {
-                self.mode = Mode::Prompt {
-                    purpose: Prompt::BoardAdd(project),
-                    field: TextField::default(),
-                };
-                return;
-            }
-            KeyCode::Char('e') => {
-                if let (Some(ticket), Some(card)) = (planned_ticket, &selected) {
-                    self.mode = Mode::Prompt {
-                        purpose: Prompt::BoardRename(project, ticket),
-                        field: TextField::with_text(&card.title),
-                    };
-                }
-                return;
-            }
-            KeyCode::Char('b') => {
-                if let (Some(ticket), Some(card)) = (planned_ticket, &selected) {
-                    self.mode = Mode::Prompt {
-                        purpose: Prompt::BoardBody(project, ticket),
-                        field: TextField::with_text(&card.body),
-                    };
-                }
-                return;
-            }
-            KeyCode::Char('K') | KeyCode::Char('J') => {
-                if let Some(ticket) = planned_ticket {
-                    let up = key.code == KeyCode::Char('K');
-                    let target = if up { row.saturating_sub(1) } else { row + 1 };
-                    if target != row && target < planned_count {
-                        self.board_change(&project, BoardRequest::Move { ticket_id: ticket, index: target });
-                        row = target;
-                    }
-                }
-            }
-            KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(ticket) = planned_ticket {
-                    self.board_change(&project, BoardRequest::Remove { ticket_id: ticket });
-                }
-            }
-            KeyCode::Char('H') => {
-                if let (Some(ticket), Some(card)) = (planned_ticket, &selected) {
-                    let hold = !card.on_hold;
-                    self.board_change(&project, BoardRequest::Hold { ticket_id: ticket, hold });
-                }
-            }
-            KeyCode::Char('s') => match (column_of, task) {
-                (Some(Column::Running), Some(task_id)) => self.board_change(&project, BoardRequest::Stop { task_id }),
-                _ => self.say("s stops the worker of a running card"),
-            },
-            KeyCode::Char('c') => match (column_of, task) {
-                (Some(Column::Queued), Some(task_id)) => self.board_change(&project, BoardRequest::Cancel { task_id }),
-                _ => self.say("c cancels a queued card"),
-            },
-            KeyCode::Char('p') => match (&selected, column_of) {
-                (Some(card), Some(Column::Queued | Column::Running)) => {
-                    if let Some(worker_id) = card.worker_id.clone() {
-                        let paused = !board.queue_paused(card);
-                        self.board_change(&project, BoardRequest::Pause { worker_id, paused });
-                    }
-                }
-                _ => self.say("p pauses the queue of a queued or running card's worker"),
-            },
-            KeyCode::Char('R') => match (&selected, task) {
-                (Some(card), Some(task_id)) if card.can_retry() => {
-                    self.board_change(&project, BoardRequest::Retry { task_id, index: None })
-                }
-                _ => self.say("R plans a failed or cancelled card again"),
-            },
-            KeyCode::Char('g') => {
-                let terminal = selected
-                    .as_ref()
-                    .and_then(|c| c.worker_id.as_deref())
-                    .and_then(|w| board.run(w))
-                    .filter(|r| r.process_state.is_live() && !r.terminal_id.is_empty())
-                    .map(|r| r.terminal_id.clone());
-                match terminal {
-                    Some(pane_id) => {
-                        if let Err(e) = self.pane_op(notmux_layout::shared::PaneOp::Focus { pane: pane_id }) {
-                            self.say(format!("board: {e}"));
-                        }
-                        return;
-                    }
-                    None => self.say("this card has no live worker pane"),
-                }
-            }
-            KeyCode::Char('a') => {
-                let entry = (project.clone(), column);
-                if !self.boards.expanded.remove(&entry) {
-                    self.boards.expanded.insert(entry);
-                }
-            }
-            KeyCode::Char('r') => self.fetch_board(&project),
-            _ => {}
+            KeyCode::Char('n') => Some(BoardCommand::Plan),
+            KeyCode::Char('e') => Some(BoardCommand::Edit),
+            KeyCode::Char('b') => Some(BoardCommand::EditDescription),
+            KeyCode::Char('K') => Some(BoardCommand::Up),
+            KeyCode::Char('J') => Some(BoardCommand::Down),
+            KeyCode::Char('d') | KeyCode::Delete => Some(BoardCommand::Delete),
+            KeyCode::Char('H') => Some(BoardCommand::Hold),
+            KeyCode::Char('s') => Some(BoardCommand::Stop),
+            KeyCode::Char('c') => Some(BoardCommand::Cancel),
+            KeyCode::Char('p') => Some(BoardCommand::PauseQueue),
+            KeyCode::Char('R') => Some(BoardCommand::Retry),
+            KeyCode::Char('g') => Some(BoardCommand::ShowPane),
+            KeyCode::Char('a') => Some(BoardCommand::ToggleMore(column)),
+            KeyCode::Char('r') => Some(BoardCommand::Reload),
+            _ => None,
+        };
+        if let Some(command) = command {
+            self.boards.cursor.insert(pane.clone(), (column, row));
+            self.board_command(pane, command);
+            return;
         }
         // Keep the selection on a card of the column.
         let rows = self
@@ -268,6 +256,174 @@ impl App {
         self.boards.cursor.insert(pane.clone(), (column, row));
     }
 
+    /// Carry out a board command on the selected card (or the board), the
+    /// same for its key and its menu entry.
+    pub(crate) fn board_command(&mut self, pane: &PaneRef, command: BoardCommand) {
+        let Some((project, Some(board))) = self.board_of(pane) else {
+            return;
+        };
+        let (column, row) = self.boards.cursor.get(pane).copied().unwrap_or((0, 0));
+        let selected = self.selected_card(pane, &project, &board);
+        let planned_ticket = selected
+            .as_ref()
+            .filter(|c| c.column == Column::Planned)
+            .and_then(|c| c.ticket_id.clone());
+        let task = selected.as_ref().and_then(|c| c.task_id.clone());
+        let column_of = selected.as_ref().map(|c| c.column);
+        match command {
+            BoardCommand::Plan => {
+                self.mode = Mode::Prompt {
+                    purpose: Prompt::BoardAdd(project),
+                    field: TextField::default(),
+                };
+            }
+            // The app's editor: the title, then the description.
+            BoardCommand::Edit => {
+                if let (Some(ticket), Some(card)) = (planned_ticket, &selected) {
+                    self.mode = Mode::Prompt {
+                        purpose: Prompt::BoardRename(project, ticket),
+                        field: TextField::with_text(&card.title),
+                    };
+                }
+            }
+            BoardCommand::EditDescription => {
+                if let (Some(ticket), Some(card)) = (planned_ticket, &selected) {
+                    self.mode = Mode::Prompt {
+                        purpose: Prompt::BoardBody(project, ticket),
+                        field: TextField::with_text(&card.body),
+                    };
+                }
+            }
+            BoardCommand::Up | BoardCommand::Down => {
+                if let Some(ticket) = planned_ticket {
+                    let target = if command == BoardCommand::Up { row.saturating_sub(1) } else { row + 1 };
+                    if target != row && target < column_cards(&board, 0).len() {
+                        self.board_change(&project, BoardRequest::Move { ticket_id: ticket, index: target });
+                        self.boards.cursor.insert(pane.clone(), (column, target));
+                    }
+                }
+            }
+            BoardCommand::Delete => {
+                if let Some(ticket) = planned_ticket {
+                    self.board_change(&project, BoardRequest::Remove { ticket_id: ticket });
+                }
+            }
+            BoardCommand::Hold => {
+                if let (Some(ticket), Some(card)) = (planned_ticket, &selected) {
+                    let hold = !card.on_hold;
+                    self.board_change(&project, BoardRequest::Hold { ticket_id: ticket, hold });
+                }
+            }
+            BoardCommand::Stop => match (column_of, task) {
+                (Some(Column::Running), Some(task_id)) => self.board_change(&project, BoardRequest::Stop { task_id }),
+                _ => self.say("s stops the worker of a running card"),
+            },
+            BoardCommand::Cancel => match (column_of, task) {
+                (Some(Column::Queued), Some(task_id)) => self.board_change(&project, BoardRequest::Cancel { task_id }),
+                _ => self.say("c cancels a queued card"),
+            },
+            BoardCommand::PauseQueue => match (&selected, column_of) {
+                (Some(card), Some(Column::Queued | Column::Running)) => {
+                    if let Some(worker_id) = card.worker_id.clone() {
+                        let paused = !board.queue_paused(card);
+                        self.board_change(&project, BoardRequest::Pause { worker_id, paused });
+                    }
+                }
+                _ => self.say("p pauses the queue of a queued or running card's worker"),
+            },
+            BoardCommand::Retry => match (&selected, task) {
+                (Some(card), Some(task_id)) if card.can_retry() => {
+                    self.board_change(&project, BoardRequest::Retry { task_id, index: None })
+                }
+                _ => self.say("R plans a failed or cancelled card again"),
+            },
+            BoardCommand::ShowPane => {
+                let terminal = selected
+                    .as_ref()
+                    .and_then(|c| c.worker_id.as_deref())
+                    .and_then(|w| board.run(w))
+                    .filter(|r| r.process_state.is_live() && !r.terminal_id.is_empty())
+                    .map(|r| r.terminal_id.clone());
+                match terminal {
+                    Some(pane_id) => {
+                        if let Err(e) = self.pane_op(notmux_layout::shared::PaneOp::Focus { pane: pane_id }) {
+                            self.say(format!("board: {e}"));
+                        }
+                    }
+                    None => self.say("this card has no live worker pane"),
+                }
+            }
+            // The app's drop of a planned ticket on a worker's card.
+            BoardCommand::QueueOn(worker_id) => {
+                if let Some(ticket) = planned_ticket {
+                    self.board_change(
+                        &project,
+                        BoardRequest::Assign {
+                            ticket_id: ticket,
+                            worker_id,
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                        },
+                    );
+                }
+            }
+            BoardCommand::ToggleMore(column) => {
+                let entry = (project, column);
+                if !self.boards.expanded.remove(&entry) {
+                    self.boards.expanded.insert(entry);
+                }
+            }
+            BoardCommand::Reload => self.fetch_board(&project),
+        }
+    }
+
+    /// The menu of a card (right click): the app's card actions with its
+    /// names, and the workers a planned ticket can be queued on (the app
+    /// drops it on their cards).
+    pub(crate) fn board_card_menu(&mut self, pane: &PaneRef, column: usize, row: usize) -> Option<(String, Vec<(String, MenuAction)>)> {
+        self.boards.cursor.insert(pane.clone(), (column, row));
+        let (project, board) = self.board_of(pane)?;
+        let board = board?;
+        let card = self.selected_card(pane, &project, &board)?;
+        let mut items: Vec<(String, MenuAction)> = card_actions(&card, &board)
+            .into_iter()
+            .map(|(label, command)| (label.to_string(), MenuAction::Board(pane.clone(), command)))
+            .collect();
+        if card.column == Column::Planned {
+            let mut workers: Vec<(String, String)> = Vec::new();
+            for queued in board.column(Column::Queued).chain(board.column(Column::Running)) {
+                if let (Some(id), Some(name)) = (&queued.worker_id, &queued.worker_name)
+                    && !workers.iter().any(|(w, _)| w == id)
+                {
+                    workers.push((id.clone(), name.clone()));
+                }
+            }
+            items.extend(workers.into_iter().map(|(id, name)| {
+                (format!("Queue on {name}"), MenuAction::Board(pane.clone(), BoardCommand::QueueOn(id)))
+            }));
+        }
+        Some((card.title.clone(), items))
+    }
+
+    /// The menu of a column (right click on it outside the cards): the
+    /// app's `+`, reload and "Show more".
+    pub(crate) fn board_column_menu(&mut self, pane: &PaneRef, column: usize) -> Option<(String, Vec<(String, MenuAction)>)> {
+        let (project, board) = self.board_of(pane)?;
+        let kind = Column::ALL.get(column).copied()?;
+        let mut items = vec![("Plan a ticket".to_string(), MenuAction::Board(pane.clone(), BoardCommand::Plan))];
+        if let Some(board) = board
+            && kind.is_finished()
+        {
+            let (_, hidden) = visible_cards(&board, column, self.boards.is_expanded(&project, column));
+            if hidden > 0 {
+                items.push((format!("Show {hidden} more"), MenuAction::Board(pane.clone(), BoardCommand::ToggleMore(column))));
+            } else if self.boards.is_expanded(&project, column) {
+                items.push(("Show fewer".to_string(), MenuAction::Board(pane.clone(), BoardCommand::ToggleMore(column))));
+            }
+        }
+        items.push(("Reload the board".to_string(), MenuAction::Board(pane.clone(), BoardCommand::Reload)));
+        Some((kind.title().to_string(), items))
+    }
+
     /// The prompt for a board ticket was answered.
     pub(crate) fn board_prompt_done(&mut self, purpose: Prompt, text: String) {
         match purpose {
@@ -280,14 +436,28 @@ impl App {
                     index: None,
                 },
             ),
-            Prompt::BoardRename(project, ticket) if !text.is_empty() => self.board_change(
-                &project,
-                BoardRequest::Edit {
-                    ticket_id: ticket,
-                    title: Some(text),
-                    body: None,
-                },
-            ),
+            // The app's editor: the title, then the description.
+            Prompt::BoardRename(project, ticket) if !text.is_empty() => {
+                let body = self
+                    .boards
+                    .boards
+                    .get(&project)
+                    .and_then(|b| b.cards.iter().find(|c| c.ticket_id.as_deref() == Some(ticket.as_str())))
+                    .map(|c| c.body.clone())
+                    .unwrap_or_default();
+                self.board_change(
+                    &project,
+                    BoardRequest::Edit {
+                        ticket_id: ticket.clone(),
+                        title: Some(text),
+                        body: None,
+                    },
+                );
+                self.mode = Mode::Prompt {
+                    purpose: Prompt::BoardBody(project, ticket),
+                    field: TextField::with_text(&body),
+                };
+            }
             // An empty description is allowed: the title is the task then.
             Prompt::BoardBody(project, ticket) => self.board_change(
                 &project,
@@ -312,14 +482,37 @@ impl App {
             self.leave_board_tab(&focus);
             return;
         }
-        let Some(project) = self.backed(&focus) else {
-            self.say("the board belongs to a project of this machine");
+        let Some((w, _)) = self.layout.locate(&focus) else {
+            return;
+        };
+        // Every NotMux project of this machine has the board (a worktree its
+        // main project's): also one without terminals or opened here first,
+        // which the mirrored layout gave no board tab.
+        let local = self.local_index().map(|i| self.machines[i].name.clone());
+        let project = self.layout.workspaces[w]
+            .project
+            .clone()
+            .filter(|id| local.as_deref() == Some(focus.host.as_str()) && self.projects.project(id).is_some());
+        let Some(project) = project else {
+            self.say("the board belongs to a NotMux project of this machine");
             return;
         };
         let board = board_tab_pane(&focus.host, &project);
         if self.layout.locate(&board).is_none() {
-            self.say("this workspace has no board (only the app's projects do)");
-            return;
+            let ws = &mut self.layout.workspaces[w];
+            if let Some(tab) = ws.tabs.first_mut()
+                && !tab.named
+            {
+                tab.name = TERMINALS_TAB.into();
+                tab.named = true;
+            }
+            ws.tabs.push(crate::layout::Tab {
+                name: BOARD_TAB.into(),
+                named: true,
+                root: crate::layout::Node::leaf(board.clone()),
+                focus: board.clone(),
+                zoom: false,
+            });
         }
         self.remember_focus();
         self.layout.focus(&board);

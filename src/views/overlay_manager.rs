@@ -1098,6 +1098,7 @@ impl OverlayManager {
                 .and_then(|n| n.slot_id())
                 .map(|slot| ws.is_pinned(&project_id, slot))
         };
+        let right_click_to_pane = self.workspace.read(cx).right_click_to_pane(&terminal_id);
 
         let menu = cx.new(|cx| {
             TerminalContextMenu::new(
@@ -1108,6 +1109,7 @@ impl OverlayManager {
                 has_selection,
                 link_url,
                 pin_state,
+                right_click_to_pane,
                 cx,
             )
         });
@@ -1140,6 +1142,14 @@ impl OverlayManager {
                     this.hide_terminal_context_menu(cx);
                     cx.emit(OverlayManagerEvent::TerminalSelectAll {
                         terminal_id: terminal_id.clone(),
+                    });
+                }
+                // The app's layout sync sends it to the session server.
+                TerminalContextMenuEvent::SetRightClick { terminal_id, to_pane } => {
+                    this.hide_terminal_context_menu(cx);
+                    let (terminal_id, to_pane) = (terminal_id.clone(), *to_pane);
+                    this.workspace.update(cx, |ws, cx| {
+                        ws.set_right_click_to_pane(&terminal_id, to_pane, cx);
                     });
                 }
                 TerminalContextMenuEvent::ResumeAgent {

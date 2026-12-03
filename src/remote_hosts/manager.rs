@@ -476,9 +476,14 @@ impl RemoteHosts {
                             host.projects.retain(|p| p.id != project_id);
                             self.sync_workspace(cx);
                         }
-                        // Each app keeps its own focus and order of a
-                        // remote machine's projects.
-                        LayoutEvent::LayoutFocus { .. } | LayoutEvent::OrderChanged { .. } => {}
+                        // Each app keeps its own focus, order and folded
+                        // worktrees of a remote machine's projects, and its
+                        // own zoom and right-click settings.
+                        LayoutEvent::LayoutFocus { .. }
+                        | LayoutEvent::OrderChanged { .. }
+                        | LayoutEvent::CollapsedChanged { .. }
+                        | LayoutEvent::ZoomChanged { .. }
+                        | LayoutEvent::RightClickChanged { .. } => {}
                     }
                 } else if let Ok(ProjectEvent::AppStateChanged) = serde_json::from_str::<ProjectEvent>(&body) {
                     let conn = event.conn.clone();

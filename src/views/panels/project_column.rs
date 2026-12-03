@@ -11,7 +11,6 @@ use crate::workspace::request_broker::RequestBroker;
 use crate::workspace::state::{ProjectData, Workspace};
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,7 +21,6 @@ use crate::views::panels::hook_panel::HookPanel;
 use crate::views::root::TerminalsRegistry;
 use notmux_core::api::ActionRequest;
 use notmux_views_services::service_panel::ServicePanel;
-use notmux_views_terminal::layout::board_pane::{BoardPane, GlobalBoards};
 
 /// Chrome insets for the column title bars: the window chrome floats over the
 /// first column's title bar on the left (traffic lights + sidebar toggle when
@@ -115,11 +113,6 @@ pub struct ProjectColumn {
     /// Window-drag latch for the pinned-view title bar: set on mouse-down,
     /// consumed by the next mouse-move (a plain click must not move the window).
     title_should_move: bool,
-    /// The board tab's view; created the first time the tab opens.
-    board: Option<Entity<BoardPane>>,
-    /// Re-renders when a board tab opens or closes (set on first render:
-    /// the global boards may not exist yet when the column is created).
-    boards_observer: Option<Subscription>,
 }
 
 impl ProjectColumn {
@@ -203,8 +196,6 @@ impl ProjectColumn {
             hook_panel,
             editors: EditorRegistry::new(),
             title_should_move: false,
-            board: None,
-            boards_observer: None,
         }
     }
 
@@ -344,45 +335,6 @@ impl ProjectColumn {
         workspace.project(&self.project_id)
     }
 
-    #[allow(dead_code)]
-    /// The title-bar button behind the project name that switches the column
-    /// between its terminals and its board tab.
-    fn render_board_button(&self, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx);
-        let project_id = self.project_id.clone();
-        div()
-            .id(ElementId::Name(format!("column-board-{}", self.project_id).into()))
-            .cursor_pointer()
-            .w(px(22.0))
-            .h(px(22.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(4.0))
-            // Keeps the title bar's drag area from swallowing the click.
-            .occlude()
-            .when(active, |el| el.bg(rgb(t.bg_hover)))
-            .hover(|s| s.bg(rgb(t.bg_hover)))
-            .child(
-                svg()
-                    .path("icons/github-project.svg")
-                    .size(px(14.0))
-                    .text_color(rgb(if active { t.text_primary } else { t.text_muted })),
-            )
-            .tooltip(|window, cx| Tooltip::new("Board").build(window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                if let Some(boards) = cx.try_global::<GlobalBoards>().map(|g| g.0.clone()) {
-                    boards.update(cx, |b, cx| {
-                        let open = !b.is_tab_open(&project_id);
-                        b.set_tab_open(&project_id, open, cx);
-                    });
-                }
-            })
-    }
-
     /// Render empty state for bookmark projects (no terminal)
     fn render_creating_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
@@ -516,41 +468,9 @@ impl Render for ProjectColumn {
                     rgb(t.bg_primary)
                 };
 
-                let boards = cx.try_global::<GlobalBoards>().map(|g| g.0.clone());
-                if self.boards_observer.is_none()
-                    && let Some(boards) = boards.as_ref()
-                {
-                    self.boards_observer = Some(cx.observe(boards, |_, _, cx| cx.notify()));
-                }
-                // The board belongs to a project of this machine.
-                let board_tab = !project.is_remote
-                    && boards
-                        .as_ref()
-                        .is_some_and(|b| b.read(cx).is_tab_open(&self.project_id));
-
-                // Content: board tab, layout, creating state, or empty
-                // bookmark state
-                let content = if board_tab {
-                    let board = match self.board.clone() {
-                        Some(board) => board,
-                        None => {
-                            let workspace = self.workspace.clone();
-                            let project_id = self.project_id.clone();
-                            let slot = format!("board-tab-{}", self.project_id);
-                            let board =
-                                cx.new(|cx| BoardPane::new(workspace, project_id, slot, cx));
-                            self.board = Some(board.clone());
-                            board
-                        }
-                    };
-                    div()
-                        .id("project-column-board")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(board)
-                        .into_any_element()
-                } else if has_layout {
+                // Content: layout, creating state, or empty bookmark state
+                // (the board covers the whole middle, see RootView).
+                let content = if has_layout {
                     self.ensure_layout_container(project.path.clone(), cx);
                     self.prune_editor_viewers(&project);
 
@@ -867,9 +787,6 @@ impl Render for ProjectColumn {
                                         .text_ellipsis()
                                         .child(project.name.clone()),
                                 )
-                                .when(!project.is_remote, |el| {
-                                    el.child(self.render_board_button(board_tab, cx))
-                                })
                                 .into_any_element(),
                         )
                     }

@@ -527,6 +527,27 @@ impl TerminalContent {
         }
     }
 
+    /// The terminal id this content shows.
+    fn shown_terminal_id(&self, cx: &App) -> Option<String> {
+        self.workspace
+            .read(cx)
+            .view_layout(&self.project_id)
+            .and_then(|l| l.get_at_path(&self.layout_path))
+            .and_then(|n| n.terminal_id().map(str::to_string))
+    }
+
+    /// Whether a right click with these modifiers goes to the program: the
+    /// pane passes right clicks on, the program reads the mouse, and no
+    /// modifier is held.
+    fn right_click_to_program(&self, modifiers: &Modifiers, cx: &App) -> bool {
+        let plain = !(modifiers.shift || modifiers.control || modifiers.alt || modifiers.platform);
+        plain
+            && self.terminal.as_ref().is_some_and(|t| t.is_mouse_mode())
+            && self
+                .shown_terminal_id(cx)
+                .is_some_and(|id| self.workspace.read(cx).right_click_to_pane(&id))
+    }
+
     fn handle_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some((button, _)) = self.forwarded_button.take() {
             if let Some(ref terminal) = self.terminal {
@@ -591,12 +612,18 @@ impl TerminalContent {
         });
 
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+            if phase != DispatchPhase::Bubble {
                 return;
             }
             if let Some(entity) = entity.upgrade() {
                 entity.update(cx, |this, cx| {
-                    if this.is_selecting || this.forwarded_button.is_some() {
+                    let ours = match event.button {
+                        MouseButton::Left => this.is_selecting || this.forwarded_button.is_some(),
+                        // A right click passed to the program.
+                        MouseButton::Right => matches!(this.forwarded_button, Some((2, _))),
+                        _ => false,
+                    };
+                    if ours {
                         this.handle_mouse_up(event, cx);
                     }
                 });
@@ -738,6 +765,20 @@ impl Render for TerminalContent {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    // "Send right-clicks to pane": a program reading the
+                    // mouse gets a plain right click (a modifier still opens
+                    // the menu, as in herdr).
+                    if this.right_click_to_program(&event.modifiers, cx)
+                        && let Some(ref terminal) = this.terminal
+                        && let Some((col, row, _side)) = this.pixel_to_cell(event.position)
+                    {
+                        let button: u8 = 2; // right
+                        terminal.send_mouse_button(button, true, col, row as usize, 0);
+                        this.forwarded_button = Some((button, 0));
+                        this.mouse_down_cell = None;
+                        cx.notify();
+                        return;
+                    }
                     let has_selection = this
                         .terminal
                         .as_ref()

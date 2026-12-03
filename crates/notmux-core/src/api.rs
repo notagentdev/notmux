@@ -460,6 +460,14 @@ pub enum ActionRequest {
         #[serde(default)]
         force: bool,
     },
+    /// The app's "Close Worktree": with `merge`, stash (if dirty), fetch,
+    /// rebase onto the default branch, merge, push and delete the branch as
+    /// the worktree settings say; then the worktree hooks and its removal.
+    CloseWorktree {
+        project_id: String,
+        #[serde(default)]
+        merge: bool,
+    },
     CreateFolder {
         name: String,
     },
@@ -973,6 +981,10 @@ mod tests {
             ActionRequest::RemoveWorktreeProject {
                 project_id: "p1".into(),
                 force: true,
+            },
+            ActionRequest::CloseWorktree {
+                project_id: "p1".into(),
+                merge: true,
             },
             ActionRequest::CreateFolder {
                 name: "My Folder".into(),

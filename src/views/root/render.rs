@@ -305,6 +305,46 @@ impl RootView {
             )
     }
 
+    /// The board shown over the middle, if a project's board is open there
+    /// (`Boards::center`) and the project is one of this machine.
+    fn center_board_view(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<notmux_views_terminal::layout::board_pane::BoardPane>> {
+        use notmux_views_terminal::layout::board_pane::{BoardPane, GlobalBoards, center_slot};
+        let boards = cx.try_global::<GlobalBoards>().map(|g| g.0.clone())?;
+        if self.boards_observer.is_none() {
+            self.boards_observer = Some(cx.observe(&boards, |_, _, cx| cx.notify()));
+        }
+        let project_id = boards.read(cx).center()?.to_string();
+        let local = self
+            .workspace
+            .read(cx)
+            .project(&project_id)
+            .is_some_and(|p| !p.is_remote);
+        if !local {
+            return None;
+        }
+        let slot = center_slot(&project_id);
+        let board = match self.center_board.as_ref().filter(|b| b.read(cx).slot_id() == slot) {
+            Some(board) => board.clone(),
+            None => {
+                let workspace = self.workspace.clone();
+                let board = cx.new(|cx| BoardPane::new(workspace, project_id, slot, cx));
+                self.center_board = Some(board.clone());
+                board
+            }
+        };
+        // The window chrome floats over the board's header as over the
+        // column title bars: keep the same room free on both sides.
+        let reserves = cx
+            .try_global::<crate::views::panels::project_column::ColumnTitleReserves>()
+            .copied()
+            .unwrap_or_default();
+        board.update(cx, |b, cx| b.set_header_insets(reserves.left, reserves.right, cx));
+        Some(board)
+    }
+
     pub(super) fn render_projects_grid(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // Execute pending center-scroll (deferred from unfocus to let layout update first).
         // We wait until the scroll handle reports overflow (max_offset > 0), which means
@@ -327,6 +367,19 @@ impl RootView {
 
         // Sync project columns to handle newly added projects
         self.sync_project_columns(cx);
+
+        // A project's board covers the whole middle: it belongs to the
+        // project with its worktrees, not to one column.
+        if let Some(board) = self.center_board_view(cx) {
+            return div()
+                .id("projects-center-board")
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(board)
+                .into_any_element();
+        }
 
         // Pinned view: the project containers arrange as their own layout
         // tree (splits both ways + project-level tab groups) — the isolated
@@ -1293,14 +1346,15 @@ impl Render for RootView {
         let chrome_left = if self.sidebar_ctrl.should_render() {
             0.0
         } else {
-            // 80 traffic-light pad + 28 toggle + 4 gap + 28 bell + 10 gap,
-            // plus the Pair button while the remote server is running.
+            // 80 traffic-light pad + 28 toggle + 4 gap + 28 bell + 4 gap +
+            // 28 board + 10 gap, plus the Pair button while the remote server
+            // is running.
             let pair = if crate::views::chrome::title_bar::pair_button_active(cx) {
                 32.0
             } else {
                 0.0
             };
-            150.0 + pair
+            182.0 + pair
         };
         notmux_views_terminal::set_tab_action_left_reserve(0.0, cx);
         // Match the title-bar overlay height so the tab strip centers with the
@@ -1479,12 +1533,15 @@ impl Render for RootView {
                     .map(|state| state.project_id)
                     .or_else(|| ws.focus_manager.focused_project_id().cloned())
                     .or_else(|| ws.data.projects.first().map(|p| p.id.clone()));
+                // The project's board (a worktree's is its main
+                // project's) over the middle, or the columns again.
+                let project_id = project_id.map(|id| ws.board_project_id(&id));
                 if let Some(project_id) = project_id
                     && let Some(boards) = cx
                         .try_global::<notmux_views_terminal::layout::board_pane::GlobalBoards>()
                         .map(|g| g.0.clone())
                 {
-                    boards.update(cx, |b, cx| b.set_tab_open(&project_id, true, cx));
+                    boards.update(cx, |b, cx| b.toggle_center(&project_id, cx));
                 }
             }))
             // Handle equalize layout action

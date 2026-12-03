@@ -73,6 +73,11 @@ pub struct RootView {
     sidebar_ctrl: SidebarController,
     /// Stored project column entities (created once, not during render)
     project_columns: HashMap<String, Entity<ProjectColumn>>,
+    /// The board over the middle (`Boards::center`), kept while it shows
+    /// the same project.
+    center_board: Option<Entity<notmux_views_terminal::layout::board_pane::BoardPane>>,
+    /// Re-renders when the board over the middle opens or closes.
+    boards_observer: Option<Subscription>,
     /// Title bar entity
     title_bar: Entity<TitleBar>,
     /// Status bar entity
@@ -281,6 +286,8 @@ impl RootView {
             sidebar,
             sidebar_ctrl,
             project_columns: HashMap::new(),
+            center_board: None,
+            boards_observer: None,
             title_bar,
             status_bar,
             status_bar_right,

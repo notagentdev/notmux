@@ -590,6 +590,39 @@ pub enum ServerResponse {
     Ticket { ticket: crate::board::TicketRecord },
 }
 
+/// Where a spawned worker's pane goes ([`AgentRequest::Spawn`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanePlace {
+    /// A pane of the project: terminal id (editors, browsers: slot id).
+    pub target: String,
+    pub zone: PlaceZone,
+}
+
+/// The app's drop zones of a pane (`notmux pane move --zone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceZone {
+    /// Onto the target, as a tab of its stack.
+    Stack,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PlaceZone {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "stack" => Self::Stack,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "up" => Self::Up,
+            "down" => Self::Down,
+            _ => return None,
+        })
+    }
+}
+
 /// A pane the orchestration opened for a launched run (a worker, or a root
 /// started with `lead`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,6 +722,11 @@ pub enum AgentRequest {
         /// pane; the layout is not changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pane_id: Option<String>,
+        /// Where the new pane goes: at a zone of another pane of the
+        /// project, stacked onto it as a tab or beside it. Without it,
+        /// beside the root (below the root's previous worker).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<PanePlace>,
     },
     /// Root only: queue another assignment on an existing worker.
     Assign {
@@ -840,6 +878,7 @@ impl AgentRequest {
                 completion,
                 agent_args,
                 pane_id,
+                place,
             } => {
                 validate_uuid("request_id", request_id)?;
                 validate_name(name)?;
@@ -852,6 +891,14 @@ impl AgentRequest {
                 }
                 if let Some(pane) = pane_id {
                     validate_non_empty("pane", pane)?;
+                }
+                if let Some(place) = place {
+                    validate_non_empty("target", &place.target)?;
+                    if pane_id.is_some() {
+                        return Err(AgentError::usage(
+                            "--pane starts in an existing pane; it cannot be placed (drop --target)",
+                        ));
+                    }
                 }
                 if argv.iter().chain(agent_args).any(|arg| arg.contains('\0')) {
                     return Err(AgentError::usage("arguments must not contain NUL"));
@@ -1309,6 +1356,7 @@ mod tests {
             completion: None,
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["op"], "spawn");
@@ -1433,6 +1481,7 @@ mod tests {
             completion: None,
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         assert_eq!(base.validate().unwrap_err().code, AgentErrorCode::Usage);
         let AgentRequest::Spawn { mut argv, .. } = base.clone() else {
@@ -1450,6 +1499,7 @@ mod tests {
             completion: Some(CompletionMode::ExitCode),
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         assert!(ok.validate().is_ok());
         let bad = AgentRequest::Spawn {
@@ -1463,6 +1513,7 @@ mod tests {
             completion: None,
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         assert!(bad.validate().is_err());
         let bad_completion = AgentRequest::Spawn {
@@ -1476,8 +1527,40 @@ mod tests {
             completion: Some(CompletionMode::ExitCode),
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         assert!(bad_completion.validate().is_err());
+    }
+
+    #[test]
+    fn a_placed_spawn_round_trips_and_refuses_a_borrowed_pane() -> Result<(), String> {
+        let placed = |pane_id: Option<&str>, target: &str| AgentRequest::Spawn {
+            request_id: ID.into(),
+            name: "x".into(),
+            harness: HarnessKind::Codex,
+            task: "t".into(),
+            cwd: None,
+            executable: None,
+            argv: vec![],
+            completion: None,
+            agent_args: vec![],
+            pane_id: pane_id.map(str::to_string),
+            place: Some(PanePlace {
+                target: target.into(),
+                zone: PlaceZone::Stack,
+            }),
+        };
+        let ok = placed(None, "t1");
+        assert!(ok.validate().is_ok());
+        let json = serde_json::to_value(&ok).map_err(|e| e.to_string())?;
+        assert_eq!(json["place"]["zone"], "stack");
+        let back: AgentRequest = serde_json::from_value(json).map_err(|e| e.to_string())?;
+        assert_eq!(back, ok);
+        assert!(placed(Some("t2"), "t1").validate().is_err());
+        assert!(placed(None, " ").validate().is_err());
+        assert_eq!(PlaceZone::parse("down"), Some(PlaceZone::Down));
+        assert_eq!(PlaceZone::parse("middle"), None);
+        Ok(())
     }
 
     #[test]

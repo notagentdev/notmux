@@ -589,6 +589,8 @@ impl Runtime {
                 completion,
                 agent_args,
                 pane_id,
+                // The server's host places the pane (`ServerHost::place`).
+                place: _,
             } => {
                 let root = self.resolve_caller(caller)?;
                 if !root.role.is_root() {
@@ -1421,6 +1423,7 @@ mod tests {
             completion: None,
             agent_args: vec![],
             pane_id: None,
+            place: None,
         }
     }
 
@@ -1498,6 +1501,7 @@ mod tests {
             completion: None,
             agent_args: vec![],
             pane_id: None,
+            place: None,
         };
         assert_eq!(
             f.runtime.handle(&root_caller(), conflict, &mut f.host).unwrap_err().code,
@@ -2384,6 +2388,7 @@ mod tests {
             completion: None,
             agent_args: vec!["--model".into(), "claude-opus-5-5".into()],
             pane_id: Some(pane.into()),
+            place: None,
         };
         f.runtime.handle(&root_caller(), request, &mut f.host)
     }

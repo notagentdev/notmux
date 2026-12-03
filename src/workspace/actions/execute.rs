@@ -18,6 +18,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use gpui::*;
 use std::sync::Arc;
 use notmux_terminal::TerminalsRegistry;
+use notmux_views_git::close_worktree::{CloseOutcome, CloseWorktreeOptions, WorktreeCloseInfo, close_worktree};
 
 /// Result of executing an action.
 pub enum ActionResult {
@@ -33,6 +34,45 @@ impl ActionResult {
             ActionResult::Ok(v) => CommandResult::Ok(v),
             ActionResult::Err(e) => CommandResult::Err(e),
         }
+    }
+}
+
+/// What a `CloseWorktree` action needs, read before it runs: the worktree,
+/// the worktree settings' options and the hooks. Refused for a project that
+/// is no worktree.
+pub fn close_worktree_parts(
+    ws: &Workspace,
+    project_id: &str,
+    merge: bool,
+    cx: &App,
+) -> Result<(WorktreeCloseInfo, CloseWorktreeOptions, crate::workspace::settings::HooksConfig), String> {
+    let Some(project) = ws.project(project_id) else {
+        return Err(format!("project not found: {project_id}"));
+    };
+    if project.worktree_info.is_none() {
+        return Err(format!("{} is not a worktree", project.name));
+    }
+    let settings = settings(cx);
+    Ok((
+        WorktreeCloseInfo::read(ws, project_id),
+        CloseWorktreeOptions::from_settings(&settings.worktree, merge),
+        settings.hooks,
+    ))
+}
+
+/// Run a `CloseWorktree` action (the close dialog's flow) to its end.
+pub async fn run_close_worktree(
+    workspace: Entity<Workspace>,
+    parts: (WorktreeCloseInfo, CloseWorktreeOptions, crate::workspace::settings::HooksConfig),
+    cx: &mut AsyncApp,
+) -> ActionResult {
+    let (info, options, hooks) = parts;
+    match close_worktree(workspace, info, options, hooks, |_, _| {}, cx).await {
+        Ok(outcome) => ActionResult::Ok(Some(serde_json::json!({
+            "removed": outcome == CloseOutcome::Removed,
+            "after_hook": outcome == CloseOutcome::AfterHook,
+        }))),
+        Err(e) => ActionResult::Err(e),
     }
 }
 
@@ -473,6 +513,24 @@ fn execute_action_inner(
                 return ActionResult::Err(format!("project not found: {}", project_id));
             }
             ActionResult::Ok(None)
+        }
+        // The flow takes a while (git, hooks): it runs on, the answer only
+        // says it started. The session server's bridge waits for its end.
+        ActionRequest::CloseWorktree { project_id, merge } => {
+            let parts = match close_worktree_parts(ws, &project_id, merge, cx) {
+                Ok(parts) => parts,
+                Err(e) => return ActionResult::Err(e),
+            };
+            cx.spawn(async move |workspace, cx| {
+                let Some(workspace) = workspace.upgrade() else {
+                    return;
+                };
+                if let ActionResult::Err(e) = run_close_worktree(workspace, parts, cx).await {
+                    log::warn!("close worktree {project_id}: {e}");
+                }
+            })
+            .detach();
+            ActionResult::Ok(Some(serde_json::json!({ "started": true })))
         }
         ActionRequest::RemoveWorktreeProject { project_id, force } => {
             if ws.project(&project_id).is_none() {

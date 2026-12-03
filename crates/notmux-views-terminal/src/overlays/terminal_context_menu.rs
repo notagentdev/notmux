@@ -49,6 +49,12 @@ pub enum TerminalContextMenuEvent {
         layout_path: Vec<usize>,
         terminal_id: String,
     },
+    /// Right clicks on the pane go to its program (`to_pane`) or open this
+    /// menu (herdr's "Send right-clicks to pane").
+    SetRightClick {
+        terminal_id: String,
+        to_pane: bool,
+    },
 }
 
 /// Context menu for terminal content
@@ -62,6 +68,9 @@ pub struct TerminalContextMenu {
     link_url: Option<String>,
     /// Some(is_pinned) when the pane can be pinned (local project), None otherwise.
     pin_state: Option<bool>,
+    /// Whether right clicks on the pane go to its program; while they do,
+    /// this menu opens with a modifier held.
+    right_click_to_pane: bool,
     focus_handle: FocusHandle,
 }
 
@@ -74,6 +83,7 @@ impl TerminalContextMenu {
         has_selection: bool,
         link_url: Option<String>,
         pin_state: Option<bool>,
+        right_click_to_pane: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -85,6 +95,7 @@ impl TerminalContextMenu {
             has_selection,
             link_url,
             pin_state,
+            right_click_to_pane,
             focus_handle,
         }
     }
@@ -281,6 +292,30 @@ impl Render for TerminalContextMenu {
                                 });
                             }))
                         }))
+                        // Right clicks to the program (vim, htop, … reading
+                        // the mouse) or to this menu.
+                        .child(
+                            menu_item(
+                                "ctx-right-click",
+                                if self.right_click_to_pane {
+                                    "icons/menu.svg"
+                                } else {
+                                    "icons/terminal.svg"
+                                },
+                                if self.right_click_to_pane {
+                                    "Use NotMux Right-Click Menu"
+                                } else {
+                                    "Send Right-Clicks to Pane"
+                                },
+                                &t,
+                            )
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                cx.emit(TerminalContextMenuEvent::SetRightClick {
+                                    terminal_id: this.terminal_id.clone(),
+                                    to_pane: !this.right_click_to_pane,
+                                });
+                            })),
+                        )
                         .child(menu_separator(&t))
                         // Close
                         .child(

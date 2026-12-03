@@ -6,9 +6,11 @@
 
 use super::NotMux;
 use gpui::*;
-use notmux_layout::shared::{LayoutEnvelope, LayoutEvent, LayoutRequest, LayoutResponse, SharedFocus, SharedProject};
+use notmux_layout::shared::{
+    LayoutEnvelope, LayoutEvent, LayoutRequest, LayoutResponse, PaneOp, RightClick, SharedFocus, SharedProject,
+};
 use notmux_workspace::state::{ProjectData, Workspace};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,6 +30,15 @@ pub(crate) struct LayoutSync {
     /// The sidebar order last agreed with the server (`None`: the server
     /// has none yet; the app's own goes to it).
     order: Option<Vec<String>>,
+    /// The projects with folded worktrees last agreed with the server.
+    collapsed: Option<Vec<String>>,
+    /// The server's zoomed pane of each project.
+    zoomed: BTreeMap<String, String>,
+    /// The fullscreen pane (project, pane) last agreed with the server: the
+    /// app shows one zoomed pane, as its fullscreen terminal.
+    fullscreen: Option<(String, String)>,
+    /// The panes passing right clicks on, last agreed with the server.
+    right_click: Option<Vec<String>>,
 }
 
 /// The app's arrangement of a project, as the server keeps it.
@@ -93,7 +104,14 @@ impl NotMux {
                     return;
                 }
             };
-            let Ok(LayoutResponse::Projects { projects, focus, order }) = serde_json::from_str::<LayoutResponse>(&answer)
+            let Ok(LayoutResponse::Projects {
+                projects,
+                focus,
+                order,
+                collapsed,
+                zoomed,
+                right_click,
+            }) = serde_json::from_str::<LayoutResponse>(&answer)
             else {
                 log::warn!("layout sync: unexpected answer to the listing");
                 return;
@@ -112,6 +130,14 @@ impl NotMux {
                 } else {
                     this.take_order(order, cx);
                 }
+                // The server's folded worktrees win (none folded is a state
+                // too): the app keeps them only in memory.
+                this.take_collapsed(collapsed, cx);
+                this.take_right_click(right_click, cx);
+                // The focused project's zoom shows (the app has one
+                // fullscreen pane).
+                this.layout_sync.zoomed.clear();
+                this.take_zoom(zoomed, cx);
                 this.push_changes(cx);
                 this.push_order(cx);
             });
@@ -131,8 +157,157 @@ impl NotMux {
             }
             LayoutEvent::LayoutFocus { focus } => self.take_focus(focus, cx),
             LayoutEvent::OrderChanged { order } => self.take_order(order, cx),
+            LayoutEvent::CollapsedChanged { groups } => self.take_collapsed(groups, cx),
+            LayoutEvent::ZoomChanged { zoomed } => self.take_zoom(zoomed, cx),
+            LayoutEvent::RightClickChanged { panes } => self.take_right_click(panes, cx),
         }
         true
+    }
+
+    /// Show the server's zooms as the app's fullscreen pane: a pane just
+    /// zoomed (by another client, `notmux pane zoom`) goes fullscreen; the
+    /// fullscreen pane's project unzoomed leaves fullscreen. At a listing
+    /// (nothing known before) the focused project's zoom shows.
+    fn take_zoom(&mut self, zoomed: BTreeMap<String, String>, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.layout_sync.zoomed, zoomed.clone());
+        let (current, focused) = {
+            let ws = self.workspace.read(cx);
+            let current = ws
+                .focus_manager
+                .fullscreen_state()
+                .map(|(p, t)| (p.to_string(), t.to_string()));
+            (current, ws.focus_manager.focused_project_id().cloned())
+        };
+        let newly = zoomed
+            .iter()
+            .filter(|(project, pane)| before.get(*project) != Some(*pane))
+            .map(|(project, pane)| (project.clone(), pane.clone()))
+            .next_back();
+        let at_listing = before.is_empty();
+        let target = match (&current, newly) {
+            (_, Some(newly)) if !at_listing => Some(newly),
+            (Some((project, _)), _) if !zoomed.contains_key(project) => None,
+            (Some(shown), _) => Some(shown.clone()),
+            (None, _) => focused.and_then(|p| zoomed.get(&p).map(|pane| (p, pane.clone()))),
+        };
+        // What the app shows now is agreed: on_workspace_changed must not
+        // send it back.
+        self.layout_sync.fullscreen = target.clone();
+        if target == current {
+            return;
+        }
+        self.workspace.update(cx, |ws, cx| match target {
+            Some((project, pane)) => ws.set_fullscreen_terminal(project, pane, cx),
+            None => ws.exit_fullscreen(cx),
+        });
+    }
+
+    /// Send the app's fullscreen pane as the server's zoom when it changed
+    /// here (entered, left or moved in the app).
+    fn push_zoom(&mut self, cx: &mut Context<Self>) {
+        let mine = self
+            .workspace
+            .read(cx)
+            .focus_manager
+            .fullscreen_state()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .filter(|(p, _)| !p.starts_with("remote:"));
+        if self.layout_sync.fullscreen == mine {
+            return;
+        }
+        let before = std::mem::replace(&mut self.layout_sync.fullscreen, mine.clone());
+        let mut ops = Vec::new();
+        if let Some((project, pane)) = before
+            && mine.as_ref().is_none_or(|(p, _)| *p != project)
+            && self.layout_sync.zoomed.get(&project) == Some(&pane)
+        {
+            ops.push(PaneOp::Zoom { pane, zoom: Some(false) });
+        }
+        if let Some((_, pane)) = mine {
+            ops.push(PaneOp::Zoom { pane, zoom: Some(true) });
+        }
+        self.send_ops(ops, "zoom", cx);
+    }
+
+    /// Pass right clicks on for exactly the panes the server names.
+    fn take_right_click(&mut self, panes: Vec<String>, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |ws, cx| ws.apply_shared_right_click(&panes, cx));
+        self.layout_sync.right_click = Some(panes);
+    }
+
+    /// Send the panes switched in the app's terminal menu.
+    fn push_right_click(&mut self, cx: &mut Context<Self>) {
+        let mine = self.workspace.read(cx).right_click_panes();
+        let Some(agreed) = self.layout_sync.right_click.replace(mine.clone()) else {
+            return;
+        };
+        if agreed == mine {
+            return;
+        }
+        let mut ops: Vec<PaneOp> = mine
+            .iter()
+            .filter(|p| !agreed.contains(p))
+            .map(|pane| PaneOp::Input {
+                pane: pane.clone(),
+                right_click: RightClick::Pane,
+            })
+            .collect();
+        ops.extend(agreed.iter().filter(|p| !mine.contains(p)).map(|pane| PaneOp::Input {
+            pane: pane.clone(),
+            right_click: RightClick::Notmux,
+        }));
+        self.send_ops(ops, "right-click setting", cx);
+    }
+
+    /// Send operations to the server in order, off the main thread.
+    fn send_ops(&self, ops: Vec<PaneOp>, what: &'static str, cx: &mut Context<Self>) {
+        if ops.is_empty() {
+            return;
+        }
+        let Some(server) = self.pty_manager.server().cloned() else {
+            return;
+        };
+        let bodies: Vec<String> = ops
+            .into_iter()
+            .filter_map(|op| request_body(LayoutRequest::Op { op }))
+            .collect();
+        cx.background_executor()
+            .spawn(async move {
+                for body in bodies {
+                    if let Err(e) = server.extension(&body, TIMEOUT) {
+                        log::debug!("layout sync: {what} not sent: {e:#}");
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Fold the worktrees the server names (another client folded or
+    /// unfolded a group).
+    fn take_collapsed(&mut self, groups: Vec<String>, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |ws, cx| ws.apply_shared_collapsed(&groups, cx));
+        self.layout_sync.collapsed = Some(groups);
+    }
+
+    /// Send the app's folded worktrees when they differ from the agreed
+    /// ones (folded or unfolded in the app).
+    fn push_collapsed(&mut self, cx: &mut Context<Self>) {
+        let mine = self.workspace.read(cx).collapsed_worktree_groups();
+        if self.layout_sync.collapsed.as_ref() == Some(&mine) {
+            return;
+        }
+        self.layout_sync.collapsed = Some(mine.clone());
+        if let (Some(server), Some(body)) =
+            (self.pty_manager.server().cloned(), request_body(LayoutRequest::Collapsed { groups: mine }))
+        {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(e) = server.extension(&body, TIMEOUT) {
+                        log::debug!("layout sync: folded worktrees not sent: {e:#}");
+                    }
+                })
+                .detach();
+        }
     }
 
     /// Show the server's sidebar order (another client moved an entry).
@@ -196,6 +371,14 @@ impl NotMux {
     fn take_focus(&mut self, focus: SharedFocus, cx: &mut Context<Self>) {
         self.layout_sync.focus = Some(focus.clone());
         let Some(pane) = focus.pane.clone() else {
+            // A project without a pane (`notmux project focus`): the app's
+            // "Focus Project".
+            self.workspace.update(cx, |ws, cx| {
+                let shown = ws.focus_manager.focused_project_id() == Some(&focus.project_id);
+                if !shown && ws.project(&focus.project_id).is_some() {
+                    ws.set_focused_project(Some(focus.project_id.clone()), cx);
+                }
+            });
             return;
         };
         self.workspace.update(cx, |ws, cx| {
@@ -220,6 +403,9 @@ impl NotMux {
         }
         self.push_changes(cx);
         self.push_order(cx);
+        self.push_collapsed(cx);
+        self.push_zoom(cx);
+        self.push_right_click(cx);
         // A remote project's focus stays here; its host has its own.
         let focus = app_focus(self.workspace.read(cx)).filter(|f| !f.project_id.starts_with("remote:"));
         if let Some(focus) = focus

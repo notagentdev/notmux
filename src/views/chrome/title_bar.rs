@@ -1,7 +1,7 @@
 use crate::keybindings::{
     About, AddTab, CheckForUpdates, NewProject, Quit, ShowCommandPalette, ShowContentSearch,
     ShowKeybindings, ShowProjectSwitcher, ShowSettings, ShowThemeSelector, SplitHorizontal,
-    SplitVertical, ToggleFullscreen, ToggleGitPanel, ToggleSidebar,
+    OpenBoard, SplitVertical, ToggleFullscreen, ToggleGitPanel, ToggleSidebar,
 };
 use crate::theme::theme;
 use crate::ui::tokens::{ui_text, ui_text_sm};
@@ -236,6 +236,9 @@ pub struct TitleBar {
     waiting_entries: HashMap<String, u64>,
     /// Change-detection key of the attention list, refreshed by the poll loop.
     attention_key: Vec<(String, bool)>,
+    /// Re-renders the board button when the board over the middle opens or
+    /// closes (set on first render: the global boards come later).
+    boards_observer: Option<Subscription>,
     _workspace_subscription: Subscription,
     /// Flag for Linux compositor-driven window move (set on mouse-down, consumed on mouse-move)
     #[cfg(target_os = "linux")]
@@ -275,6 +278,7 @@ impl TitleBar {
             bell_menu_hovered: false,
             waiting_entries: HashMap::new(),
             attention_key: Vec::new(),
+            boards_observer: None,
             _workspace_subscription: subscription,
             #[cfg(target_os = "linux")]
             should_move: false,
@@ -840,6 +844,15 @@ impl TitleBar {
         let attention_items = self.attention_items(cx);
         let attention_count = attention_items.len();
         let pair_active = pair_button_active(cx);
+        let boards = cx
+            .try_global::<notmux_views_terminal::layout::board_pane::GlobalBoards>()
+            .map(|g| g.0.clone());
+        if self.boards_observer.is_none()
+            && let Some(boards) = boards.as_ref()
+        {
+            self.boards_observer = Some(cx.observe(boards, |_, _, cx| cx.notify()));
+        }
+        let board_open = boards.is_some_and(|b| b.read(cx).center().is_some());
         let cluster = h_flex()
             .h(px(notmux_ui::tokens::TITLE_BAR_STRIP_H))
             .items_center()
@@ -887,6 +900,16 @@ impl TitleBar {
                 cx,
             ))
             .child(self.render_bell_button(attention_count, cx))
+            // The focused project's board over the middle (a worktree's is
+            // its main project's), lit while it shows.
+            .child(self.render_panel_toggle_button(
+                "tb-board",
+                "icons/github-project.svg",
+                "icons/github-project.svg",
+                board_open,
+                Box::new(OpenBoard),
+                cx,
+            ))
             // Pair button (shown while the remote server is running), next to
             // the bell so the top-left tab reserve covers both.
             .when(pair_active, |d| {
