@@ -6,6 +6,7 @@
 //! no behavior beyond a few pure helpers.
 
 mod hooks_config;
+pub mod registry;
 mod toast;
 mod transient;
 mod workspace_data;

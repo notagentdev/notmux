@@ -86,6 +86,14 @@ pub struct TerminalNotification {
     pub timestamp: Instant,
 }
 
+/// The agent in a terminal as the session server lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerAgent {
+    pub kind: Option<String>,
+    /// As the server shows it (`Done`: a finished turn nobody looked at).
+    pub state: Option<AgentState>,
+}
+
 /// Runtime bookkeeping for the agent occupying a terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentRuntime {
@@ -562,6 +570,10 @@ pub struct Terminal {
     /// derived from `Idle` plus an unseen notification in
     /// [`Terminal::agent_state`].
     agent: Mutex<AgentRuntime>,
+    /// The agent as the session server decides it, for a terminal it
+    /// runs: set, it is what this terminal shows (`agent_state`,
+    /// `agent_kind`), whatever the local bookkeeping says.
+    server_agent: Mutex<Option<ServerAgent>>,
     /// Set by the orchestration runtime for managed panes.
     managed_run: Mutex<Option<ManagedRunInfo>>,
     pending_output: Mutex<Vec<u8>>,
@@ -655,6 +667,7 @@ impl Terminal {
             notification_unposted: AtomicBool::new(false),
             notification_sticky: AtomicBool::new(false),
             agent: Mutex::new(AgentRuntime::default()),
+            server_agent: Mutex::new(None),
             managed_run: Mutex::new(None),
             pending_output: Mutex::new(Vec::new()),
             restored_history: Mutex::new(Vec::new()),
@@ -1455,6 +1468,13 @@ impl Terminal {
     pub fn clear_notification(&self) {
         let before = self.agent_state();
         self.clear_notification_inner();
+        // The server's finished turn is seen here at once; the "seen"
+        // transition tells the server (`agent_detection` drains it).
+        if let Some(agent) = self.server_agent.lock().as_mut()
+            && agent.state == Some(AgentState::Done)
+        {
+            agent.state = Some(AgentState::Idle);
+        }
         self.report_transition(before, "seen", None);
     }
     fn clear_notification_inner(&self) {
@@ -1524,7 +1544,7 @@ impl Terminal {
 
     /// Whether an agent is actively working a turn in this terminal.
     pub fn agent_working(&self) -> bool {
-        self.agent.lock().state == Some(AgentState::Working)
+        self.agent_state() == Some(AgentState::Working)
     }
     /// Legacy boolean setter kept for the hook payloads that only carry
     /// `working`. `true` stores `Working`; `false` lowers an active state
@@ -1589,6 +1609,29 @@ impl Terminal {
     /// Esc / Ctrl+C in the pane: the turn is over even though no hook says
     /// so. Lowers an active state to idle and logs it as an interrupt.
     pub fn interrupt_agent_turn(&self) -> bool {
+        // The server's running turn ends here at once; the "interrupt"
+        // transition tells the server (`agent_detection` drains it).
+        let before = self.agent_state();
+        let interrupted = {
+            let mut server_agent = self.server_agent.lock();
+            match server_agent.as_mut() {
+                Some(agent) => {
+                    let running = matches!(
+                        agent.state,
+                        Some(AgentState::Working | AgentState::Blocked | AgentState::Unknown)
+                    );
+                    if running {
+                        agent.state = Some(AgentState::Idle);
+                    }
+                    Some(running)
+                }
+                None => None,
+            }
+        };
+        if let Some(running) = interrupted {
+            self.report_transition(before, "interrupt", None);
+            return running;
+        }
         let (state, source) = {
             let agent = self.agent.lock();
             (agent.state, agent.source)
@@ -1609,6 +1652,9 @@ impl Terminal {
     /// notification nobody has dismissed yet reads as `Done` — the agent
     /// finished and the user has not looked at the pane since.
     pub fn agent_state(&self) -> Option<AgentState> {
+        if let Some(agent) = self.server_agent.lock().as_ref() {
+            return agent.state;
+        }
         let stored = self.agent.lock().state;
         match stored {
             Some(AgentState::Idle) if self.last_notification.lock().is_some() => {
@@ -1619,7 +1665,37 @@ impl Terminal {
     }
     /// Identified agent kind (`claude`, `codex`, …), when known.
     pub fn agent_kind(&self) -> Option<String> {
+        if let Some(agent) = self.server_agent.lock().as_ref() {
+            return agent.kind.clone();
+        }
         self.agent.lock().kind.clone()
+    }
+    /// Show the agent as the session server decides it (`None`: the server
+    /// does not run this terminal; the local bookkeeping decides again).
+    /// A finished turn the server no longer shows (seen in another client,
+    /// or a new turn) takes this terminal's turn-complete badge with it.
+    /// Returns whether the shown state changed.
+    pub fn set_server_agent(&self, agent: Option<ServerAgent>) -> bool {
+        let before = self.agent_state();
+        let changed = {
+            let mut current = self.server_agent.lock();
+            let changed = *current != agent;
+            *current = agent;
+            changed
+        };
+        let after = self.agent_state();
+        if before == Some(AgentState::Done) && after != Some(AgentState::Done) {
+            self.clear_notification_inner();
+        }
+        self.report_transition(before, "server", None);
+        if changed {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        before != after
+    }
+    /// Whether the session server decides this terminal's agent.
+    pub fn server_decides_agent(&self) -> bool {
+        self.server_agent.lock().is_some()
     }
     pub fn set_agent_kind(&self, kind: Option<String>) -> bool {
         let mut agent = self.agent.lock();
@@ -1708,7 +1784,14 @@ impl Terminal {
     pub fn mark_interacted(&self) -> bool {
         let before = self.agent_state();
         self.clear_notification_inner();
-        {
+        // The server's agent: its finished turn is seen here at once (the
+        // "seen" transition tells the server); a blocked one stays blocked
+        // until its hooks or the screen show the dialog answered.
+        if let Some(agent) = self.server_agent.lock().as_mut() {
+            if agent.state == Some(AgentState::Done) {
+                agent.state = Some(AgentState::Idle);
+            }
+        } else {
             let mut agent = self.agent.lock();
             if agent.state == Some(AgentState::Blocked) {
                 agent.state = Some(AgentState::Idle);
@@ -3416,6 +3499,44 @@ mod tests {
         let got = extract_osc_notifications(b"\x1b]9;42 tests passed\x07");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body, "42 tests passed");
+    }
+
+    #[test]
+    fn the_server_agent_is_what_the_terminal_shows() {
+        let terminal = Terminal::new("test-id".to_string(), TerminalSize::default(), Arc::new(NullTransport), "/tmp".to_string());
+        terminal.set_agent_state(Some(AgentState::Working), AgentStateSource::Hook);
+        terminal.set_server_agent(Some(ServerAgent { kind: Some("claude".into()), state: Some(AgentState::Done) }));
+        assert_eq!(terminal.agent_state(), Some(AgentState::Done));
+        assert_eq!(terminal.agent_kind().as_deref(), Some("claude"));
+        // A click here: seen at once, until the server says so too.
+        terminal.clear_notification();
+        assert_eq!(terminal.agent_state(), Some(AgentState::Idle));
+        // Without the server the local bookkeeping decides again.
+        terminal.set_server_agent(None);
+        assert_eq!(terminal.agent_state(), Some(AgentState::Working));
+    }
+
+    #[test]
+    fn a_turn_seen_elsewhere_takes_the_badge_with_it() {
+        let terminal = Terminal::new("test-id".to_string(), TerminalSize::default(), Arc::new(NullTransport), "/tmp".to_string());
+        terminal.set_server_agent(Some(ServerAgent { kind: Some("claude".into()), state: Some(AgentState::Done) }));
+        terminal.set_notification("Claude Code".into(), "Turn complete".into());
+        terminal.set_server_agent(Some(ServerAgent { kind: Some("claude".into()), state: Some(AgentState::Idle) }));
+        assert!(terminal.last_notification().is_none());
+        // An idle agent keeps an unrelated notification.
+        terminal.set_notification("x".into(), "y".into());
+        terminal.set_server_agent(Some(ServerAgent { kind: Some("claude".into()), state: Some(AgentState::Working) }));
+        assert!(terminal.last_notification().is_some());
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_servers_running_turn_here() {
+        let terminal = Terminal::new("test-id".to_string(), TerminalSize::default(), Arc::new(NullTransport), "/tmp".to_string());
+        terminal.set_server_agent(Some(ServerAgent { kind: Some("codex".into()), state: Some(AgentState::Working) }));
+        assert!(terminal.agent_working());
+        assert!(terminal.interrupt_agent_turn());
+        assert_eq!(terminal.agent_state(), Some(AgentState::Idle));
+        assert!(!terminal.interrupt_agent_turn());
     }
 
     #[test]

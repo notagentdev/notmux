@@ -1,16 +1,16 @@
-//! `notmux project <verb>` and `notmux worktree <verb>`: the NotMux app's
-//! projects and their worktrees, for the orchestrator and scripts. The
-//! requests go through the session server to the app of this machine (as
-//! `notmux tui` sends them), so they work wherever the app is connected to
-//! its server. Results print as JSON (`{"result": …}`); errors go to stderr
-//! as JSON with exit status 1; invalid syntax exits 2.
+//! `notmux project <verb>` and `notmux worktree <verb>`: NotMux's projects
+//! and their worktrees, for the orchestrator and scripts. The session
+//! server of this machine keeps the project list and carries out the
+//! changes (as for `notmux tui` and the app), whether or not the app runs.
+//! Results print as JSON (`{"result": …}`); errors go to stderr as JSON
+//! with exit status 1; invalid syntax exits 2.
 //!
 //! Projects are named by id, by name, or `self` (the project of the
 //! terminal this runs in).
 
-use notmux_core::api::{ActionRequest, ApiProject, StateResponse};
-use notmux_core::remote_project::{ProjectEnvelope, ProjectRequest, ProjectResponse};
-use notmux_layout::shared::{LayoutEnvelope, LayoutRequest, LayoutResponse, SharedFocus};
+use notmux_layout::shared::{LayoutEnvelope, LayoutRequest, LayoutResponse, SharedFocus, SharedProject};
+use notmux_state::registry::{ProjectOp, ProjectRecord, Registry, RegistryEnvelope, RegistryRequest, RegistryResponse};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -116,23 +116,46 @@ fn server_request(body: String, timeout: Duration) -> Result<String, Failure> {
         .map_err(|e| ("timeout".to_string(), format!("{e:#}")))
 }
 
-fn app_request(request: ProjectRequest, timeout: Duration) -> Result<Option<serde_json::Value>, Failure> {
-    let body = serde_json::to_string(&ProjectEnvelope::new(request)).map_err(|e| usage(e.to_string()))?;
+fn registry_request(request: RegistryRequest, timeout: Duration) -> Result<RegistryResponse, Failure> {
+    let body = serde_json::to_string(&RegistryEnvelope::new(request)).map_err(|e| usage(e.to_string()))?;
     let answer = server_request(body, timeout)?;
-    serde_json::from_str::<ProjectResponse>(&answer)
-        .map_err(|e| ("unavailable".to_string(), format!("unexpected answer: {e}")))?
-        .into_result()
-        .map_err(|message| ("failed".to_string(), message))
+    match serde_json::from_str::<RegistryResponse>(&answer) {
+        Ok(RegistryResponse::Error { code, message }) => Err((code, message)),
+        Ok(response) => Ok(response),
+        Err(_) => Err((
+            "unavailable".to_string(),
+            "the notmux server is older than this command; run `notmux server upgrade`".to_string(),
+        )),
+    }
 }
 
-fn action(action: ActionRequest, timeout: Duration) -> Result<Option<serde_json::Value>, Failure> {
-    app_request(ProjectRequest::Action { action }, timeout)
+/// Carry out a project list change; the new project's id, if any.
+fn project_op(op: ProjectOp, timeout: Duration) -> Result<Option<String>, Failure> {
+    match registry_request(RegistryRequest::Op { op }, timeout)? {
+        RegistryResponse::Done { project } => Ok(project),
+        other => Err(("unavailable".to_string(), format!("unexpected answer: {other:?}"))),
+    }
 }
 
-fn state() -> Result<StateResponse, Failure> {
-    let value = app_request(ProjectRequest::State, TIMEOUT)?
-        .ok_or_else(|| ("unavailable".to_string(), "the app sent no state".to_string()))?;
-    serde_json::from_value(value).map_err(|e| ("unavailable".to_string(), format!("unexpected state: {e}")))
+/// The server's project list with every project's tree and the focus.
+struct View {
+    registry: Registry,
+    trees: HashMap<String, SharedProject>,
+    focus: Option<SharedFocus>,
+}
+
+fn view() -> Result<View, Failure> {
+    let registry = match registry_request(RegistryRequest::Get, TIMEOUT)? {
+        RegistryResponse::Registry { registry } => registry,
+        other => return Err(("unavailable".to_string(), format!("unexpected answer: {other:?}"))),
+    };
+    let (trees, focus) = match layout_request(LayoutRequest::List)? {
+        LayoutResponse::Projects { projects, focus, .. } => {
+            (projects.into_iter().map(|p| (p.id.clone(), p)).collect(), focus)
+        }
+        other => return Err(("unavailable".to_string(), format!("unexpected answer: {other:?}"))),
+    };
+    Ok(View { registry, trees, focus })
 }
 
 fn layout_request(request: LayoutRequest) -> Result<LayoutResponse, Failure> {
@@ -146,36 +169,36 @@ fn layout_request(request: LayoutRequest) -> Result<LayoutResponse, Failure> {
 }
 
 /// The project of the terminal this runs in.
-fn own_project(state: &StateResponse) -> Result<&ApiProject, Failure> {
+fn own_project(view: &View) -> Result<&ProjectRecord, Failure> {
     let terminal = std::env::var("NOTMUX_TERMINAL_ID")
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| usage("`self` needs NOTMUX_TERMINAL_ID (run inside a NotMux terminal)"))?;
-    state
+    view.registry
         .projects
         .iter()
-        .find(|p| layout_terminals(p).contains(&terminal))
+        .find(|p| layout_terminals(view, &p.id).contains(&terminal))
         .ok_or_else(|| ("project_not_found".to_string(), format!("no project shows terminal {terminal}")))
 }
 
 /// The terminals of a project's pane tree.
-fn layout_terminals(p: &ApiProject) -> Vec<String> {
-    let mut ids = Vec::new();
-    if let Some(layout) = p.layout.as_ref().and_then(|l| serde_json::to_value(l).ok()) {
-        collect_terminals(&layout, &mut ids);
-    }
-    ids
+fn layout_terminals(view: &View, project_id: &str) -> Vec<String> {
+    view.trees
+        .get(project_id)
+        .and_then(|t| t.layout.as_ref())
+        .map(|l| l.collect_terminal_ids())
+        .unwrap_or_default()
 }
 
 /// A project by id, name or `self`.
-fn resolve<'a>(state: &'a StateResponse, needle: &str) -> Result<&'a ApiProject, Failure> {
+fn resolve<'a>(view: &'a View, needle: &str) -> Result<&'a ProjectRecord, Failure> {
     if needle == "self" {
-        return own_project(state);
+        return own_project(view);
     }
-    if let Some(p) = state.projects.iter().find(|p| p.id == needle) {
+    if let Some(p) = view.registry.project(needle) {
         return Ok(p);
     }
-    let named: Vec<&ApiProject> = state.projects.iter().filter(|p| p.name == needle).collect();
+    let named: Vec<&ProjectRecord> = view.registry.projects.iter().filter(|p| p.name == needle).collect();
     match named.as_slice() {
         [one] => Ok(one),
         [] => Err(("project_not_found".to_string(), format!("no project {needle}"))),
@@ -186,37 +209,18 @@ fn resolve<'a>(state: &'a StateResponse, needle: &str) -> Result<&'a ApiProject,
     }
 }
 
-fn project_json(p: &ApiProject, state: &StateResponse) -> serde_json::Value {
+fn project_json(p: &ProjectRecord, view: &View) -> serde_json::Value {
     let parent = p.worktree_info.as_ref().map(|w| w.parent_project_id.clone());
     serde_json::json!({
         "id": p.id,
         "name": p.name,
         "path": p.path,
-        "branch": p.git_status.as_ref().and_then(|g| g.branch.clone()),
-        "focused": state.focused_project_id.as_deref() == Some(p.id.as_str()),
+        "branch": notmux_git::get_current_branch(Path::new(&p.path)),
+        "focused": view.focus.as_ref().is_some_and(|f| f.project_id == p.id),
         "worktree_of": parent,
         "worktrees": p.worktree_ids,
-        "terminals": layout_terminals(p),
+        "terminals": layout_terminals(view, &p.id),
     })
-}
-
-fn collect_terminals(node: &serde_json::Value, out: &mut Vec<String>) {
-    match node {
-        serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(id)) = map.get("terminal_id") {
-                out.push(id.clone());
-            }
-            for value in map.values() {
-                collect_terminals(value, out);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_terminals(item, out);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn focus_project(id: &str) -> Result<(), Failure> {
@@ -232,14 +236,14 @@ fn focus_project(id: &str) -> Result<(), Failure> {
 fn run_project(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
     match verb {
         "list" => {
-            let state = state()?;
-            let list: Vec<serde_json::Value> = state.projects.iter().map(|p| project_json(p, &state)).collect();
+            let view = view()?;
+            let list: Vec<serde_json::Value> = view.registry.projects.iter().map(|p| project_json(p, &view)).collect();
             Ok(serde_json::json!({ "projects": list }))
         }
         "get" => {
-            let state = state()?;
-            let p = resolve(&state, a.positional(0, "<project>")?)?;
-            Ok(serde_json::json!({ "project": project_json(p, &state) }))
+            let view = view()?;
+            let p = resolve(&view, a.positional(0, "<project>")?)?;
+            Ok(serde_json::json!({ "project": project_json(p, &view) }))
         }
         "add" => {
             let raw = a.positional(0, "<path>")?;
@@ -248,49 +252,37 @@ fn run_project(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
                 return Err(usage(format!("{raw} is not a directory")));
             }
             let path = path.to_string_lossy().to_string();
-            let name = match a.flag("name") {
-                Some(name) => name.to_string(),
-                None => Path::new(&path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.clone()),
-            };
-            action(
-                ActionRequest::AddProject {
-                    name: name.clone(),
+            let id = project_op(
+                ProjectOp::Add {
                     path: path.clone(),
+                    name: a.flag("name").map(str::to_string),
                 },
                 TIMEOUT,
-            )?;
-            // The app answers without the new id: find it by its path.
-            let state = state()?;
-            let added = state
-                .projects
-                .iter()
-                .rev()
-                .find(|p| p.path == path)
-                .ok_or_else(|| ("failed".to_string(), format!("the app did not add {path}")))?;
+            )?
+            .ok_or_else(|| ("failed".to_string(), format!("the server did not add {path}")))?;
             if a.has("focus") {
-                focus_project(&added.id)?;
+                focus_project(&id)?;
             }
-            Ok(serde_json::json!({ "project": project_json(added, &state) }))
+            let view = view()?;
+            let added = resolve(&view, &id)?;
+            Ok(serde_json::json!({ "project": project_json(added, &view) }))
         }
         "focus" => {
-            let state = state()?;
-            let p = resolve(&state, a.positional(0, "<project>")?)?;
+            let view = view()?;
+            let p = resolve(&view, a.positional(0, "<project>")?)?;
             focus_project(&p.id)?;
             Ok(serde_json::json!({ "focused": p.id }))
         }
         "rename" => {
-            let state = state()?;
-            let p = resolve(&state, a.positional(0, "<project>")?)?;
+            let view = view()?;
+            let p = resolve(&view, a.positional(0, "<project>")?)?;
             let name = a.positional(1, "<name>")?.trim();
             if name.is_empty() {
                 return Err(usage("the name is empty"));
             }
-            action(
-                ActionRequest::RenameProject {
-                    project_id: p.id.clone(),
+            project_op(
+                ProjectOp::Rename {
+                    project: p.id.clone(),
                     name: name.to_string(),
                 },
                 TIMEOUT,
@@ -298,20 +290,15 @@ fn run_project(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
             Ok(serde_json::json!({ "renamed": p.id, "name": name }))
         }
         "delete" => {
-            let state = state()?;
-            let p = resolve(&state, a.positional(0, "<project>")?)?;
+            let view = view()?;
+            let p = resolve(&view, a.positional(0, "<project>")?)?;
             if p.worktree_info.is_some() {
                 return Err(usage(format!(
                     "{} is a worktree: `notmux worktree close {}` removes it with its hooks",
                     p.name, p.id
                 )));
             }
-            action(
-                ActionRequest::DeleteProject {
-                    project_id: p.id.clone(),
-                },
-                TIMEOUT,
-            )?;
+            project_op(ProjectOp::Delete { project: p.id.clone() }, TIMEOUT)?;
             Ok(serde_json::json!({ "deleted": p.id }))
         }
         other => Err(usage(format!("unknown command {other:?}"))),
@@ -321,9 +308,10 @@ fn run_project(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
 fn run_worktree(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
     match verb {
         "list" => {
-            let state = state()?;
-            let parent = a.flag("project").map(|n| resolve(&state, n)).transpose()?;
-            let list: Vec<serde_json::Value> = state
+            let view = view()?;
+            let parent = a.flag("project").map(|n| resolve(&view, n)).transpose()?;
+            let list: Vec<serde_json::Value> = view
+                .registry
                 .projects
                 .iter()
                 .filter(|p| match (&p.worktree_info, parent) {
@@ -331,7 +319,7 @@ fn run_worktree(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
                     (Some(_), None) => true,
                     (None, _) => false,
                 })
-                .map(|p| project_json(p, &state))
+                .map(|p| project_json(p, &view))
                 .collect();
             Ok(serde_json::json!({ "worktrees": list }))
         }
@@ -342,51 +330,52 @@ fn run_worktree(verb: &str, a: &Args) -> Result<serde_json::Value, Failure> {
                 .filter(|b| !b.is_empty())
                 .ok_or_else(|| usage("missing --branch"))?
                 .to_string();
-            let state = state()?;
-            let project = resolve(&state, a.flag("project").unwrap_or("self"))?;
+            let view = view()?;
+            let project = resolve(&view, a.flag("project").unwrap_or("self"))?;
             // A worktree's worktree belongs to its main project (the app's
-            // menu offers creating only there).
+            // menu offers creating only there); the server takes it too.
             let main = match &project.worktree_info {
-                Some(info) => resolve(&state, &info.parent_project_id)?,
+                Some(info) => resolve(&view, &info.parent_project_id)?,
                 None => project,
             };
+            let main_id = main.id.clone();
             let create_branch = !notmux_git::list_branches(Path::new(&main.path)).contains(&branch);
-            let value = action(
-                ActionRequest::CreateWorktree {
-                    project_id: main.id.clone(),
+            let id = project_op(
+                ProjectOp::CreateWorktree {
+                    project: main_id.clone(),
                     branch: branch.clone(),
-                    create_branch,
                 },
                 SLOW_TIMEOUT,
             )?
-            .unwrap_or(serde_json::Value::Null);
-            if a.has("focus")
-                && let Some(id) = value.get("project_id").and_then(|v| v.as_str())
-            {
-                focus_project(id)?;
+            .ok_or_else(|| ("failed".to_string(), "the server made no worktree project".to_string()))?;
+            if a.has("focus") {
+                focus_project(&id)?;
             }
+            let after = self::view()?;
+            let path = after.registry.project(&id).map(|p| p.path.clone());
+            let terminal = layout_terminals(&after, &id).into_iter().next();
             Ok(serde_json::json!({
-                "worktree": value,
+                "worktree": { "project_id": id, "terminal_id": terminal, "path": path },
                 "branch": branch,
                 "branch_created": create_branch,
-                "project_id": main.id,
+                "project_id": main_id,
             }))
         }
         "close" => {
-            let state = state()?;
-            let p = resolve(&state, a.positional(0, "<worktree>")?)?;
+            let view = view()?;
+            let p = resolve(&view, a.positional(0, "<worktree>")?)?;
             if p.worktree_info.is_none() {
                 return Err(usage(format!("{} is not a worktree", p.name)));
             }
             let merge = a.has("merge");
-            let value = action(
-                ActionRequest::CloseWorktree {
-                    project_id: p.id.clone(),
+            project_op(
+                ProjectOp::CloseWorktree {
+                    project: p.id.clone(),
                     merge,
                 },
                 SLOW_TIMEOUT,
             )?;
-            Ok(serde_json::json!({ "closed": p.id, "merged": merge, "outcome": value }))
+            Ok(serde_json::json!({ "closed": p.id, "merged": merge, "outcome": { "removed": true } }))
         }
         other => Err(usage(format!("unknown command {other:?}"))),
     }
@@ -427,6 +416,49 @@ fn main_with(
     }
 }
 
+/// `notmux projects [--json]`: the server's projects (id, name, path; `*`
+/// for the focused one).
+pub fn cli_projects(args: &[String]) -> i32 {
+    let view = match view() {
+        Ok(view) => view,
+        Err((_, message)) => {
+            eprintln!("error: {message}");
+            return 1;
+        }
+    };
+    let focused = |id: &str| view.focus.as_ref().is_some_and(|f| f.project_id == id);
+    if args.iter().any(|a| a == "--json") {
+        let rows: Vec<serde_json::Value> = view
+            .registry
+            .projects
+            .iter()
+            .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "path": p.path, "focused": focused(&p.id) }))
+            .collect();
+        println!("{}", serde_json::json!(rows));
+    } else {
+        for p in &view.registry.projects {
+            println!("{}\t{}\t{}\t{}", p.id, p.name, p.path, if focused(&p.id) { "*" } else { "" });
+        }
+    }
+    0
+}
+
+/// `notmux add-project <path> [--name <n>]`: `notmux project add`, with the
+/// older command's output (nothing on success; the error and status 1).
+pub fn cli_add_project(args: &[String]) -> i32 {
+    if args.first().is_none_or(|a| a.starts_with("--")) {
+        eprintln!("Usage: notmux add-project <path> [--name <name>]");
+        return 1;
+    }
+    match run_project("add", &parse(args)) {
+        Ok(_) => 0,
+        Err((_, message)) => {
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
 /// `notmux project <verb> …`
 pub fn cli_project(args: &[String]) -> i32 {
     main_with(
@@ -446,53 +478,56 @@ pub fn cli_worktree(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
-    fn project(id: &str, name: &str, parent: Option<&str>) -> serde_json::Value {
-        let mut p = serde_json::json!({
-            "id": id,
-            "name": name,
-            "path": format!("/src/{name}"),
-            "show_in_overview": true,
-            "layout": null,
-            "terminal_names": {},
+    fn project(id: &str, name: &str, parent: Option<&str>) -> ProjectRecord {
+        let mut p = ProjectRecord::new(id.into(), name.into(), format!("/src/{name}"));
+        p.worktree_info = parent.map(|parent| notmux_state::WorktreeMetadata {
+            parent_project_id: parent.into(),
+            color_override: None,
+            main_repo_path: String::new(),
+            worktree_path: String::new(),
+            branch_name: String::new(),
         });
-        if let Some(parent) = parent {
-            p["worktree_info"] = serde_json::json!({ "parent_project_id": parent });
-        }
         p
     }
 
-    fn state() -> Result<StateResponse, String> {
-        let value = serde_json::json!({
-            "state_version": 1,
-            "projects": [
-                project("p1", "shop", None),
-                project("p2", "api", None),
-                project("p3", "api", None),
-                project("w1", "shop-feature", Some("p1")),
-            ],
-            "focused_project_id": "p1",
-            "fullscreen_terminal": null,
-        });
-        serde_json::from_value(value).map_err(|e| format!("state fixture: {e}"))
+    fn fixture() -> View {
+        View {
+            registry: Registry {
+                projects: vec![
+                    project("p1", "shop", None),
+                    project("p2", "api", None),
+                    project("p3", "api", None),
+                    project("w1", "shop-feature", Some("p1")),
+                ],
+                folders: Vec::new(),
+                revision: 1,
+                removed: Vec::new(),
+            },
+            trees: HashMap::new(),
+            focus: Some(SharedFocus {
+                project_id: "p1".into(),
+                pane: None,
+            }),
+        }
     }
 
     #[test]
-    fn projects_resolve_by_id_or_unique_name() -> Result<(), String> {
-        let s = state()?;
-        assert_eq!(resolve(&s, "p2").map(|p| p.id.as_str()), Ok("p2"));
-        assert_eq!(resolve(&s, "shop").map(|p| p.id.as_str()), Ok("p1"));
-        assert!(matches!(resolve(&s, "api"), Err((code, _)) if code == "ambiguous"));
-        assert!(matches!(resolve(&s, "nope"), Err((code, _)) if code == "project_not_found"));
-        Ok(())
+    fn projects_resolve_by_id_or_unique_name() {
+        let v = fixture();
+        assert_eq!(resolve(&v, "p2").map(|p| p.id.as_str()), Ok("p2"));
+        assert_eq!(resolve(&v, "shop").map(|p| p.id.as_str()), Ok("p1"));
+        assert!(matches!(resolve(&v, "api"), Err((code, _)) if code == "ambiguous"));
+        assert!(matches!(resolve(&v, "nope"), Err((code, _)) if code == "project_not_found"));
     }
 
     #[test]
-    fn a_project_shows_its_worktree_parent() -> Result<(), String> {
-        let s = state()?;
-        let json = resolve(&s, "w1").map(|p| project_json(p, &s));
+    fn a_project_shows_its_worktree_parent() {
+        let v = fixture();
+        let json = resolve(&v, "w1").map(|p| project_json(p, &v));
         assert_eq!(json.as_ref().ok().and_then(|j| j["worktree_of"].as_str()), Some("p1"));
         assert_eq!(json.as_ref().ok().and_then(|j| j["focused"].as_bool()), Some(false));
-        Ok(())
+        let shop = resolve(&v, "p1").map(|p| project_json(p, &v));
+        assert_eq!(shop.as_ref().ok().and_then(|j| j["focused"].as_bool()), Some(true));
     }
 
     #[test]

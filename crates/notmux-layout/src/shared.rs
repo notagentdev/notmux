@@ -25,6 +25,16 @@ const MIN_SHARE: f32 = 5.0;
 /// The default step of [`resize`]: 5 % of the split.
 pub const DEFAULT_RESIZE_STEP: f32 = 0.05;
 
+/// Id prefix of a project of its own (a `notmux tui` workspace, not one of
+/// the app's projects); the server names them (`PaneOp::Open`).
+pub const OWN_PROJECT_PREFIX: &str = "tui:";
+
+/// Whether the project is one of its own (see [`OWN_PROJECT_PREFIX`]): it
+/// ends with its last pane, while an app project stays without panes.
+pub fn is_own_project(project_id: &str) -> bool {
+    project_id.starts_with(OWN_PROJECT_PREFIX)
+}
+
 /// One project's arrangement as the server keeps it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SharedProject {
@@ -194,6 +204,45 @@ pub enum PaneOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ratio: Option<f32>,
     },
+    /// A new shell in a project: a tab of its focused (else first) pane, or
+    /// its only pane when it has none. Without `project`, a new listed
+    /// project named `name` (else after its directory) in `cwd` (else
+    /// `path`); an app project the server does not know yet starts with
+    /// `name` and `path` as well. `cwd`: the
+    /// shell's directory (default: the project's). Returns the terminal.
+    Open {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        focus: bool,
+    },
+    /// Close every pane of a project and kill its terminals: an app project
+    /// stays without panes, a project of its own goes.
+    CloseProject { project: String },
+    /// Name a project of its own (the app names its projects).
+    RenameProject { project: String, name: String },
+    /// Show the pane (its tab in every stack above it) without moving the
+    /// focus.
+    Show { pane: String },
+    /// Put a running terminal into `project` as a tab of its focused (else
+    /// first) pane, or as its only pane; a terminal belongs to one project,
+    /// so another project showing it lets it go. Without `project`, a new
+    /// project of its own named `name` in `path`.
+    Adopt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        terminal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 }
 
 /// What a client asks the server (body of an extension request, wrapped in
@@ -284,7 +333,16 @@ pub enum LayoutResponse {
 pub enum LayoutEvent {
     LayoutChanged { project: SharedProject },
     LayoutRemoved { project_id: String },
-    LayoutFocus { focus: SharedFocus },
+    /// The focus moved. `explicit`: someone asked for this pane or project
+    /// to be shown (`notmux pane focus`, `notmux project focus`), so every
+    /// client shows it; otherwise a client only reports where its user is,
+    /// and the others keep showing what they show (herdr's per-client
+    /// location).
+    LayoutFocus {
+        focus: SharedFocus,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        explicit: bool,
+    },
     /// The sidebar order changed.
     OrderChanged { order: Vec<String> },
     /// The projects whose worktrees are folded away changed.
@@ -384,10 +442,11 @@ fn path_of(tree: &LayoutNode, pane: &str) -> Result<Vec<usize>, OpError> {
 }
 
 /// Move `pane` onto (`Zone::Stack`) or beside `target`, as the app's tab
-/// drag does.
+/// drag does. Beside itself: a pane of a stack (the shown tab, dragged to
+/// its own pane's edge) leaves the stack and goes beside it.
 pub fn move_pane(tree: &mut LayoutNode, pane: &str, target: &str, zone: Zone) -> Result<(), OpError> {
     if pane == target {
-        return Err(OpError::new("invalid", "a pane cannot move onto itself"));
+        return pull_out_of_stack(tree, pane, zone);
     }
     let source_path = path_of(tree, pane)?;
     path_of(tree, target)?;
@@ -399,6 +458,29 @@ pub fn move_pane(tree: &mut LayoutNode, pane: &str, target: &str, zone: Zone) ->
         .ok_or_else(|| OpError::new("pane_not_found", format!("no pane {pane}")))?;
     let target_path = path_of(tree, target)?;
     insert_at_zone(tree, source, &target_path, zone);
+    tree.normalize();
+    Ok(())
+}
+
+/// Take `pane` out of the stack it is a tab of and put it at `zone` of
+/// what is left of that stack.
+fn pull_out_of_stack(tree: &mut LayoutNode, pane: &str, zone: Zone) -> Result<(), OpError> {
+    let refused = || OpError::new("invalid", "a pane cannot move onto itself");
+    if zone == Zone::Stack {
+        return Err(refused());
+    }
+    let source_path = path_of(tree, pane)?;
+    let Some((_, stack_path)) = source_path.split_last() else {
+        return Err(refused());
+    };
+    let stack_path = stack_path.to_vec();
+    if !matches!(tree.get_at_path(&stack_path), Some(LayoutNode::Tabs { children, .. }) if children.len() > 1) {
+        return Err(refused());
+    }
+    let source = tree
+        .remove_at_path(&source_path)
+        .ok_or_else(|| OpError::new("pane_not_found", format!("no pane {pane}")))?;
+    insert_at_zone(tree, source, &stack_path, zone);
     tree.normalize();
     Ok(())
 }
@@ -419,7 +501,8 @@ fn insert_at_zone(tree: &mut LayoutNode, node: LayoutNode, target_path: &[usize]
         *active_tab = at;
         return;
     }
-    let Some(target) = tree.get_at_path_mut(target_path) else {
+    let target_path = stack_or_pane(tree, target_path);
+    let Some(target) = tree.get_at_path_mut(&target_path) else {
         return;
     };
     let old = std::mem::replace(target, LayoutNode::new_terminal());
@@ -433,6 +516,15 @@ fn insert_at_zone(tree: &mut LayoutNode, node: LayoutNode, target_path: &[usize]
         Zone::Left => split_of(SplitDirection::Vertical, node, old, 50.0),
         Zone::Right => split_of(SplitDirection::Vertical, old, node, 50.0),
     };
+}
+
+/// The path a split beside the pane at `path` goes to: its whole stack
+/// when it is a tab (a tab holds one pane), else the pane itself.
+fn stack_or_pane(tree: &LayoutNode, path: &[usize]) -> Vec<usize> {
+    match path.split_last() {
+        Some((_, parent)) if matches!(tree.get_at_path(parent), Some(LayoutNode::Tabs { .. })) => parent.to_vec(),
+        _ => path.to_vec(),
+    }
 }
 
 fn split_of(direction: SplitDirection, first: LayoutNode, second: LayoutNode, first_share: f32) -> LayoutNode {
@@ -471,7 +563,7 @@ pub fn split(tree: &mut LayoutNode, pane: &str, side: Side, leaf: LayoutNode, ra
         Some(r) => return Err(OpError::new("invalid", format!("ratio {r} is not between 0 and 1"))),
         None => 50.0,
     };
-    let path = path_of(tree, pane)?;
+    let path = stack_or_pane(tree, &path_of(tree, pane)?);
     let Some(target) = tree.get_at_path_mut(&path) else {
         return Err(OpError::new("pane_not_found", format!("no pane {pane}")));
     };
@@ -637,6 +729,53 @@ pub fn close(tree: &mut LayoutNode, pane: &str) -> Result<Option<LayoutNode>, Op
     Ok(removed)
 }
 
+/// Take `terminals` out of the project's tree, with their names and agent
+/// runs. `true` when the project has no pane left (no tree).
+pub fn drop_terminals(project: &mut SharedProject, terminals: &[String]) -> bool {
+    for id in terminals {
+        let Some(tree) = project.layout.as_mut() else {
+            break;
+        };
+        if tree.find_pane_path(id).is_none() {
+            continue;
+        }
+        if let Some(slot) = tree.find_terminal_slot_id(id) {
+            project.managed_runs.remove(&slot);
+        }
+        project.terminal_names.remove(id);
+        if let Ok(None) = close(tree, id) {
+            project.layout = None;
+        }
+    }
+    project.layout.is_none()
+}
+
+/// Remove further leaves of a terminal the tree shows more than once (its
+/// name and agent run stay with the one left). `true` when one was removed.
+pub fn drop_duplicate_leaves(project: &mut SharedProject) -> bool {
+    let mut changed = false;
+    while let Some(tree) = project.layout.as_mut() {
+        let mut seen = std::collections::HashSet::new();
+        let Some(twice) = tree.collect_terminal_ids().into_iter().find(|id| !seen.insert(id.clone())) else {
+            break;
+        };
+        // `close` takes the first leaf with the id; another one stays. The
+        // removed leaf's agent run goes unless the kept one has its slot.
+        match close(tree, &twice) {
+            Ok(Some(removed)) => {
+                changed = true;
+                if let Some(slot) = removed.slot_id()
+                    && tree.find_path_by_slot_id(slot).is_none()
+                {
+                    project.managed_runs.remove(slot);
+                }
+            }
+            _ => break,
+        }
+    }
+    changed
+}
+
 /// Make the pane the shown tab of every stack above it.
 pub fn reveal(tree: &mut LayoutNode, pane: &str) -> Result<(), OpError> {
     let path = path_of(tree, pane)?;
@@ -658,15 +797,8 @@ pub fn place_worker(tree: &mut LayoutNode, root: Option<&str>, previous: Option<
         });
     match anchor {
         Some((pane, side)) => {
-            let reveal_path = tree.find_pane_path(&pane);
             // Beside the anchor's whole stack, not inside it.
-            let target = reveal_path
-                .as_ref()
-                .and_then(|path| {
-                    let (_, parent) = path.split_last()?;
-                    matches!(tree.get_at_path(parent), Some(LayoutNode::Tabs { .. })).then(|| parent.to_vec())
-                })
-                .or(reveal_path);
+            let target = tree.find_pane_path(&pane).map(|path| stack_or_pane(tree, &path));
             if let Some(path) = target
                 && let Some(node) = tree.get_at_path_mut(&path)
             {
@@ -884,6 +1016,65 @@ mod tests {
         let shown: Vec<_> = infos.iter().filter(|p| p.visible).map(|p| p.pane.as_str()).collect();
         assert_eq!(shown, vec!["c"]);
         assert!(matches!(tree, LayoutNode::Tabs { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn the_shown_tab_dragged_to_its_own_edge_leaves_the_stack() -> Result<(), OpError> {
+        // A stack of a and b beside c; b (shown) dragged to the right edge
+        // of its own pane.
+        let mut tree = LayoutNode::Split {
+            direction: SplitDirection::Vertical,
+            sizes: vec![50.0, 50.0],
+            children: vec![
+                LayoutNode::Tabs {
+                    children: vec![leaf("a"), leaf("b")],
+                    active_tab: 1,
+                },
+                leaf("c"),
+            ],
+        };
+        move_pane(&mut tree, "b", "b", Zone::Right)?;
+        let p = places(&tree);
+        assert_eq!(p.len(), 3);
+        // No stack is left; all three are shown, a | b | c.
+        assert!(p.iter().all(|x| x.5), "{p:?}");
+        let x_of = |id: &str| p.iter().find(|x| x.0 == id).map(|x| x.1).ok_or(OpError::new("t", "missing"));
+        assert!(x_of("a")? < x_of("b")? && x_of("b")? < x_of("c")?);
+        // Onto its own centre, or a pane in no stack: nothing moves.
+        let before = places(&tree);
+        assert_eq!(move_pane(&mut tree, "b", "b", Zone::Stack).map_err(|e| e.code), Err("invalid"));
+        assert_eq!(move_pane(&mut tree, "b", "b", Zone::Left).map_err(|e| e.code), Err("invalid"));
+        assert_eq!(places(&tree), before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_side_of_a_tab_splits_its_whole_stack() -> Result<(), OpError> {
+        // c dropped on the right of b, a tab of the stack a, b: c goes beside
+        // the stack, no tab holds a split.
+        let stack = || LayoutNode::Tabs {
+            children: vec![leaf("a"), leaf("b")],
+            active_tab: 1,
+        };
+        let mut tree = LayoutNode::Split {
+            direction: SplitDirection::Horizontal,
+            sizes: vec![50.0, 50.0],
+            children: vec![stack(), leaf("c")],
+        };
+        move_pane(&mut tree, "c", "b", Zone::Right)?;
+        let LayoutNode::Split { direction, children, .. } = &tree else {
+            return Err(OpError::new("t", format!("expected a split, got {tree:?}")));
+        };
+        assert_eq!(*direction, SplitDirection::Vertical);
+        assert!(matches!(children.as_slice(), [LayoutNode::Tabs { children, .. }, _] if children.len() == 2));
+        // A split of a tab: beside the stack too.
+        let mut tree = stack();
+        split(&mut tree, "a", Side::Down, leaf("d"), None)?;
+        let LayoutNode::Split { children, .. } = &tree else {
+            return Err(OpError::new("t", format!("expected a split, got {tree:?}")));
+        };
+        assert!(matches!(children.as_slice(), [LayoutNode::Tabs { .. }, LayoutNode::Terminal { .. }]));
         Ok(())
     }
 

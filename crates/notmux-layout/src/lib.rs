@@ -1191,10 +1191,21 @@ impl LayoutNode {
         }
     }
 
+    /// The leaves of this tree, in order, moved into `out`.
+    fn into_leaves(self, out: &mut Vec<LayoutNode>) {
+        match self {
+            LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
+                children.into_iter().for_each(|child| child.into_leaves(out));
+            }
+            leaf => out.push(leaf),
+        }
+    }
+
     /// Normalize the layout tree in-place:
     /// - Flatten nested splits with the same direction (merging sizes proportionally)
     /// - Unwrap splits/tabs with a single child
     /// - Remove empty containers
+    /// - A tab holds one pane: nested tabs and splits in tabs become tabs
     pub fn normalize(&mut self) {
         match self {
             LayoutNode::Terminal { .. } | LayoutNode::Editor { .. } | LayoutNode::Browser { .. } | LayoutNode::Board { .. } => return,
@@ -1243,11 +1254,16 @@ impl LayoutNode {
         // (the recursion above already flattened deeper levels, so one pass
         // suffices). This also repairs nested groups in persisted layouts —
         // normalize runs on load.
+        // A tab holds one pane: a split inside a Tabs (a tab with panes side
+        // by side, no close button, a strip in a strip) is repaired the same
+        // way, each of its panes becoming a tab of its own.
         if let LayoutNode::Tabs {
             children,
             active_tab,
         } = self
-            && children.iter().any(|c| matches!(c, LayoutNode::Tabs { .. }))
+            && children
+                .iter()
+                .any(|c| matches!(c, LayoutNode::Tabs { .. } | LayoutNode::Split { .. }))
         {
             let old_active = *active_tab;
             let mut new_children = Vec::new();
@@ -1263,6 +1279,12 @@ impl LayoutNode {
                                 + inner_active.min(inner.len().saturating_sub(1));
                         }
                         new_children.extend(inner);
+                    }
+                    split @ LayoutNode::Split { .. } => {
+                        if i == old_active {
+                            new_active = new_children.len();
+                        }
+                        split.into_leaves(&mut new_children);
                     }
                     other => {
                         if i == old_active {
@@ -1960,6 +1982,37 @@ mod tests {
             }
             other => panic!("expected flat tabs, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn normalize_turns_a_split_in_a_tab_into_tabs() {
+        // Tabs[t1, Split[t2, Split[t3, t4]]] with the split shown: four tabs,
+        // the split's first pane shown.
+        let mut node = LayoutNode::Tabs {
+            children: vec![
+                terminal("t1"),
+                LayoutNode::Split {
+                    direction: SplitDirection::Vertical,
+                    sizes: vec![50.0, 50.0],
+                    children: vec![
+                        terminal("t2"),
+                        LayoutNode::Split {
+                            direction: SplitDirection::Horizontal,
+                            sizes: vec![50.0, 50.0],
+                            children: vec![terminal("t3"), terminal("t4")],
+                        },
+                    ],
+                },
+            ],
+            active_tab: 1,
+        };
+        node.normalize();
+        let LayoutNode::Tabs { children, active_tab } = &node else {
+            panic!("expected flat tabs, got {node:?}");
+        };
+        let ids: Vec<Option<&str>> = children.iter().map(|c| c.terminal_id()).collect();
+        assert_eq!(ids, vec![Some("t1"), Some("t2"), Some("t3"), Some("t4")]);
+        assert_eq!(*active_tab, 1);
     }
 
     #[test]

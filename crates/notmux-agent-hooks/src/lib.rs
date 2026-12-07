@@ -5,6 +5,8 @@
 
 mod config;
 #[cfg(test)]
+mod integration_tests;
+#[cfg(test)]
 mod notagent_install_tests;
 #[cfg(test)]
 mod tests;
@@ -20,10 +22,162 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+thread_local! {
+    /// Set while [`integrations`] tries an installer: its writes are noted
+    /// (whether the file it would replace held our hooks), not made.
+    static TRIAL: std::cell::RefCell<Option<Vec<bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn in_trial() -> bool {
+    TRIAL.with(|trial| trial.borrow().is_some())
+}
+
+/// A write a trial would make: `old` is the file's present content.
+fn note_write(old: Option<&[u8]>) {
+    let ours = old.is_some_and(|old| old.windows(b"notmux".len()).any(|w| w == b"notmux"));
+    TRIAL.with(|trial| {
+        if let Some(writes) = trial.borrow_mut().as_mut() {
+            writes.push(ours);
+        }
+    });
+}
+
+/// `std::fs::write`, noted instead during a trial (only when it changes
+/// the file).
+fn write_file(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    if !in_trial() {
+        return std::fs::write(path, contents);
+    }
+    let old = std::fs::read(path).ok();
+    if old.as_deref() != Some(contents.as_ref()) {
+        note_write(old.as_deref());
+    }
+    Ok(())
+}
+
+/// `std::fs::create_dir_all`, skipped during a trial.
+fn create_dir_all(path: &std::path::Path) -> std::io::Result<()> {
+    if in_trial() { Ok(()) } else { std::fs::create_dir_all(path) }
+}
+
+/// How far an agent's hooks are in place (herdr's integration states).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegrationState {
+    /// Installed as this notmux would install them.
+    Current,
+    /// Ours, from another notmux (other bodies or binary path).
+    Outdated,
+    NotInstalled,
+}
+
+/// An agent notmux can install hooks for (herdr's `NamedIntegrationInfo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Integration {
+    pub label: &'static str,
+    /// The agent is set up here (its config directory exists): its
+    /// installer only runs then.
+    pub available: bool,
+    pub state: IntegrationState,
+}
+
+impl Integration {
+    /// herdr's `integration_needs_install`.
+    pub fn needs_install(&self) -> bool {
+        self.state == IntegrationState::Outdated
+            || self.available && self.state == IntegrationState::NotInstalled
+    }
+}
+
+struct Target {
+    label: &'static str,
+    set_up: fn() -> bool,
+    install: fn() -> Result<(), String>,
+}
+
+fn dir_exists(dir: Option<PathBuf>) -> bool {
+    dir.is_some_and(|dir| dir.exists())
+}
+
+/// The agents, in the app's install order (herdr's labels).
+const TARGETS: [Target; 9] = [
+    Target {
+        label: "claude",
+        set_up: || dir_exists(claude_settings_path().ok().and_then(|p| p.parent().map(PathBuf::from))),
+        install: install_claude,
+    },
+    Target { label: "codex", set_up: || dir_exists(codex_config_dir().ok()), install: install_codex },
+    Target {
+        label: "notagent",
+        set_up: || NOTAGENT.agent_dir().is_some_and(|d| d.exists() || d.parent().is_some_and(|p| p.exists())),
+        install: install_notagent,
+    },
+    Target {
+        label: "notagent-lite",
+        set_up: || NOTAGENT_LITE.agent_dir().is_some_and(|d| d.exists() || d.parent().is_some_and(|p| p.exists())),
+        install: install_notagent_lite,
+    },
+    Target { label: "opencode", set_up: || dir_exists(opencode_config_dir()), install: install_opencode },
+    Target { label: "pi", set_up: || dir_exists(pi_agent_dir()), install: install_pi },
+    Target {
+        label: "antigravity",
+        set_up: || dir_exists(home_dir().map(|h| h.join(".gemini"))),
+        install: install_antigravity,
+    },
+    Target { label: "cursor", set_up: || dir_exists(home_dir().map(|h| h.join(".cursor"))), install: install_cursor },
+    Target { label: "kimi", set_up: || dir_exists(kimi_config_dir()), install: install_kimi },
+];
+
+/// The state of a trial: no write is current, a write over our hooks is
+/// outdated, any other write (or a failure) is not installed.
+fn trial_state(result: Result<(), String>, writes: &[bool]) -> IntegrationState {
+    match result {
+        Ok(()) if writes.is_empty() => IntegrationState::Current,
+        Ok(()) if writes.iter().any(|ours| *ours) => IntegrationState::Outdated,
+        _ => IntegrationState::NotInstalled,
+    }
+}
+
+/// Run `install` as a trial that writes nothing.
+fn trial(install: impl FnOnce() -> Result<(), String>) -> IntegrationState {
+    TRIAL.with(|trial| *trial.borrow_mut() = Some(Vec::new()));
+    let result = install();
+    let writes = TRIAL.with(|trial| trial.borrow_mut().take()).unwrap_or_default();
+    trial_state(result, &writes)
+}
+
+/// Every agent and how far its hooks are in place: its installer runs as a
+/// trial that writes nothing.
+pub fn integrations() -> Vec<Integration> {
+    TARGETS
+        .iter()
+        .map(|target| {
+            let available = (target.set_up)();
+            let state = if available {
+                trial(target.install)
+            } else {
+                IntegrationState::NotInstalled
+            };
+            Integration { label: target.label, available, state }
+        })
+        .collect()
+}
+
+/// Install the hooks of the agent `label` (one of [`integrations`]).
+pub fn install_integration(label: &str) -> Result<(), String> {
+    match TARGETS.iter().find(|target| target.label == label) {
+        Some(target) => (target.install)(),
+        None => Err(format!("no integration {label}")),
+    }
+}
+
 /// Resolve the notmux CLI binary path: the `notmux` beside the running
 /// executable, so the installed app and dev builds both work.
+/// Symlinks resolved (macOS's `current_exe` keeps a link such as
+/// `~/.local/bin/notmux`): the app and a CLI started through the link write
+/// the same path, and neither sees the other's hooks as outdated.
 fn notmux_binary() -> String {
-    notmux_core::process::notmux_binary().to_string_lossy().to_string()
+    let binary = notmux_core::process::notmux_binary();
+    std::fs::canonicalize(&binary).unwrap_or(binary).to_string_lossy().to_string()
 }
 
 const MARKER_BEGIN: &str = "# >>> notmux hooks >>>";
@@ -405,7 +559,7 @@ fn write_notagent_hooks(hooks_path: &PathBuf, doc: NotagentHooksDoc) -> Result<(
         }
         None => serde_json::Value::Array(doc.entries),
     };
-    std::fs::write(hooks_path, serde_json::to_string_pretty(&value).unwrap())
+    write_file(hooks_path, serde_json::to_string_pretty(&value).unwrap())
         .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))
 }
 
@@ -462,7 +616,7 @@ pub fn install_notagent_lite_at(agent_dir: &std::path::Path, exe: &str) -> Resul
 }
 
 fn install_flavor_at(flavor: &NotagentFlavor, agent_dir: &std::path::Path, exe: &str) -> Result<(), String> {
-    std::fs::create_dir_all(agent_dir)
+    create_dir_all(agent_dir)
         .map_err(|e| format!("Failed to create {}: {e}", agent_dir.display()))?;
 
     let label = flavor.label;
@@ -721,7 +875,7 @@ pub fn install_kimi() -> Result<(), String> {
         updated.push('\n');
     }
     updated.push_str(&block);
-    std::fs::write(&config_path, updated)
+    write_file(&config_path, updated)
         .map_err(|e| format!("Failed to write {}: {e}", config_path.display()))?;
     log::info!("Installed Kimi Code hooks -> {}", config_path.display());
     Ok(())
@@ -850,7 +1004,7 @@ export default NotmuxBridge;
     );
 
     let plugins_dir = config_dir.join("plugins");
-    std::fs::create_dir_all(&plugins_dir)
+    create_dir_all(&plugins_dir)
         .map_err(|e| format!("Failed to create {}: {e}", plugins_dir.display()))?;
     let plugin_path = plugins_dir.join("notmux-session.js");
     // Never overwrite a foreign file at our path.
@@ -862,7 +1016,7 @@ export default NotmuxBridge;
             plugin_path.display()
         ));
     }
-    std::fs::write(&plugin_path, plugin)
+    write_file(&plugin_path, plugin)
         .map_err(|e| format!("Failed to write {}: {e}", plugin_path.display()))?;
     log::info!("Installed OpenCode plugin -> {}", plugin_path.display());
     Ok(())
@@ -978,7 +1132,7 @@ export default function notmuxPiBridge(pi: any) {{
     );
 
     let extensions_dir = agent_dir.join("extensions");
-    std::fs::create_dir_all(&extensions_dir)
+    create_dir_all(&extensions_dir)
         .map_err(|e| format!("Failed to create {}: {e}", extensions_dir.display()))?;
     let extension_path = extensions_dir.join("notmux-session.ts");
     // Never overwrite a foreign file at our path.
@@ -990,7 +1144,7 @@ export default function notmuxPiBridge(pi: any) {{
             extension_path.display()
         ));
     }
-    std::fs::write(&extension_path, extension)
+    write_file(&extension_path, extension)
         .map_err(|e| format!("Failed to write {}: {e}", extension_path.display()))?;
     log::info!("Installed Pi extension -> {}", extension_path.display());
     Ok(())
@@ -1061,7 +1215,7 @@ pub fn install_cursor() -> Result<(), String> {
     hooks_obj.insert("stop".to_string(), entry(&stop_cmd));
     hooks_obj.insert("beforeShellExecution".to_string(), entry(&approval_cmd));
 
-    std::fs::write(&hooks_path, serde_json::to_string_pretty(&doc).unwrap())
+    write_file(&hooks_path, serde_json::to_string_pretty(&doc).unwrap())
         .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))?;
     log::info!("Installed Cursor hooks -> {}", hooks_path.display());
     Ok(())
@@ -1117,7 +1271,7 @@ pub fn install_antigravity() -> Result<(), String> {
         return Ok(());
     }
     let config_dir = antigravity_config_dir().ok_or("HOME not set")?;
-    std::fs::create_dir_all(&config_dir)
+    create_dir_all(&config_dir)
         .map_err(|e| format!("Failed to create {}: {e}", config_dir.display()))?;
 
     let exe = notmux_binary();
@@ -1182,7 +1336,7 @@ pub fn install_antigravity() -> Result<(), String> {
     doc.as_object_mut()
         .ok_or("hooks.json is not an object")?
         .insert("notmux".to_string(), group);
-    std::fs::write(&hooks_path, serde_json::to_string_pretty(&doc).unwrap())
+    write_file(&hooks_path, serde_json::to_string_pretty(&doc).unwrap())
         .map_err(|e| format!("Failed to write {}: {e}", hooks_path.display()))?;
     log::info!("Installed Antigravity hooks -> {}", hooks_path.display());
     Ok(())

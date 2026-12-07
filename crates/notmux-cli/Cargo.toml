@@ -19,6 +19,7 @@ path = "src/main.rs"
 notmux-core = { path = "../notmux-core", features = ["client"] }
 notmux-terminal = { path = "../notmux-terminal" }
 notmux-layout = { path = "../notmux-layout" }
+notmux-state = { path = "../notmux-state" }
 notmux-config = { path = "../notmux-config" }
 notmux-agent-hooks = { path = "../notmux-agent-hooks" }
 notmux-orchestration = { path = "../notmux-orchestration" }

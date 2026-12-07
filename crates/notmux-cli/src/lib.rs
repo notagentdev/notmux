@@ -49,7 +49,7 @@ pub fn run_args(args: &[String]) -> i32 {
         }
         "services" => commands::cli_services(rest),
         "service" => commands::cli_service(rest),
-        "projects" => terminal_commands::cli_projects(rest),
+        "projects" => project_commands::cli_projects(rest),
         "project" => project_commands::cli_project(rest),
         "worktree" => project_commands::cli_worktree(rest),
         "machine" => machine_commands::cli_machine(rest),
@@ -64,7 +64,7 @@ pub fn run_args(args: &[String]) -> i32 {
         "wait" => terminal_commands::cli_wait(rest),
         "wait-output" => terminal_commands::cli_wait_output(rest),
         "agent-explain" => commands::cli_agent_explain(rest),
-        "add-project" => terminal_commands::cli_add_project(rest),
+        "add-project" => project_commands::cli_add_project(rest),
         // notherdr's `events --follow --json`: the agents' events, one JSON
         // line each; without `--json` the app's event log as before.
         "events" if rest.iter().any(|a| a == "--json") && rest.iter().any(|a| a == "--follow" || a == "-f") => {
@@ -110,7 +110,7 @@ fn print_help() {
     eprintln!("  state                              Print workspace state (JSON)");
     eprintln!("  action <json>                      Execute a raw action (JSON ActionRequest)");
     eprintln!("  projects [--json]                  List projects (id, name, path; * = focused)");
-    eprintln!("  project <command> …                The app's projects (list, get, add, focus, rename, delete);");
+    eprintln!("  project <command> …                NotMux's projects (list, get, add, focus, rename, delete);");
     eprintln!("                                     see `notmux project help`");
     eprintln!("  worktree <command> …               A project's git worktrees (list, create, close [--merge]);");
     eprintln!("                                     see `notmux worktree help`");

@@ -26,6 +26,7 @@ use super::state::{SavedState, SavedTerminal, StateFiles};
 use super::transport::{Listener, Stream, tokens_match};
 use crate::agent_detect::{self, ScreenSnapshot};
 use crate::terminal::{Terminal, TerminalSize, TerminalTransport};
+use notmux_core::agent_state::AgentState;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, PtySize};
@@ -138,6 +139,12 @@ impl ServerContext {
 
     pub fn list(&self) -> Vec<TerminalInfo> {
         self.host().map(|host| list_terminals(&host)).unwrap_or_default()
+    }
+
+    /// Whether the terminal exists and its program runs.
+    pub fn is_live(&self, terminal_id: &str) -> bool {
+        self.host()
+            .is_ok_and(|host| host.state.lock().terminals.get(terminal_id).is_some_and(Entry::is_live))
     }
 
     /// The visible screen as text; `None` for an unknown terminal.
@@ -349,11 +356,12 @@ struct Entry {
     surface_dirty: bool,
     /// Kitty graphics the program placed.
     graphics: crate::kitty_graphics::Graphics,
-    /// The state the agent's hooks reported (`SetAgentState`).
-    reported_agent_state: Option<String>,
-    /// The agent kind and the state last read off the screen; a rule that
-    /// says to keep the state (herdr's `skip_state_update`) keeps this one.
-    screen_agent_state: Option<(String, String)>,
+    /// The agent's state from its hooks, the screen and the clients
+    /// (`SetAgentState`), as every client shows it.
+    lifecycle: super::lifecycle::Lifecycle,
+    /// The agent kind whose screen evidence (OSC progress) is in the
+    /// emulator; another agent's start clears it.
+    screen_kind: Option<String>,
     /// The agent kind the last listing found in front. A hook may report
     /// before the agent is seen (it starts right then); only an agent seen
     /// and gone ends what its hooks reported.
@@ -408,8 +416,8 @@ impl Entry {
             surface_revision: 0,
             surface_dirty: false,
             graphics: crate::kitty_graphics::Graphics::default(),
-            reported_agent_state: None,
-            screen_agent_state: None,
+            lifecycle: super::lifecycle::Lifecycle::default(),
+            screen_kind: None,
             listed_agent: None,
             needs_redraw: HashSet::new(),
             sizes: HashMap::new(),
@@ -942,6 +950,18 @@ impl Host {
 /// Run the server in the current process until it is stopped, idle, or
 /// has handed its terminals to a newer server.
 pub fn run(options: HostOptions) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let marked = super::fds::cloexec_inherited();
+        if marked > 0 {
+            log::info!("server: {marked} inherited descriptors marked close-on-exec");
+        }
+        match super::fds::raise_nofile_limit() {
+            Ok(Some((previous, target))) => log::info!("server: descriptor limit raised from {previous} to {target}"),
+            Ok(None) => {}
+            Err(e) => log::warn!("server: cannot raise the descriptor limit: {e}"),
+        }
+    }
     let dir = options
         .socket
         .parent()
@@ -1641,14 +1661,20 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
             };
             reply(host, client, request, reply_message);
         }
+        // A hook's report, or a client's word that the user looked at the
+        // pane or interrupted the agent there.
         ClientMessage::SetAgentState { terminal_id, state } => {
-            let known = ["working", "blocked", "idle", "done", "unknown"];
-            if !known.contains(&state.as_str()) {
-                log::warn!("server: unknown agent state {state:?} for {terminal_id}");
+            let mut guard = host.state.lock();
+            let Some(entry) = guard.terminals.get_mut(&terminal_id) else {
                 return;
-            }
-            if let Some(entry) = host.state.lock().terminals.get_mut(&terminal_id) {
-                entry.reported_agent_state = (state != "unknown").then_some(state);
+            };
+            match state.as_str() {
+                super::lifecycle::SEEN => entry.lifecycle.seen(),
+                super::lifecycle::INTERRUPT => entry.lifecycle.interrupt(),
+                other => match notmux_core::agent_state::AgentState::parse(other) {
+                    Some(reported) => entry.lifecycle.report(reported),
+                    None => log::warn!("server: unknown agent state {state:?} for {terminal_id}"),
+                },
             }
         }
         ClientMessage::CellSize { width, height } => {
@@ -1773,7 +1799,13 @@ fn handle_message(host: &Arc<Host>, client: u64, message: ClientMessage) {
             reply(host, client, request, Reply::Layout { value });
         }
         ClientMessage::Resources { request } => {
-            let usage = crate::resources::cached_usage();
+            #[allow(unused_mut)]
+            let mut usage = crate::resources::cached_usage();
+            #[cfg(unix)]
+            {
+                usage.server_descriptors = super::fds::open_count();
+                usage.server_descriptor_limit = super::fds::soft_limit();
+            }
             reply(host, client, request, Reply::Resources { usage });
         }
         ClientMessage::SetMetadata {
@@ -1999,6 +2031,8 @@ fn kill(host: &Host, terminal_id: &str, by: Option<u64>) {
 
 /// The listing with foreground programs and agent states.
 fn list_terminals(host: &Host) -> Vec<TerminalInfo> {
+    #[cfg(unix)]
+    super::fds::warn_near_limit();
     let (mut terminals, leaders): (Vec<TerminalInfo>, Vec<(usize, u32)>) = {
         let state = host.state.lock();
         let mut entries: Vec<(&String, &Entry)> = state.terminals.iter().collect();
@@ -2061,8 +2095,8 @@ fn list_terminals(host: &Host) -> Vec<TerminalInfo> {
             if let Some(entry) = state.terminals.get_mut(&info.terminal_id)
                 && entry.listed_agent.take().is_some()
             {
-                entry.reported_agent_state = None;
-                if entry.screen_agent_state.take().is_some() {
+                entry.lifecycle.ended();
+                if entry.screen_kind.take().is_some() {
                     entry.screen.clear_osc_progress();
                 }
             }
@@ -2078,41 +2112,31 @@ fn list_terminals(host: &Host) -> Vec<TerminalInfo> {
     terminals
 }
 
-/// An agent's state, as herdr decides it: what its hooks reported for the
-/// agents whose hooks own the lifecycle (pi, kimi, opencode, notagent, …),
-/// else read off the screen with the agent's manifest, else what its hooks
-/// reported.
+/// An agent's state (`lifecycle`: hooks first, the screen fills the gaps),
+/// the screen read with the agent's manifest where it may still decide.
 fn agent_state(entry: &mut Entry, kind: &str) -> Option<String> {
-    if agent_detect::hooks_own_lifecycle(kind) && entry.reported_agent_state.is_some() {
-        return entry.reported_agent_state.clone();
-    }
-    if !agent_detect::known_kinds().contains(&kind) {
-        return entry.reported_agent_state.clone();
-    }
-    if entry.screen_agent_state.as_ref().is_some_and(|(k, _)| k != kind) {
+    if entry.screen_kind.as_deref().is_some_and(|k| k != kind) {
         // Another agent took the terminal: the old progress is not its own.
-        entry.screen_agent_state = None;
         entry.screen.clear_osc_progress();
     }
-    let lines = entry.screen.screen_text_lines();
-    let title = entry.screen.title();
-    let progress = entry.screen.osc_progress();
-    let detection = agent_detect::detect(
-        kind,
-        ScreenSnapshot {
-            lines: &lines,
-            title: title.as_deref(),
-            progress: Some(&progress),
-        },
-    )?;
-    if detection.skip_state_update
-        && let Some((_, previous)) = &entry.screen_agent_state
-    {
-        return Some(previous.clone());
-    }
-    let state = detection.state.as_str().to_string();
-    entry.screen_agent_state = Some((kind.to_string(), state.clone()));
-    Some(state)
+    entry.screen_kind = Some(kind.to_string());
+    let detection = (!entry.lifecycle.reported() || entry.lifecycle.shown() == Some(AgentState::Blocked))
+        .then(|| {
+            let lines = entry.screen.screen_text_lines();
+            let title = entry.screen.title();
+            let progress = entry.screen.osc_progress();
+            agent_detect::detect(
+                kind,
+                ScreenSnapshot {
+                    lines: &lines,
+                    title: title.as_deref(),
+                    progress: Some(&progress),
+                },
+            )
+        })
+        .flatten();
+    entry.lifecycle.screen(detection.as_ref());
+    entry.lifecycle.shown().map(|state| state.as_str().to_string())
 }
 
 /// The client that asked for a terminal to start.
@@ -2146,10 +2170,11 @@ fn spawn(
     if host.upgrading.load(Ordering::SeqCst) {
         anyhow::bail!("the server is upgrading; try again in a moment");
     }
-    let command = match spec {
+    let mut command = match spec {
         SpawnSpec::Exact { command } => command.into_builder(),
         SpawnSpec::Shell { cwd, argv, env } => build_shell_command(cwd, argv, env),
     };
+    with_config_dir(&mut command);
     let argv: Vec<String> = command
         .get_argv()
         .iter()
@@ -2662,6 +2687,16 @@ pub fn scrub_environment(env: &[(String, String)]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The server's config directory for a terminal that names none: agent
+/// hooks in it record their sessions where this server looks for them when
+/// it restores the terminal (panes drop the client's `NOTMUX_*`).
+fn with_config_dir(command: &mut CommandBuilder) {
+    let set = command.get_env("NOTMUX_CONFIG_DIR").is_some_and(|d| !d.is_empty());
+    if !set && let Some(dir) = std::env::var_os("NOTMUX_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        command.env("NOTMUX_CONFIG_DIR", dir);
+    }
 }
 
 fn build_shell_command(
@@ -3449,6 +3484,22 @@ mod tests {
     /// shutdown: the next start has the terminals, layouts and output, and
     /// restarting a terminal resumes its agent from the server, once per
     /// session, never an agent exited on purpose.
+    /// Hooks in a pane write the agent sessions where the server reads
+    /// them: the pane gets the server's config directory unless its command
+    /// names one.
+    #[test]
+    fn terminals_get_the_servers_config_directory() {
+        let _env = crate::test_env_lock();
+        let _config = ConfigDir::set(Path::new("/server/config"));
+        let mut plain = CommandBuilder::new("/bin/sh");
+        with_config_dir(&mut plain);
+        assert_eq!(plain.get_env("NOTMUX_CONFIG_DIR"), Some(std::ffi::OsStr::new("/server/config")));
+        let mut own = CommandBuilder::new("/bin/sh");
+        own.env("NOTMUX_CONFIG_DIR", "/own");
+        with_config_dir(&mut own);
+        assert_eq!(own.get_env("NOTMUX_CONFIG_DIR"), Some(std::ffi::OsStr::new("/own")));
+    }
+
     #[test]
     fn a_stop_keeps_the_state_and_the_next_start_resumes_agents() -> Result<()> {
         let _env = crate::test_env_lock();

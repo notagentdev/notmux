@@ -13,8 +13,11 @@
 
 pub mod client;
 #[cfg(unix)]
+pub mod fds;
+#[cfg(unix)]
 pub mod handoff;
 pub mod host;
+pub mod lifecycle;
 pub mod protocol;
 pub mod pty;
 pub mod shown;

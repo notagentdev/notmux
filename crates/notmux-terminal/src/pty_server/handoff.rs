@@ -143,7 +143,10 @@ fn recv_fd(stream: &UnixStream) -> io::Result<OwnedFd> {
         if fd < 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid descriptor"));
         }
-        Ok(OwnedFd::from_raw_fd(fd))
+        let fd = OwnedFd::from_raw_fd(fd);
+        // macOS has no MSG_CMSG_CLOEXEC: mark it afterwards.
+        super::fds::set_cloexec(fd.as_raw_fd())?;
+        Ok(fd)
     }
 }
 

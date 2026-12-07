@@ -28,6 +28,13 @@ pub struct ResourceUsage {
     pub disk_used_bytes: Option<u64>,
     #[serde(default)]
     pub disk_total_bytes: Option<u64>,
+    /// The session server's open descriptors and their limit (only in the
+    /// server's answer): at the limit it can start nothing and accept no
+    /// client.
+    #[serde(default)]
+    pub server_descriptors: Option<u64>,
+    #[serde(default)]
+    pub server_descriptor_limit: Option<u64>,
 }
 
 /// Uses sysinfo's native implementations: no subprocesses, no process,
@@ -72,6 +79,7 @@ impl ResourceSampler {
             disk_used_bytes: disk
                 .map(|disk| disk.total_space().saturating_sub(disk.available_space())),
             disk_total_bytes: disk.map(|disk| disk.total_space()),
+            ..ResourceUsage::default()
         }
     }
 }
@@ -164,6 +172,7 @@ mod tests {
             memory_total_bytes: Some(32 * gib),
             disk_used_bytes: Some(240 * gib),
             disk_total_bytes: Some(512 * gib),
+            ..ResourceUsage::default()
         });
         assert_eq!(full, "CPU 12% | RAM 8.0/32.0 GiB | SSD 240.0/512.0 GiB");
         assert_eq!(compact, "CPU 12% | RAM 25% | SSD 47%");
@@ -178,6 +187,7 @@ mod tests {
             memory_total_bytes: Some(0),
             disk_used_bytes: Some(20),
             disk_total_bytes: Some(10),
+            ..ResourceUsage::default()
         };
         assert_eq!(format_usage(&usage).0, UNAVAILABLE);
     }

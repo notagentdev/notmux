@@ -4,7 +4,11 @@
 //! tui` and the orchestrator (`notmux pane …`) send operations
 //! (`notmux_layout::shared`). Every change reaches every client as a
 //! `layout_changed` event. Saved in `<config dir>/orchestration/layouts.json`,
-//! so the arrangement survives server restarts with the terminals.
+//! so the arrangement survives server restarts with the terminals. The
+//! project list every client shows (`notmux_state::registry`) lives here
+//! too ([`registry`]), so a project and its tree change together.
+
+mod registry;
 
 use notmux_layout::LayoutNode;
 use notmux_layout::shared::{
@@ -37,6 +41,22 @@ struct State {
     /// The panes whose right clicks go to their program.
     #[serde(default)]
     right_click: BTreeSet<String>,
+    /// Every project the store ever kept: an app project it removed is not
+    /// started again from the app's saved tree ([`LayoutStore::seed`]).
+    #[serde(default)]
+    known: BTreeSet<String>,
+    /// The projects and folders every client shows.
+    #[serde(default)]
+    registry: notmux_state::registry::Registry,
+    /// The registry holds the app's projects: taken from its saved
+    /// workspace once, at the first start of a server that keeps them.
+    #[serde(default)]
+    registry_ready: bool,
+    /// Per project whose last commit only took its list entry's new name
+    /// or directory: the revision before it. A client's tree pushed on that
+    /// revision is not stale (its name came with the list).
+    #[serde(skip)]
+    name_only: BTreeMap<String, u64>,
 }
 
 impl State {
@@ -72,9 +92,23 @@ pub struct WorkerPane<'a> {
     pub at: Option<(&'a str, Zone)>,
 }
 
+/// Tells whether a terminal runs (the server's; unset in tests).
+type Liveness = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The home directory, where a terminal without one starts.
+fn home_dir() -> Option<String> {
+    std::env::var("HOME").ok().filter(|h| !h.is_empty())
+}
+
+/// Runs for a project the store made for a new pane (the app's
+/// on_project_open hook; unset in tests).
+type NewProjectHook = Box<dyn Fn(&notmux_state::registry::ProjectRecord) + Send + Sync>;
+
 pub struct LayoutStore {
     state: Mutex<State>,
     file: Option<PathBuf>,
+    live: std::sync::OnceLock<Liveness>,
+    on_new_project: std::sync::OnceLock<NewProjectHook>,
 }
 
 impl LayoutStore {
@@ -91,10 +125,43 @@ impl LayoutStore {
                 }
             })
             .unwrap_or_default();
-        Self {
+        let mut state = state;
+        let ids: Vec<String> = state.projects.keys().cloned().collect();
+        state.known.extend(ids);
+        // Trees saved before a tab held one pane (splits in tabs) are
+        // repaired as the app repairs them on load.
+        for project in state.projects.values_mut() {
+            if let Some(tree) = project.layout.as_mut() {
+                tree.normalize();
+            }
+        }
+        let repaired = repair_duplicates(&mut state);
+        if repaired {
+            clean_gone_panes(&mut state);
+        }
+        let store = Self {
             state: Mutex::new(state),
             file,
+            live: std::sync::OnceLock::new(),
+            on_new_project: std::sync::OnceLock::new(),
+        };
+        if repaired {
+            log::info!("layouts: terminals shown by several projects now belong to one each");
+            store.save(&store.lock());
         }
+        store
+    }
+
+    /// How the store learns whether a terminal runs (`Adopt` takes only a
+    /// running one).
+    pub fn set_liveness(&self, live: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.live.set(Box::new(live));
+    }
+
+    /// What runs for a project the store makes for a new pane (the server:
+    /// the app's on_project_open hook).
+    pub fn set_new_project_hook(&self, hook: impl Fn(&notmux_state::registry::ProjectRecord) + Send + Sync + 'static) {
+        let _ = self.on_new_project.set(Box::new(hook));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -127,22 +194,95 @@ impl LayoutStore {
     }
 
     /// Store a changed project under a new revision and tell every client.
+    /// A terminal belongs to one project: the other projects showing one of
+    /// its terminals let it go.
     fn commit(&self, state: &mut State, context: &ServerContext, mut project: SharedProject) -> u64 {
+        // A terminal has one pane, too.
+        shared::drop_duplicate_leaves(&mut project);
+        state.name_only.remove(&project.id);
         state.revision += 1;
         project.revision = state.revision;
+        let revision = state.revision;
+        let id = project.id.clone();
+        let terminals = project.layout.as_ref().map(LayoutNode::collect_terminal_ids).unwrap_or_default();
         let event = LayoutEvent::LayoutChanged {
             project: project.clone(),
         };
-        state.projects.insert(project.id.clone(), project);
+        state.known.insert(id.clone());
+        state.projects.insert(id.clone(), project);
         self.save(state);
         Self::send(context, &event);
+        self.release_elsewhere(state, context, &id, &terminals);
         self.forget_gone_panes(state, context);
-        state.revision
+        revision
+    }
+
+    /// Take `terminals` out of every project but `keep`. A project left
+    /// without panes: an app project stays without a tree, a project of its
+    /// own goes.
+    fn release_elsewhere(&self, state: &mut State, context: &ServerContext, keep: &str, terminals: &[String]) {
+        if terminals.is_empty() {
+            return;
+        }
+        let others: Vec<String> = state
+            .projects
+            .iter()
+            .filter(|(id, p)| {
+                id.as_str() != keep
+                    && p.layout
+                        .as_ref()
+                        .is_some_and(|tree| terminals.iter().any(|t| tree.find_pane_path(t).is_some()))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in others {
+            let Some(mut project) = state.projects.get(&id).cloned() else {
+                continue;
+            };
+            let empty = shared::drop_terminals(&mut project, terminals);
+            if empty && shared::is_own_project(&id) {
+                self.remove_project(state, context, &id);
+            } else {
+                self.commit(state, context, project);
+            }
+        }
+    }
+
+    /// Drop a project and tell every client.
+    fn remove_project(&self, state: &mut State, context: &ServerContext, project_id: &str) {
+        if state.projects.remove(project_id).is_none() {
+            return;
+        }
+        if state.focus.as_ref().is_some_and(|f| f.project_id == project_id) {
+            state.focus = None;
+        }
+        self.save(state);
+        Self::send(
+            context,
+            &LayoutEvent::LayoutRemoved {
+                project_id: project_id.to_string(),
+            },
+        );
+        self.forget_gone_panes(state, context);
     }
 
     /// Drop the zoom and right-click settings of panes no tree shows any
-    /// more (closed, moved away by a client).
+    /// more (closed, moved away by a client), and a focus on such a pane
+    /// (the project stays focused, without a pane).
     fn forget_gone_panes(&self, state: &mut State, context: &ServerContext) {
+        let stale_focus = state
+            .focus
+            .as_ref()
+            .is_some_and(|f| f.pane.as_ref().is_some_and(|pane| !state.shows(&f.project_id, pane)));
+        if stale_focus {
+            if let Some(focus) = state.focus.as_mut() {
+                focus.pane = None;
+            }
+            self.save(state);
+            if let Some(focus) = state.focus.clone() {
+                Self::send(context, &LayoutEvent::LayoutFocus { focus, explicit: false });
+            }
+        }
         let gone_zooms: Vec<String> = state
             .zoomed
             .iter()
@@ -181,13 +321,22 @@ impl LayoutStore {
         }
     }
 
-    fn set_focus(&self, state: &mut State, context: &ServerContext, focus: SharedFocus) {
-        if state.focus.as_ref() == Some(&focus) {
+    /// Move the shared focus. `explicit`: someone asked for it to be shown
+    /// (see [`LayoutEvent::LayoutFocus`]); it is announced even when the
+    /// focus was there already, since a client may show something else.
+    fn set_focus(&self, state: &mut State, context: &ServerContext, focus: SharedFocus, explicit: bool) {
+        if state.focus.as_ref() == Some(&focus) && !explicit {
             return;
         }
         state.focus = Some(focus.clone());
         self.save(state);
-        Self::send(context, &LayoutEvent::LayoutFocus { focus: focus.clone() });
+        Self::send(
+            context,
+            &LayoutEvent::LayoutFocus {
+                focus: focus.clone(),
+                explicit,
+            },
+        );
         // A zoomed project shows its focused pane (the TUI's zoom): the zoom
         // follows the focus.
         if let Some(pane) = focus.pane
@@ -237,6 +386,7 @@ impl LayoutStore {
                     project_id: project.to_string(),
                     pane: Some(pane.to_string()),
                 },
+                false,
             );
         }
         Ok(on)
@@ -291,6 +441,17 @@ impl LayoutStore {
     /// hears it.
     pub fn set_order(&self, context: &ServerContext, order: Vec<String>) {
         let mut state = self.lock();
+        // Only top-level entries: a project in a folder or a worktree under
+        // its main project is not one (a client with an older list).
+        let registry = &state.registry;
+        let nested = |id: &str| {
+            registry.folders.iter().any(|f| f.project_ids.iter().any(|p| p == id))
+                || registry
+                    .project(id)
+                    .and_then(|p| p.worktree_info.as_ref())
+                    .is_some_and(|w| registry.project(&w.parent_project_id).is_some())
+        };
+        let order: Vec<String> = order.into_iter().filter(|id| !nested(id)).collect();
         if state.order == order {
             return;
         }
@@ -302,13 +463,21 @@ impl LayoutStore {
     /// A client's tree after a local change, made on revision `base`.
     pub fn push(&self, context: &ServerContext, project: SharedProject, base: u64) -> LayoutResponse {
         let mut state = self.lock();
+        // A client's tree of a project the registry does not list (removed
+        // meanwhile): not taken, the project stays gone.
+        if state.registry_ready && !shared::is_own_project(&project.id) && state.registry.project(&project.id).is_none() {
+            return LayoutResponse::Error {
+                code: "project_not_found".into(),
+                message: format!("no project {}", project.id),
+            };
+        }
         if let Some(current) = state.projects.get(&project.id) {
             if current.same_arrangement(&project) {
                 return LayoutResponse::Accepted {
                     revision: current.revision,
                 };
             }
-            if current.revision != base {
+            if current.revision != base && state.name_only.get(&project.id) != Some(&base) {
                 return LayoutResponse::Stale {
                     project: current.clone(),
                 };
@@ -324,25 +493,20 @@ impl LayoutStore {
 
     pub fn remove(&self, context: &ServerContext, project_id: &str) {
         let mut state = self.lock();
-        if state.projects.remove(project_id).is_none() {
-            return;
-        }
-        if state.focus.as_ref().is_some_and(|f| f.project_id == project_id) {
-            state.focus = None;
-        }
-        self.save(&state);
-        Self::send(
-            context,
-            &LayoutEvent::LayoutRemoved {
-                project_id: project_id.to_string(),
-            },
-        );
-        self.forget_gone_panes(&mut state, context);
+        self.remove_project(&mut state, context, project_id);
     }
 
+    /// A client's focus (`LayoutRequest::Focus`): where its user is. A
+    /// project without a pane (`notmux project focus`) asks every client to
+    /// show that project.
     pub fn focus(&self, context: &ServerContext, focus: SharedFocus) {
+        let explicit = focus.pane.is_none();
+        self.focus_with(context, focus, explicit);
+    }
+
+    fn focus_with(&self, context: &ServerContext, focus: SharedFocus, explicit: bool) {
         let mut state = self.lock();
-        self.set_focus(&mut state, context, focus);
+        self.set_focus(&mut state, context, focus, explicit);
     }
 
     pub fn panes(&self) -> LayoutResponse {
@@ -374,8 +538,15 @@ impl LayoutStore {
             .map(|p| (p.id.clone(), p.path.clone()))
     }
 
+    /// The project's directory: its tree's, else its record's.
     pub fn project_path(&self, project_id: &str) -> Option<String> {
-        self.lock().projects.get(project_id).map(|p| p.path.clone())
+        let state = self.lock();
+        state
+            .projects
+            .get(project_id)
+            .map(|p| p.path.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| state.registry.project(project_id).map(|p| p.path.clone()))
     }
 
     /// The agent pane showing this terminal: `(project, slot)`.
@@ -394,13 +565,28 @@ impl LayoutStore {
     }
 
     /// Start a project the server does not have yet with this arrangement
-    /// (an app project's saved tree); a known project stays as it is.
+    /// (an app project's saved tree); a known project stays as it is. A
+    /// saved tree is old: terminals another project shows now stay there.
     pub fn seed(&self, context: &ServerContext, project: SharedProject) {
         let mut state = self.lock();
-        if state.projects.contains_key(&project.id) {
+        self.seed_locked(&mut state, context, project);
+    }
+
+    fn seed_locked(&self, state: &mut State, context: &ServerContext, project: SharedProject) {
+        if state.projects.contains_key(&project.id) || state.known.contains(&project.id) {
             return;
         }
-        self.commit(&mut state, context, project);
+        let mut project = project;
+        let taken: Vec<String> = project
+            .layout
+            .as_ref()
+            .map(LayoutNode::collect_terminal_ids)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| state.shown_anywhere(t))
+            .collect();
+        shared::drop_terminals(&mut project, &taken);
+        self.commit(state, context, project);
     }
 
     /// Whether the project's tree shows this pane.
@@ -436,6 +622,40 @@ impl LayoutStore {
             self.commit(&mut state, context, project);
         }
         Ok(result)
+    }
+
+    /// Close panes of a project with `change` (it returns the terminals to
+    /// kill), all under one lock: a project of its own left without panes
+    /// ends, an app project stays without them, and the terminals are
+    /// killed before any other request can open a pane in the project or
+    /// take one of them over.
+    fn close_in(
+        &self,
+        context: &ServerContext,
+        project_id: &str,
+        change: impl FnOnce(&mut SharedProject) -> Result<Vec<String>, OpError>,
+        kill: &mut impl FnMut(&str),
+    ) -> Result<(), OpError> {
+        let mut state = self.lock();
+        let mut project = state
+            .projects
+            .get(project_id)
+            .cloned()
+            .ok_or_else(|| OpError::new("project_not_found", format!("no project {project_id}")))?;
+        let terminals = change(&mut project)?;
+        if project.layout.is_none() && shared::is_own_project(project_id) {
+            self.remove_project(&mut state, context, project_id);
+        } else if !state
+            .projects
+            .get(project_id)
+            .is_some_and(|current| current.same_arrangement(&project))
+        {
+            self.commit(&mut state, context, project);
+        }
+        for terminal in &terminals {
+            kill(terminal);
+        }
+        Ok(())
     }
 
     /// Place a run's pane: workers beside their root (notherdr), a `lead`
@@ -515,8 +735,76 @@ impl LayoutStore {
                     project_id: pane.project_id.to_string(),
                     pane: Some(pane.terminal_id.to_string()),
                 },
+                false,
             );
         }
+    }
+
+    /// Put a new leaf into a project: as a tab of its focused (else first)
+    /// pane, or as its only pane. A project the server does not know yet
+    /// starts with `name` and `path`. `adopted`: the leaf's terminal ran
+    /// before; it must still run (checked under the lock, so a close that
+    /// killed it first wins).
+    fn put_in(
+        &self,
+        context: &ServerContext,
+        project_id: &str,
+        name: Option<String>,
+        path: Option<String>,
+        leaf: LayoutNode,
+        adopted: bool,
+    ) -> Result<(), OpError> {
+        let mut state = self.lock();
+        if adopted
+            && let (Some(live), Some(terminal)) = (self.live.get(), leaf.terminal_id())
+            && !live(terminal)
+        {
+            return Err(OpError::new("terminal_not_found", format!("terminal {terminal} does not run")));
+        }
+        let focused = state
+            .focus
+            .as_ref()
+            .filter(|f| f.project_id == project_id)
+            .and_then(|f| f.pane.clone());
+        // A listed project without a tree starts one with its record's name
+        // and directory.
+        let record = state.registry.project(project_id);
+        let mut project = state.projects.get(project_id).cloned().unwrap_or_else(|| SharedProject {
+            id: project_id.to_string(),
+            name: record.map(|r| r.name.clone()).unwrap_or_default(),
+            path: record.map(|r| r.path.clone()).unwrap_or_default(),
+            layout: None,
+            terminal_names: Default::default(),
+            managed_runs: Default::default(),
+            revision: 0,
+        });
+        if project.name.is_empty()
+            && let Some(name) = name
+        {
+            project.name = name;
+        }
+        if project.path.is_empty()
+            && let Some(path) = path
+        {
+            project.path = path;
+        }
+        project.layout = Some(match project.layout.take() {
+            None => leaf,
+            Some(mut tree) => {
+                let anchor = focused
+                    .filter(|f| tree.find_pane_path(f).is_some())
+                    .or_else(|| tree.collect_pane_ids().into_iter().next());
+                match anchor {
+                    Some(anchor) if shared::add_tab(&mut tree, &anchor, leaf.clone()).is_ok() => tree,
+                    _ => {
+                        shared::place_worker(&mut tree, None, None, leaf);
+                        tree
+                    }
+                }
+            }
+        });
+        self.commit(&mut state, context, project);
+        Ok(())
     }
 
     /// Close a run's pane (a stopped worker, a failed launch); the last
@@ -551,7 +839,7 @@ impl LayoutStore {
         context: &ServerContext,
         op: PaneOp,
         spawn_shell: impl FnOnce(&str) -> Result<String, String>,
-        kill: impl FnOnce(&str),
+        mut kill: impl FnMut(&str),
     ) -> Result<Option<String>, OpError> {
         let project_of = |pane: &str| {
             self.project_of_pane(pane)
@@ -603,12 +891,13 @@ impl LayoutStore {
                     return Err(e);
                 }
                 if focus {
-                    self.focus(
+                    self.focus_with(
                         context,
                         SharedFocus {
                             project_id: project,
                             pane: Some(terminal.clone()),
                         },
+                        false,
                     );
                 }
                 Ok(Some(terminal))
@@ -621,13 +910,20 @@ impl LayoutStore {
             PaneOp::Focus { pane } => {
                 let (project, _) = project_of(&pane)?;
                 self.mutate(context, &project, |p| shared::reveal(tree_of(p)?, &pane))?;
-                self.focus(
+                // Asked for: every client shows it.
+                self.focus_with(
                     context,
                     SharedFocus {
                         project_id: project,
                         pane: Some(pane),
                     },
+                    true,
                 );
+                Ok(None)
+            }
+            PaneOp::Show { pane } => {
+                let (project, _) = project_of(&pane)?;
+                self.mutate(context, &project, |p| shared::reveal(tree_of(p)?, &pane))?;
                 Ok(None)
             }
             PaneOp::Rename { pane, name } => {
@@ -665,28 +961,134 @@ impl LayoutStore {
             }
             PaneOp::Close { pane } => {
                 let (project, _) = project_of(&pane)?;
-                let terminal = self.mutate(context, &project, |p| {
-                    let tree = tree_of(p)?;
-                    let path = tree
-                        .find_pane_path(&pane)
-                        .ok_or_else(|| OpError::new("pane_not_found", format!("no pane {pane}")))?;
-                    if path.is_empty() {
-                        return Err(OpError::new("invalid", "the last pane of a project cannot be closed"));
-                    }
-                    let removed = shared::close(tree, &pane)?;
-                    let leaf = removed.as_ref();
-                    let terminal = leaf.and_then(|n| n.terminal_id().map(str::to_string));
-                    if let Some(slot) = leaf.and_then(|n| n.slot_id()) {
-                        p.managed_runs.remove(slot);
-                    }
-                    if let Some(id) = &terminal {
-                        p.terminal_names.remove(id);
-                    }
-                    Ok(terminal)
-                })?;
-                if let Some(terminal) = terminal {
-                    kill(&terminal);
+                self.close_in(
+                    context,
+                    &project,
+                    |p| {
+                        let tree = tree_of(p)?;
+                        let path = tree
+                            .find_pane_path(&pane)
+                            .ok_or_else(|| OpError::new("pane_not_found", format!("no pane {pane}")))?;
+                        // The project's only pane: as in the app, the
+                        // project stays without panes (one of its own ends).
+                        let leaf = if path.is_empty() {
+                            p.layout.take()
+                        } else {
+                            shared::close(tree, &pane)?
+                        };
+                        let terminal = leaf.as_ref().and_then(|n| n.terminal_id().map(str::to_string));
+                        if let Some(slot) = leaf.as_ref().and_then(|n| n.slot_id()) {
+                            p.managed_runs.remove(slot);
+                        }
+                        if let Some(id) = &terminal {
+                            p.terminal_names.remove(id);
+                        }
+                        Ok(terminal.into_iter().collect())
+                    },
+                    &mut kill,
+                )?;
+                Ok(None)
+            }
+            PaneOp::CloseProject { project } => {
+                self.close_in(
+                    context,
+                    &project,
+                    |p| {
+                        let terminals = p.layout.take().map(|t| t.collect_terminal_ids()).unwrap_or_default();
+                        p.terminal_names.clear();
+                        p.managed_runs.clear();
+                        Ok(terminals)
+                    },
+                    &mut kill,
+                )?;
+                Ok(None)
+            }
+            PaneOp::RenameProject { project, name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(OpError::new("invalid", "a project needs a name"));
                 }
+                if !shared::is_own_project(&project) {
+                    return self
+                        .rename_record(context, &project, &name)
+                        .map(|()| None)
+                        .map_err(|e| OpError::new("project_not_found", e));
+                }
+                self.mutate(context, &project, |p| {
+                    p.name = name;
+                    Ok(())
+                })?;
+                Ok(None)
+            }
+            PaneOp::Open {
+                project,
+                name,
+                path,
+                cwd,
+                focus,
+            } => {
+                let project = match project {
+                    Some(project) => project,
+                    // A new pane without a project (the TUI's "new", a new
+                    // worktree): a new project, as the app's "Add Project"
+                    // makes it, also where one of that directory is listed
+                    // (without a directory: the home directory, as a new
+                    // terminal starts).
+                    None => {
+                        let dir = cwd
+                            .clone()
+                            .or_else(|| path.clone())
+                            .or_else(home_dir)
+                            .ok_or_else(|| OpError::new("invalid", "no directory for the new project"))?;
+                        self.new_project_at(context, name.clone(), &dir)
+                    }
+                };
+                let known_path = self.project_path(&project).filter(|p| !p.is_empty());
+                let dir = cwd
+                    .or_else(|| known_path.clone())
+                    .or_else(|| path.clone())
+                    .ok_or_else(|| OpError::new("invalid", format!("no directory for project {project}")))?;
+                let terminal = spawn_shell(&dir).map_err(|e| OpError::new("spawn_failed", e))?;
+                let leaf = LayoutNode::new_terminal_with_ids(uuid::Uuid::new_v4().to_string(), terminal.clone());
+                self.put_in(context, &project, name, path, leaf, false)?;
+                if focus {
+                    self.focus_with(
+                        context,
+                        SharedFocus {
+                            project_id: project,
+                            pane: Some(terminal.clone()),
+                        },
+                        false,
+                    );
+                }
+                Ok(Some(terminal))
+            }
+            PaneOp::Adopt {
+                project,
+                terminal,
+                name,
+                path,
+            } => {
+                let project = match project {
+                    Some(project) if !self.has(&project) && self.record(&project).is_none() => {
+                        return Err(OpError::new("project_not_found", format!("no project {project}")));
+                    }
+                    Some(project) => project,
+                    // Without a project: the project of the terminal's
+                    // directory (`path`), else a new one there.
+                    None => {
+                        let dir = path
+                            .clone()
+                            .or_else(home_dir)
+                            .ok_or_else(|| OpError::new("invalid", "no directory for the new project"))?;
+                        self.project_for_dir(context, name.clone(), &dir)
+                    }
+                };
+                if self.shows(&project, &terminal) {
+                    return Ok(None);
+                }
+                let leaf = LayoutNode::new_terminal_with_ids(uuid::Uuid::new_v4().to_string(), terminal);
+                self.put_in(context, &project, name, path, leaf, true)?;
                 Ok(None)
             }
             PaneOp::Split {
@@ -790,6 +1192,81 @@ impl LayoutStore {
                 })?;
                 Ok(None)
             }
+        }
+    }
+}
+
+/// A terminal belongs to one project: one shown by several (saved by an
+/// older version) stays with an app project before a project of its own,
+/// then with the most recently changed one. A project of its own left
+/// without panes goes. `true` when something changed.
+fn repair_duplicates(state: &mut State) -> bool {
+    let mut order: Vec<(bool, std::cmp::Reverse<u64>, String)> = state
+        .projects
+        .values()
+        .map(|p| (shared::is_own_project(&p.id), std::cmp::Reverse(p.revision), p.id.clone()))
+        .collect();
+    order.sort();
+    let mut owned: BTreeSet<String> = BTreeSet::new();
+    let mut changed = false;
+    for (own, _, id) in order {
+        let Some(project) = state.projects.get_mut(&id) else {
+            continue;
+        };
+        // One pane per terminal inside the tree as well.
+        changed |= shared::drop_duplicate_leaves(project);
+        let terminals = project.layout.as_ref().map(LayoutNode::collect_terminal_ids).unwrap_or_default();
+        let (taken, free): (Vec<String>, Vec<String>) = terminals.into_iter().partition(|t| owned.contains(t));
+        owned.extend(free);
+        if taken.is_empty() {
+            continue;
+        }
+        changed = true;
+        if shared::drop_terminals(project, &taken) && own {
+            state.projects.remove(&id);
+            if state.focus.as_ref().is_some_and(|f| f.project_id == id) {
+                state.focus = None;
+            }
+        }
+    }
+    changed
+}
+
+/// Drop focus, zoom and right-click settings of panes no tree shows (after
+/// a repair on load, where no client listens yet).
+fn clean_gone_panes(state: &mut State) {
+    let zooms: Vec<String> = state
+        .zoomed
+        .iter()
+        .filter(|(project, pane)| !state.shows(project, pane))
+        .map(|(project, _)| project.clone())
+        .collect();
+    for project in zooms {
+        state.zoomed.remove(&project);
+    }
+    let inputs: Vec<String> = state
+        .right_click
+        .iter()
+        .filter(|pane| !state.shown_anywhere(pane))
+        .cloned()
+        .collect();
+    for pane in inputs {
+        state.right_click.remove(&pane);
+    }
+    let stale = state.focus.as_ref().is_some_and(|f| {
+        !state.projects.contains_key(&f.project_id) || f.pane.as_ref().is_some_and(|pane| !state.shows(&f.project_id, pane))
+    });
+    if stale {
+        let project_left = state
+            .focus
+            .as_ref()
+            .is_some_and(|f| state.projects.contains_key(&f.project_id));
+        if project_left {
+            if let Some(focus) = state.focus.as_mut() {
+                focus.pane = None;
+            }
+        } else {
+            state.focus = None;
         }
     }
 }
@@ -1127,9 +1604,349 @@ mod tests {
             .op(&context, PaneOp::Close { pane: "n".into() }, |_| Err("no".into()), |t| killed = Some(t.to_string()))
             .is_ok());
         assert_eq!(killed.as_deref(), Some("n"));
-        // The last pane stays.
-        let last = store.op(&context, PaneOp::Close { pane: "a".into() }, |_| Err("no".into()), |_| {});
-        assert_eq!(last.map_err(|e| e.code), Err("invalid"));
+        // The last pane closes too: an app project stays without panes.
+        let mut killed = None;
+        let last = store.op(&context, PaneOp::Close { pane: "a".into() }, |_| Err("no".into()), |t| {
+            killed = Some(t.to_string())
+        });
+        assert!(last.is_ok());
+        assert_eq!(killed.as_deref(), Some("a"));
+        assert!(store.has("p"), "an app project stays");
+        assert!(!store.shows("p", "a"));
+    }
+
+    /// The tree of each project the store keeps.
+    fn trees(store: &LayoutStore) -> BTreeMap<String, Option<LayoutNode>> {
+        store.lock().projects.iter().map(|(id, p)| (id.clone(), p.layout.clone())).collect()
+    }
+
+    #[test]
+    fn the_last_pane_of_a_project_of_its_own_ends_the_project() {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        store.push(&context, project("tui:w", row(&["a", "b"])), 0);
+        let close = |pane: &str| store.op(&context, PaneOp::Close { pane: pane.into() }, |_| Err("no".into()), |_| {});
+        assert!(close("a").is_ok());
+        assert!(store.has("tui:w"));
+        assert!(close("b").is_ok());
+        assert!(!store.has("tui:w"), "a project of its own ends with its last pane");
+    }
+
+    #[test]
+    fn open_lists_a_new_project_or_adds_a_tab_and_close_project_keeps_it() -> Result<(), String> {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        let mut spawned = 0;
+        let mut open = |project: Option<&str>, name: Option<&str>, path: Option<&str>| {
+            spawned += 1;
+            let id = format!("t{spawned}");
+            store
+                .op(
+                    &context,
+                    PaneOp::Open {
+                        project: project.map(str::to_string),
+                        name: name.map(str::to_string),
+                        path: path.map(str::to_string),
+                        cwd: None,
+                        focus: false,
+                    },
+                    |_| Ok(id.clone()),
+                    |_| {},
+                )
+                .map_err(|e| e.message)
+        };
+        // Without a project: a new listed project in that directory, named
+        // as asked; a second one there is another new project (the TUI's
+        // "new" never puts a pane into the shown project).
+        assert_eq!(open(None, Some("scratch"), Some("/tmp"))?, Some("t1".to_string()));
+        let own = store
+            .lock()
+            .projects
+            .values()
+            .find(|p| p.layout.as_ref().is_some_and(|t| t.find_pane_path("t1").is_some()))
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .ok_or("no project shows t1")?;
+        assert!(!shared::is_own_project(&own.0));
+        assert_eq!(own.1, "scratch");
+        assert_eq!(store.record(&own.0).map(|r| r.path), Some("/tmp".to_string()));
+        let listed_before = store.registry().projects.len();
+        open(None, None, Some("/tmp/"))?;
+        assert_eq!(store.registry().projects.len(), listed_before + 1, "new is a new project");
+        assert!(!store.shows(&own.0, "t2"));
+        let second = store
+            .registry()
+            .projects
+            .iter()
+            .find(|p| p.id != own.0)
+            .map(|p| (p.id.clone(), p.name.clone(), p.path.clone()))
+            .ok_or("no second project")?;
+        assert!(store.shows(&second.0, "t2"));
+        assert_eq!((second.1.as_str(), second.2.as_str()), ("tmp", "/tmp"));
+        // An app project the server does not know: created with the pane.
+        open(Some("app"), Some("App"), Some("/srv/app"))?;
+        assert!(store.shows("app", "t3"));
+        assert_eq!(store.project_path("app").as_deref(), Some("/srv/app"));
+        // A project with panes: the new shell is a tab of its first pane.
+        open(Some("app"), None, None)?;
+        let tree = trees(&store).remove("app").flatten().ok_or("app has no tree")?;
+        assert!(matches!(tree, LayoutNode::Tabs { ref children, .. } if children.len() == 2), "{tree:?}");
+        // A project without a directory cannot start a shell.
+        assert!(open(Some("nowhere"), None, None).is_err());
+        // Close Project: every terminal killed, the project stays, without
+        // panes (as in the app).
+        let mut killed = Vec::new();
+        store
+            .op(&context, PaneOp::CloseProject { project: "app".into() }, |_| Err("no".into()), |t| {
+                killed.push(t.to_string())
+            })
+            .map_err(|e| e.message)?;
+        killed.sort();
+        assert_eq!(killed, vec!["t3", "t4"]);
+        assert!(matches!(trees(&store).get("app"), Some(None)), "the app project stays, without panes");
+        store
+            .op(&context, PaneOp::CloseProject { project: own.0.clone() }, |_| Err("no".into()), |_| {})
+            .map_err(|e| e.message)?;
+        assert!(store.record(&own.0).is_some(), "a listed project stays as a bookmark");
+        Ok(())
+    }
+
+    #[test]
+    fn former_workspaces_go_into_the_project_of_their_directory() {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        let mut listed = project("p", leaf("a"));
+        listed.path = "/src/p".into();
+        store.add_record(
+            &context,
+            notmux_state::registry::ProjectRecord::new("p".into(), "p".into(), "/src/p".into()),
+            listed.layout.clone(),
+        );
+        let mut same_dir = project("tui:1", leaf("b"));
+        same_dir.path = "/src/p".into();
+        same_dir.name = "p 2".into();
+        store.push(&context, same_dir, 0);
+        let mut elsewhere = project("tui:2", leaf("c"));
+        elsewhere.name = "scratch".into();
+        elsewhere.path = String::new();
+        store.push(&context, elsewhere, 0);
+        // `c` runs in /tmp/x (its project names no directory).
+        store.fold_own_projects(&context, &|terminal| (terminal == "c").then(|| "/tmp/x".to_string()));
+        let trees = trees(&store);
+        assert!(trees.keys().all(|id| !shared::is_own_project(id)), "{trees:?}");
+        // `b` is a tab in p now; `c` has a project of its own directory.
+        assert!(store.shows("p", "a") && store.shows("p", "b"));
+        // Named after its directory, as the app's "Add Project".
+        let scratch = store.registry().projects.into_iter().find(|r| r.path == "/tmp/x");
+        assert_eq!(scratch.as_ref().map(|r| r.name.as_str()), Some("x"));
+        assert!(scratch.is_some_and(|r| store.shows(&r.id, "c")));
+    }
+
+    #[test]
+    fn a_terminal_belongs_to_one_project() -> Result<(), String> {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        store.push(&context, project("tui:w", leaf("a")), 0);
+        store.push(&context, project("tui:v", row(&["b", "c"])), 0);
+        // The app shows `a` and `b`: the projects of their own let them go.
+        store.push(&context, project("app", row(&["a", "b"])), 0);
+        assert!(!store.has("tui:w"), "left without panes, it ends");
+        assert!(store.shows("tui:v", "c") && !store.shows("tui:v", "b"));
+        // Adopt moves a terminal between projects.
+        store
+            .op(
+                &context,
+                PaneOp::Adopt {
+                    project: Some("app".into()),
+                    terminal: "c".into(),
+                    name: None,
+                    path: None,
+                },
+                |_| Err("no".into()),
+                |_| {},
+            )
+            .map_err(|e| e.message)?;
+        assert!(store.shows("app", "c"));
+        assert!(!store.has("tui:v"));
+        // Without a project: a listed project of its directory, named as
+        // asked.
+        store
+            .op(
+                &context,
+                PaneOp::Adopt {
+                    project: None,
+                    terminal: "z".into(),
+                    name: Some("loose".into()),
+                    path: Some("/tmp".into()),
+                },
+                |_| Err("no".into()),
+                |_| {},
+            )
+            .map_err(|e| e.message)?;
+        let (id, name) = store
+            .lock()
+            .projects
+            .values()
+            .find(|p| p.layout.as_ref().is_some_and(|t| t.find_pane_path("z").is_some()))
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .ok_or("no project shows z")?;
+        assert!(!shared::is_own_project(&id));
+        assert_eq!(name, "loose");
+        assert_eq!(store.record(&id).map(|r| r.path), Some("/tmp".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_tree_shows_a_terminal_once_and_focus_leaves_removed_panes() {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        // Pushed with `a` twice: one pane is left.
+        store.push(&context, project("p", row(&["a", "b", "a"])), 0);
+        let ids = trees(&store)
+            .remove("p")
+            .flatten()
+            .map(|t| t.collect_terminal_ids())
+            .unwrap_or_default();
+        assert_eq!(ids.iter().filter(|id| id.as_str() == "a").count(), 1);
+        // The focused pane closes: the project stays focused, without it.
+        store.focus(
+            &context,
+            SharedFocus {
+                project_id: "p".into(),
+                pane: Some("b".into()),
+            },
+        );
+        assert!(store
+            .op(&context, PaneOp::Close { pane: "b".into() }, |_| Err("no".into()), |_| {})
+            .is_ok());
+        let focus = store.lock().focus.clone();
+        assert_eq!(focus.as_ref().map(|f| f.project_id.as_str()), Some("p"));
+        assert_eq!(focus.and_then(|f| f.pane), None);
+    }
+
+    #[test]
+    fn a_saved_tree_does_not_take_terminals_another_project_shows() {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        store.push(&context, project("tui:w", leaf("a")), 0);
+        store.seed(&context, project("app", row(&["a", "b"])));
+        assert!(store.shows("tui:w", "a"), "the running project keeps it");
+        assert!(store.shows("app", "b") && !store.shows("app", "a"));
+        // A removed project is not started again from its saved tree.
+        store.remove(&context, "app");
+        store.seed(&context, project("app", row(&["b"])));
+        assert!(!store.has("app"));
+    }
+
+    #[test]
+    fn adopt_takes_only_a_running_terminal() {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        store.set_liveness(|terminal| terminal == "up");
+        store.push(&context, project("p", leaf("a")), 0);
+        let adopt = |terminal: &str| {
+            store.op(
+                &context,
+                PaneOp::Adopt {
+                    project: Some("p".into()),
+                    terminal: terminal.into(),
+                    name: None,
+                    path: None,
+                },
+                |_| Err("no".into()),
+                |_| {},
+            )
+        };
+        assert_eq!(adopt("gone").map_err(|e| e.code), Err("terminal_not_found"));
+        assert!(!store.shows("p", "gone"));
+        assert!(adopt("up").is_ok());
+        assert!(store.shows("p", "up"));
+    }
+
+    #[test]
+    fn a_repair_on_load_clears_focus_and_zoom_of_panes_it_removed() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("notmux-layouts-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("layouts.json");
+        let mut state = State::default();
+        let mut app = project("app", leaf("a"));
+        app.revision = 1;
+        let mut own = project("tui:w", row(&["a", "b"]));
+        own.revision = 2;
+        state.projects.insert("app".into(), app);
+        state.projects.insert("tui:w".into(), own);
+        state.focus = Some(SharedFocus {
+            project_id: "tui:w".into(),
+            pane: Some("a".into()),
+        });
+        state.zoomed.insert("tui:w".into(), "a".into());
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&file, serde_json::to_string(&state).map_err(std::io::Error::other)?)?;
+        let store = LayoutStore::open(Some(file));
+        assert!(store.shows("app", "a") && !store.shows("tui:w", "a"));
+        let state = store.lock();
+        assert!(state.zoomed.is_empty(), "the zoom named a removed pane");
+        assert_eq!(state.focus.as_ref().map(|f| f.project_id.as_str()), Some("tui:w"));
+        assert_eq!(state.focus.as_ref().and_then(|f| f.pane.clone()), None);
+        drop(state);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn duplicates_saved_by_an_older_version_are_repaired_on_load() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("notmux-layouts-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("layouts.json");
+        let mut state = State::default();
+        let mut add = |id: &str, tree: LayoutNode, revision: u64| {
+            let mut p = project(id, tree);
+            p.revision = revision;
+            state.projects.insert(id.into(), p);
+        };
+        add("app", leaf("a"), 1);
+        add("tui:dup", leaf("a"), 5);
+        add("tui:x", row(&["b", "c"]), 2);
+        add("tui:y", leaf("b"), 9);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&file, serde_json::to_string(&state).map_err(std::io::Error::other)?)?;
+        let store = LayoutStore::open(Some(file.clone()));
+        let trees = trees(&store);
+        // The app project keeps `a`; the newer `tui:y` keeps `b`.
+        assert!(store.shows("app", "a"));
+        assert!(!trees.contains_key("tui:dup"));
+        assert!(store.shows("tui:y", "b"));
+        assert!(store.shows("tui:x", "c") && !store.shows("tui:x", "b"));
+        // Saved repaired.
+        let saved: State =
+            serde_json::from_str(&std::fs::read_to_string(&file)?).map_err(std::io::Error::other)?;
+        assert!(!saved.projects.contains_key("tui:dup"));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn show_reveals_a_tab_without_moving_the_focus() {
+        let store = LayoutStore::open(None);
+        let context = ServerContext::detached();
+        let stack = LayoutNode::Tabs {
+            children: vec![leaf("a"), leaf("b")],
+            active_tab: 0,
+        };
+        store.push(&context, project("p", stack), 0);
+        store.focus(
+            &context,
+            SharedFocus {
+                project_id: "p".into(),
+                pane: Some("a".into()),
+            },
+        );
+        assert_eq!(store.lock().focus.as_ref().and_then(|f| f.pane.clone()).as_deref(), Some("a"));
+        // `Show` reveals without moving the focus.
+        assert!(store
+            .op(&context, PaneOp::Show { pane: "b".into() }, |_| Err("no".into()), |_| {})
+            .is_ok());
+        assert_eq!(store.lock().focus.as_ref().and_then(|f| f.pane.clone()).as_deref(), Some("a"));
+        // The stack shows `b` now.
+        let shown = trees(&store).remove("p").flatten();
+        assert!(matches!(shown, Some(LayoutNode::Tabs { active_tab: 1, .. })), "{shown:?}");
     }
 
     #[test]

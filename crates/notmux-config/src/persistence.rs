@@ -419,6 +419,13 @@ pub fn load_workspace(backend: SessionBackend) -> Result<WorkspaceData> {
     }
 }
 
+/// Whether the last load fell back to the default workspace to protect the
+/// file on disk (unreadable, or missing while a backup exists): saving is
+/// blocked, and the default is no real project list.
+pub fn loaded_from_default() -> bool {
+    LOADED_FROM_DEFAULT.load(Ordering::Relaxed)
+}
+
 /// Load the workspace that should be active for this app start.
 ///
 /// If a named session is active, prefer that session. Falling back to the

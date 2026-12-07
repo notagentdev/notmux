@@ -201,7 +201,7 @@ fn print_help() {
     eprintln!("come back after a restart. It starts on demand and exits by itself once it");
     eprintln!("has no terminals and no clients.");
     eprintln!();
-    eprintln!("  status [--json]     Version, pid and socket of the running server");
+    eprintln!("  status [--json]     Version, pid, socket and open file descriptors of the running server");
     eprintln!("  list [--json]       Terminals: id, pid, state, size, clients, command, cwd");
     eprintln!("  agents [--json] [--local] [--ssh <host>]... [--machines]");
     eprintln!("                      Agents and their state, on this and/or other machines");
@@ -248,9 +248,38 @@ fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The config directory a server's socket belongs to
+/// (`<config dir>/server/notmux.sock`), when it is laid out so.
+fn config_dir_of_socket(socket: &std::path::Path) -> Option<std::path::PathBuf> {
+    let server_dir = socket.parent()?;
+    (server_dir.file_name()? == "server").then(|| server_dir.parent().map(Into::into))?
+}
+
 fn run(args: &[String]) -> i32 {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
+    // A server works in the config directory of its socket: a successor
+    // (`server upgrade`) or a server started by a client of another build
+    // must not take another directory's projects and arrangement (a release
+    // and a debug build default to different ones).
+    if let Some(socket) = flag_value(args, "--socket")
+        && let Some(dir) = config_dir_of_socket(std::path::Path::new(socket))
+        && dir != notmux_config::persistence::config_dir()
+    {
+        log::info!("notmux server: config directory {} (of its socket)", dir.display());
+        // SAFETY: at the start of `server run`, before any thread is
+        // started, nothing reads the environment concurrently.
+        unsafe { std::env::set_var("NOTMUX_CONFIG_DIR", &dir) };
+    }
+    // The directory it works in goes into its environment, so a successor
+    // (`server upgrade`, started from this process) keeps it, whatever
+    // build it is (a debug and a release build default to different ones;
+    // a long path's socket lies elsewhere and names no directory).
+    if std::env::var_os("NOTMUX_CONFIG_DIR").is_none_or(|d| d.is_empty()) {
+        let dir = notmux_config::persistence::config_dir();
+        // SAFETY: as above, no thread runs yet.
+        unsafe { std::env::set_var("NOTMUX_CONFIG_DIR", &dir) };
+    }
     let server = local_server();
     let socket = flag_value(args, "--socket").map(Into::into).unwrap_or(server.socket);
     let idle_secs = match flag_value(args, "--idle-exit") {
@@ -323,6 +352,9 @@ fn status(args: &[String]) -> i32 {
         }
     };
     let identity = client.identity();
+    let usage = client.resources().ok();
+    let descriptors = usage.as_ref().and_then(|u| u.server_descriptors);
+    let descriptor_limit = usage.as_ref().and_then(|u| u.server_descriptor_limit);
     let running = terminals.iter().filter(|t| !t.exited).count();
     let restorable = terminals.iter().filter(|t| t.dormant).count();
     let own_version = env!("CARGO_PKG_VERSION");
@@ -336,6 +368,8 @@ fn status(args: &[String]) -> i32 {
             "restorable": restorable,
             "matches_cli_version": identity.version == own_version,
             "live_handoff": LIVE_HANDOFF,
+            "descriptors": descriptors,
+            "descriptor_limit": descriptor_limit,
         });
         println!("{value}");
     } else {
@@ -348,6 +382,17 @@ fn status(args: &[String]) -> i32 {
             "live handoff\t{}",
             if LIVE_HANDOFF { "yes" } else { "no (Windows: a pseudo console cannot move to another process)" }
         );
+        match (descriptors, descriptor_limit) {
+            (Some(open), Some(limit)) => println!("descriptors\t{open} of {limit}"),
+            (Some(open), None) => println!("descriptors\t{open}"),
+            _ => {}
+        }
+        #[cfg(unix)]
+        if let (Some(open), Some(limit)) = (descriptors, descriptor_limit)
+            && notmux_terminal::pty_server::fds::near_limit(open, limit)
+        {
+            println!("warning\tthe server is close to its file descriptor limit; at the limit no program starts and no client connects");
+        }
         if identity.version != own_version {
             println!("note\tthis CLI is {own_version}; `notmux server upgrade` moves the terminals to it");
         }
@@ -1213,6 +1258,14 @@ pub fn cli_tui(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_works_in_its_sockets_config_directory() {
+        let dir = config_dir_of_socket(std::path::Path::new("/Users/me/.notmux-dev/server/notmux.sock"));
+        assert_eq!(dir, Some(std::path::PathBuf::from("/Users/me/.notmux-dev")));
+        // A socket elsewhere (tests, a temp dir) says nothing.
+        assert_eq!(config_dir_of_socket(std::path::Path::new("/tmp/notmux-501/ab.sock")), None);
+    }
 
     #[test]
     fn machine_lines_are_parsed() {

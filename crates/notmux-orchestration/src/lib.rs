@@ -23,6 +23,7 @@ pub mod harness;
 pub mod layouts;
 pub mod migrate;
 pub mod path_actions;
+pub mod project_ops;
 pub mod remote_projects;
 pub mod model;
 pub mod runtime;

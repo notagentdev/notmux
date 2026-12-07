@@ -1,4 +1,5 @@
 use crate::hook_monitor::{HookMonitor, HookStatus};
+#[cfg(feature = "gpui")]
 use gpui::App;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ impl HookRunner {
     }
 }
 
+#[cfg(feature = "gpui")]
 impl gpui::Global for HookRunner {}
 
 /// Result of a hook execution via PTY.
@@ -375,11 +377,13 @@ fn resolve_hook_with_parent(
 }
 
 /// Try to get the global HookMonitor from GPUI context.
+#[cfg(feature = "gpui")]
 pub fn try_monitor(cx: &App) -> Option<HookMonitor> {
     cx.try_global::<HookMonitor>().cloned()
 }
 
 /// Try to get the global HookRunner from GPUI context.
+#[cfg(feature = "gpui")]
 pub fn try_runner(cx: &App) -> Option<HookRunner> {
     cx.try_global::<HookRunner>().cloned()
 }
@@ -642,6 +646,7 @@ fn project_env(
 }
 
 /// Fire the `on_project_open` hook for a project.
+#[cfg(feature = "gpui")]
 #[allow(clippy::too_many_arguments)]
 pub fn fire_on_project_open(
     project_hooks: &HooksConfig,
@@ -652,6 +657,33 @@ pub fn fire_on_project_open(
     folder_name: Option<&str>,
     global_hooks: &HooksConfig,
     cx: &App,
+) -> Vec<HookTerminalResult> {
+    fire_on_project_open_in(
+        project_hooks,
+        project_id,
+        project_name,
+        project_path,
+        folder_id,
+        folder_name,
+        global_hooks,
+        try_monitor(cx).as_ref(),
+        try_runner(cx).as_ref(),
+    )
+}
+
+/// [`fire_on_project_open`] with the monitor and runner given (none: the
+/// hook runs headlessly, as in the session server).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_on_project_open_in(
+    project_hooks: &HooksConfig,
+    project_id: &str,
+    project_name: &str,
+    project_path: &str,
+    folder_id: Option<&str>,
+    folder_name: Option<&str>,
+    global_hooks: &HooksConfig,
+    monitor: Option<&HookMonitor>,
+    runner: Option<&HookRunner>,
 ) -> Vec<HookTerminalResult> {
     if let Some(cmd) = resolve_hook(project_hooks, global_hooks, |h| &h.project.on_open) {
         let env = project_env(
@@ -665,15 +697,13 @@ pub fn fire_on_project_open(
             "Running on_project_open hook for project '{}'",
             project_name
         );
-        let monitor = try_monitor(cx);
-        let runner = try_runner(cx);
         if let Some(result) = run_hook(
             cmd,
             env,
-            monitor.as_ref(),
+            monitor,
             "on_project_open",
             project_name,
-            runner.as_ref(),
+            runner,
             project_id,
             true,
         ) {
@@ -685,6 +715,7 @@ pub fn fire_on_project_open(
 
 /// Fire the `on_project_close` hook for a project.
 /// Runs headlessly (no PTY terminal) since the project is being deleted.
+#[cfg(feature = "gpui")]
 #[allow(clippy::too_many_arguments)]
 pub fn fire_on_project_close(
     project_hooks: &HooksConfig,
@@ -695,6 +726,31 @@ pub fn fire_on_project_close(
     folder_name: Option<&str>,
     global_hooks: &HooksConfig,
     cx: &App,
+) {
+    fire_on_project_close_in(
+        project_hooks,
+        project_id,
+        project_name,
+        project_path,
+        folder_id,
+        folder_name,
+        global_hooks,
+        try_monitor(cx).as_ref(),
+    )
+}
+
+/// [`fire_on_project_close`] with the monitor given (none: the session
+/// server).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_on_project_close_in(
+    project_hooks: &HooksConfig,
+    project_id: &str,
+    project_name: &str,
+    project_path: &str,
+    folder_id: Option<&str>,
+    folder_name: Option<&str>,
+    global_hooks: &HooksConfig,
+    monitor: Option<&HookMonitor>,
 ) {
     if let Some(cmd) = resolve_hook(project_hooks, global_hooks, |h| &h.project.on_close) {
         let env = project_env(
@@ -708,11 +764,10 @@ pub fn fire_on_project_close(
             "Running on_project_close hook for project '{}'",
             project_name
         );
-        let monitor = try_monitor(cx);
         run_hook(
             cmd,
             env,
-            monitor.as_ref(),
+            monitor,
             "on_project_close",
             project_name,
             None,
@@ -723,6 +778,7 @@ pub fn fire_on_project_close(
 }
 
 /// Fire the `on_worktree_create` hook after a worktree is successfully created.
+#[cfg(feature = "gpui")]
 #[allow(clippy::too_many_arguments)]
 pub fn fire_on_worktree_create(
     project_hooks: &HooksConfig,
@@ -735,6 +791,35 @@ pub fn fire_on_worktree_create(
     global_hooks: &HooksConfig,
     cx: &App,
 ) -> Vec<HookTerminalResult> {
+    fire_on_worktree_create_in(
+        project_hooks,
+        project_id,
+        project_name,
+        project_path,
+        branch,
+        folder_id,
+        folder_name,
+        global_hooks,
+        try_monitor(cx).as_ref(),
+        try_runner(cx).as_ref(),
+    )
+}
+
+/// [`fire_on_worktree_create`] with the monitor and runner given (none:
+/// the session server).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_on_worktree_create_in(
+    project_hooks: &HooksConfig,
+    project_id: &str,
+    project_name: &str,
+    project_path: &str,
+    branch: &str,
+    folder_id: Option<&str>,
+    folder_name: Option<&str>,
+    global_hooks: &HooksConfig,
+    monitor: Option<&HookMonitor>,
+    runner: Option<&HookRunner>,
+) -> Vec<HookTerminalResult> {
     if let Some(cmd) = resolve_hook(project_hooks, global_hooks, |h| &h.worktree.on_create) {
         let mut env = project_env(
             project_id,
@@ -745,15 +830,13 @@ pub fn fire_on_worktree_create(
         );
         env.insert("NOTMUX_BRANCH".into(), branch.into());
         log::info!("Running on_worktree_create hook for branch '{}'", branch);
-        let monitor = try_monitor(cx);
-        let runner = try_runner(cx);
         if let Some(result) = run_hook(
             cmd,
             env,
-            monitor.as_ref(),
+            monitor,
             "on_worktree_create",
             project_name,
-            runner.as_ref(),
+            runner,
             project_id,
             true,
         ) {
@@ -765,6 +848,7 @@ pub fn fire_on_worktree_create(
 
 /// Fire the `on_worktree_close` hook after a worktree is successfully removed.
 /// Runs headlessly (no PTY terminal) since the worktree project is being deleted.
+#[cfg(feature = "gpui")]
 #[allow(clippy::too_many_arguments)]
 pub fn fire_on_worktree_close(
     project_hooks: &HooksConfig,
@@ -776,6 +860,33 @@ pub fn fire_on_worktree_close(
     folder_name: Option<&str>,
     global_hooks: &HooksConfig,
     cx: &App,
+) {
+    fire_on_worktree_close_in(
+        project_hooks,
+        project_id,
+        project_name,
+        project_path,
+        branch,
+        folder_id,
+        folder_name,
+        global_hooks,
+        try_monitor(cx).as_ref(),
+    )
+}
+
+/// [`fire_on_worktree_close`] with the monitor given (none: the session
+/// server).
+#[allow(clippy::too_many_arguments)]
+pub fn fire_on_worktree_close_in(
+    project_hooks: &HooksConfig,
+    project_id: &str,
+    project_name: &str,
+    project_path: &str,
+    branch: &str,
+    folder_id: Option<&str>,
+    folder_name: Option<&str>,
+    global_hooks: &HooksConfig,
+    monitor: Option<&HookMonitor>,
 ) {
     if let Some(cmd) = resolve_hook(project_hooks, global_hooks, |h| &h.worktree.on_close) {
         let mut env = project_env(
@@ -791,11 +902,10 @@ pub fn fire_on_worktree_close(
             project_name,
             branch
         );
-        let monitor = try_monitor(cx);
         run_hook(
             cmd,
             env,
-            monitor.as_ref(),
+            monitor,
             "on_worktree_close",
             project_name,
             None,
@@ -1160,6 +1270,7 @@ pub fn fire_worktree_removed(
 
 /// Resolve the `terminal.on_create` hook command.
 /// Returns the command string if configured at any level (project/parent/global).
+#[cfg(feature = "gpui")]
 pub fn resolve_terminal_on_create(
     project_hooks: &HooksConfig,
     parent_hooks: Option<&HooksConfig>,
@@ -1200,6 +1311,7 @@ pub fn apply_on_create(
 
 /// Fire the `terminal.on_close` hook after a terminal PTY exits.
 /// Runs headlessly (no PTY runner) since the terminal just exited.
+#[cfg(feature = "gpui")]
 #[allow(clippy::too_many_arguments)]
 pub fn fire_terminal_on_close(
     project_hooks: &HooksConfig,

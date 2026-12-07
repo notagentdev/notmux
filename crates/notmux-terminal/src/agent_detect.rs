@@ -72,15 +72,6 @@ pub fn known_kinds() -> &'static [&'static str] {
     &agent_manifest::MANIFEST_KINDS
 }
 
-/// Agents whose hooks report their whole lifecycle: once a hook reported,
-/// its state wins over the screen (herdr's `full_lifecycle_hook_authority`).
-pub fn hooks_own_lifecycle(kind: &str) -> bool {
-    matches!(
-        kind,
-        "pi" | "omp" | "mastracode" | "opencode" | "kilo" | "kimi" | "notagent" | "notagent-lite"
-    )
-}
-
 /// The program `notmux agent start` types for a kind (herdr's
 /// `interactive_agent_executable`).
 pub fn interactive_executable(kind: &str) -> &str {

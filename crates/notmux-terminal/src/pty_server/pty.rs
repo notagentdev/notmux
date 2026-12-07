@@ -16,7 +16,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use std::fs::File;
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -133,14 +133,8 @@ pub struct HostPty {
 
 #[cfg(unix)]
 fn dup_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
-    // SAFETY: dup on a descriptor we own; the result is a new descriptor
-    // that the returned OwnedFd takes ownership of.
-    let new = unsafe { libc::dup(fd) };
-    if new < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `new` is a freshly created, valid descriptor nobody else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+    // Close-on-exec: programs we start must not inherit the master.
+    super::fds::dup_cloexec(fd)
 }
 
 fn short(terminal_id: &str) -> &str {
@@ -541,6 +535,41 @@ mod tests {
             pixel_width: 0,
             pixel_height: 0,
         }
+    }
+
+    /// PTY masters this process holds, by descriptor.
+    #[cfg(unix)]
+    fn pty_masters() -> Vec<RawFd> {
+        let Ok(dir) = std::fs::read_dir("/dev/fd") else {
+            return Vec::new();
+        };
+        let fds: Vec<RawFd> = dir
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect();
+        // SAFETY: ptsname only reads `fd`; it answers for masters alone.
+        fds.into_iter().filter(|fd| !unsafe { libc::ptsname(*fd) }.is_null()).collect()
+    }
+
+    /// No program the server starts (`ps`, the next server at an upgrade)
+    /// inherits a terminal's master: otherwise they pile up upgrade after
+    /// upgrade until the server runs out of descriptors.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminals_descriptors_are_not_inherited() -> Result<()> {
+        let before = pty_masters();
+        let (tx, _rx) = mpsc::sync_channel(64);
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "sleep 5"]);
+        let pty = HostPty::spawn("c", command, size(), false, tx, Arc::new(Freeze::default()))?;
+        let new: Vec<RawFd> = pty_masters().into_iter().filter(|fd| !before.contains(fd)).collect();
+        assert!(new.len() >= 3, "master, reader and writer: {new:?}");
+        for fd in new {
+            // SAFETY: fcntl only reads the descriptor flags.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "descriptor {fd} is inherited");
+        }
+        pty.kill();
+        Ok(())
     }
 
     /// The portable (Windows) variant, exercised here on Unix: output,

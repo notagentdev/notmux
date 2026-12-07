@@ -95,6 +95,10 @@ fn config_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(config));
     }
+    default_dir()
+}
+
+fn default_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty());
     #[cfg(not(windows))]
@@ -104,6 +108,23 @@ fn config_dir() -> Option<PathBuf> {
 
 pub fn store_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("agent-sessions.json"))
+}
+
+/// The store in the default directory: where hooks in the server's panes
+/// wrote while the panes lacked the server's `NOTMUX_CONFIG_DIR`.
+fn legacy_store_path() -> Option<PathBuf> {
+    default_dir().map(|d| d.join("agent-sessions.json"))
+}
+
+/// The store's text; while `path` does not exist yet, the legacy store's.
+fn read_store_text(path: &std::path::Path, legacy: Option<&std::path::Path>) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy
+            .filter(|legacy| *legacy != path)
+            .and_then(|legacy| std::fs::read_to_string(legacy).ok()),
+        Err(_) => None,
+    }
 }
 
 fn now_secs() -> u64 {
@@ -119,7 +140,7 @@ pub fn load_store() -> HashMap<String, AgentSlotRecord> {
     let Some(path) = store_path() else {
         return HashMap::new();
     };
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Some(content) = read_store_text(&path, legacy_store_path().as_deref()) else {
         return HashMap::new();
     };
     if let Ok(file) = serde_json::from_str::<StoreFile>(&content)
@@ -692,6 +713,21 @@ mod tests {
             None => unsafe { std::env::remove_var("NOTMUX_CONFIG_DIR") },
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_store_reads_the_legacy_one() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("notmux-legacy-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("agent-sessions.json");
+        let legacy = dir.join("legacy.json");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&legacy, "old")?;
+        assert_eq!(read_store_text(&path, Some(&legacy)).as_deref(), Some("old"));
+        std::fs::write(&path, "new")?;
+        assert_eq!(read_store_text(&path, Some(&legacy)).as_deref(), Some("new"));
+        assert_eq!(read_store_text(&dir.join("none.json"), None), None);
+        std::fs::remove_dir_all(&dir)
     }
 
     #[test]

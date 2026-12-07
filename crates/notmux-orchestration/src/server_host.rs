@@ -14,6 +14,7 @@ use super::harness::PreparedLaunch;
 use super::layouts::{LayoutStore, WorkerPane};
 use super::runtime::{Host, Plan, Runtime};
 use notmux_layout::shared::{self as layout_shared, LayoutEnvelope, LayoutRequest, LayoutResponse};
+use notmux_state::registry::{ProjectOp, RegistryEnvelope, RegistryRequest, RegistryResponse};
 use std::sync::Arc;
 use notmux_core::board::{BoardRequest, TicketRecord};
 use notmux_core::orchestration::*;
@@ -87,80 +88,126 @@ pub(super) fn interactive_launch_command(argv: &[String], env: &[(String, String
     Some(wrapped.iter().map(|part| shell_quote(part)).collect::<Vec<_>>().join(" "))
 }
 
-/// The app's projects: `(id, path, terminal ids of its layout)`.
-fn app_projects() -> Vec<(String, String, HashSet<String>)> {
-    let path = notmux_config::persistence::config_dir().join("workspace.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(data) = serde_json::from_str::<notmux_state::WorkspaceData>(&text) else {
-        log::warn!("orchestration: {} is not readable as a workspace", path.display());
-        return Vec::new();
-    };
-    data.projects
-        .iter()
-        .map(|p| {
-            let mut ids = HashSet::new();
-            if let Some(layout) = &p.layout {
-                collect_terminals(layout, &mut ids);
-            }
-            (p.id.clone(), p.path.clone(), ids)
-        })
-        .collect()
+/// The app's saved workspace, taken into the server's project list once
+/// ([`LayoutStore::import_workspace`]); afterwards the server keeps it.
+fn saved_workspace() -> Option<notmux_state::WorkspaceData> {
+    let settings = notmux_config::settings::load_settings();
+    match notmux_config::persistence::load_active_workspace(&settings) {
+        // A default the load fell back to while a backup waits is no
+        // project list: taking it would empty the app's for good.
+        Ok(_) if notmux_config::persistence::loaded_from_default() => {
+            log::warn!("registry: the app's workspace is missing or unreadable (a backup exists), the project list waits");
+            None
+        }
+        Ok(data) => Some(data),
+        Err(e) => {
+            log::warn!("registry: the app's workspace is not readable, the project list waits: {e:#}");
+            None
+        }
+    }
 }
 
-/// The project whose board `project_id` uses in `data`: a worktree's main
-/// project, else the project itself. The board belongs to the project, not
-/// to one of its worktrees.
-fn board_owner_in(data: &notmux_state::WorkspaceData, project_id: &str) -> String {
-    data.projects
-        .iter()
-        .find(|p| p.id == project_id)
-        .and_then(|p| p.worktree_info.as_ref())
-        .map(|w| w.parent_project_id.clone())
-        .unwrap_or_else(|| project_id.to_string())
-}
-
-/// [`board_owner_in`] with the app's `workspace.json`.
-fn board_owner(project_id: String) -> String {
-    let path = notmux_config::persistence::config_dir().join("workspace.json");
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<notmux_state::WorkspaceData>(&text).ok())
-        .map_or(project_id.clone(), |data| board_owner_in(&data, &project_id))
-}
-
-/// An app project's saved arrangement from `workspace.json`: the start of
-/// the server's tree for a project no client sent yet.
-fn saved_app_project(project_id: &str) -> Option<layout_shared::SharedProject> {
-    let path = notmux_config::persistence::config_dir().join("workspace.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let data = serde_json::from_str::<notmux_state::WorkspaceData>(&text).ok()?;
-    let p = data.projects.into_iter().find(|p| p.id == project_id && !p.is_remote)?;
-    Some(layout_shared::SharedProject {
-        id: p.id,
-        name: p.name,
-        path: p.path,
-        layout: p.layout,
-        terminal_names: p.terminal_names,
-        managed_runs: p.managed_runs,
-        revision: 0,
+/// The project list change an app action asks for (an app on another
+/// machine over `notmux server bridge`): the server carries it out.
+fn registry_op_of(action: &notmux_core::api::ActionRequest) -> Option<ProjectOp> {
+    use notmux_core::api::ActionRequest as A;
+    Some(match action {
+        A::AddProject { name, path } => ProjectOp::Add {
+            path: path.clone(),
+            name: Some(name.clone()),
+        },
+        A::DeleteProject { project_id } => ProjectOp::Delete {
+            project: project_id.clone(),
+        },
+        A::RenameProject { project_id, name } => ProjectOp::Rename {
+            project: project_id.clone(),
+            name: name.clone(),
+        },
+        A::CreateWorktree { project_id, branch, .. } => ProjectOp::CreateWorktree {
+            project: project_id.clone(),
+            branch: branch.clone(),
+        },
+        A::CloseWorktree { project_id, merge } => ProjectOp::CloseWorktree {
+            project: project_id.clone(),
+            merge: *merge,
+        },
+        A::RemoveWorktreeProject { project_id, force } => ProjectOp::RemoveWorktree {
+            project: project_id.clone(),
+            force: *force,
+        },
+        A::SetProjectColor { project_id, color } => ProjectOp::SetColor {
+            project: project_id.clone(),
+            color: *color,
+        },
+        A::RenameProjectDirectory { project_id, new_name } => ProjectOp::RenameDirectory {
+            project: project_id.clone(),
+            name: new_name.clone(),
+        },
+        A::CreateFolder { name } => ProjectOp::CreateFolder { name: name.clone() },
+        A::DeleteFolder { folder_id } => ProjectOp::DeleteFolder {
+            folder: folder_id.clone(),
+        },
+        A::RenameFolder { folder_id, name } => ProjectOp::RenameFolder {
+            folder: folder_id.clone(),
+            name: name.clone(),
+        },
+        A::SetFolderColor { folder_id, color } => ProjectOp::SetFolderColor {
+            folder: folder_id.clone(),
+            color: *color,
+        },
+        A::MoveProjectToFolder {
+            project_id,
+            folder_id,
+            position,
+        } => ProjectOp::MoveToFolder {
+            project: project_id.clone(),
+            folder: folder_id.clone(),
+            position: *position,
+        },
+        A::MoveProjectOutOfFolder {
+            project_id,
+            top_level_index,
+        } => ProjectOp::MoveOutOfFolder {
+            project: project_id.clone(),
+            index: *top_level_index,
+        },
+        A::ReorderProjectInFolder {
+            folder_id,
+            project_id,
+            new_index,
+        } => ProjectOp::ReorderInFolder {
+            folder: folder_id.clone(),
+            project: project_id.clone(),
+            index: *new_index,
+        },
+        _ => return None,
     })
 }
 
-fn collect_terminals(node: &notmux_layout::LayoutNode, out: &mut HashSet<String>) {
-    use notmux_layout::LayoutNode;
-    match node {
-        LayoutNode::Terminal { terminal_id: Some(id), .. } => {
-            out.insert(id.clone());
-        }
-        LayoutNode::Split { children, .. } | LayoutNode::Tabs { children, .. } => {
-            for child in children {
-                collect_terminals(child, out);
-            }
-        }
-        _ => {}
+/// Take the app's saved workspace into the project list when the server
+/// keeps none yet (its first start; a workspace that was unreadable).
+fn ensure_registry(layouts: &LayoutStore, context: &ServerContext) {
+    if !layouts.registry_ready()
+        && let Some(data) = saved_workspace()
+    {
+        layouts.import_workspace(context, &data);
     }
+}
+
+/// A terminal running `command` (a hook's terminal action) in `cwd`, with
+/// the app's terminal environment and `env`.
+fn spawn_command(context: &ServerContext, cwd: &str, command: &str, env: &HashMap<String, String>) -> Result<String, String> {
+    let settings = notmux_config::settings::load_settings();
+    let terminal_id = uuid::Uuid::new_v4().to_string();
+    let mut terminal_env = settings.terminal_env.clone();
+    terminal_env.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let shell = notmux_terminal::shell_config::ShellType::for_command(command.to_string());
+    let builder = PtyManager::shell_command(&terminal_id, &shell, cwd, &terminal_env).map_err(|e| e.to_string())?;
+    let exact = exact_command(&terminal_id, &builder, &terminal_env, &[]);
+    context
+        .spawn(&terminal_id, exact, false, TermSize::default())
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(terminal_id)
 }
 
 /// The exact command for the server: the server's own environment without
@@ -239,11 +286,6 @@ impl ServerHost {
         let Some(layouts) = &self.layouts else {
             return;
         };
-        if !layouts.has(&placement.project_id)
-            && let Some(saved) = saved_app_project(&placement.project_id)
-        {
-            layouts.seed(&self.context, saved);
-        }
         let root = placement.root_terminal_id.as_deref();
         let previous = root.and_then(|root| {
             runtime
@@ -326,9 +368,6 @@ impl Host for ServerHost {
         if let Some(found) = self.layouts.as_ref().and_then(|l| l.project_of_pane(terminal_id)) {
             return Some(found);
         }
-        if let Some((id, path, _)) = app_projects().into_iter().find(|(_, _, ids)| ids.contains(terminal_id)) {
-            return Some((id, path));
-        }
         let cwd = self.terminal(terminal_id)?.cwd?;
         Some((format!("{DIR_PROJECT}{cwd}"), cwd))
     }
@@ -337,13 +376,7 @@ impl Host for ServerHost {
         if let Some(dir) = project_id.strip_prefix(DIR_PROJECT) {
             return Some(dir.to_string());
         }
-        if let Some(path) = self.layouts.as_ref().and_then(|l| l.project_path(project_id)) {
-            return Some(path);
-        }
-        app_projects()
-            .into_iter()
-            .find(|(id, _, _)| id == project_id)
-            .map(|(_, path, _)| path)
+        self.layouts.as_ref().and_then(|l| l.project_path(project_id))
     }
 
     fn focused_project(&self) -> Option<String> {
@@ -602,7 +635,10 @@ impl ServerOrchestration {
             };
         };
         match request {
-            LayoutRequest::List => layouts.list(),
+            LayoutRequest::List => {
+                ensure_registry(layouts, context);
+                layouts.list()
+            }
             LayoutRequest::Push { project, base } => layouts.push(context, project, base),
             LayoutRequest::Remove { project_id } => {
                 layouts.remove(context, &project_id);
@@ -631,6 +667,34 @@ impl ServerOrchestration {
         }
     }
 
+    /// A project list request (clients, the CLI).
+    fn registry(&self, request: RegistryRequest) -> RegistryResponse {
+        let (Some(layouts), Some(context)) = (self.layouts.get(), self.context.get()) else {
+            return RegistryResponse::Error {
+                code: "unavailable".into(),
+                message: "the project list is still starting".into(),
+            };
+        };
+        ensure_registry(layouts, context);
+        match request {
+            RegistryRequest::Get => RegistryResponse::Registry {
+                registry: layouts.registry(),
+            },
+            RegistryRequest::Push { registry, base } => layouts.push_registry(context, registry, base),
+            RegistryRequest::Op { op } => {
+                let shell = |cwd: &str| spawn_shell(context, cwd);
+                let command = |cwd: &str, command: &str, env: &HashMap<String, String>| spawn_command(context, cwd, command, env);
+                let kill = |terminal: &str| context.kill(terminal);
+                let terminals = super::project_ops::Terminals {
+                    shell: &shell,
+                    command: &command,
+                    kill: &kill,
+                };
+                super::project_ops::execute(layouts, context, op, &terminals)
+            }
+        }
+    }
+
     /// A board request: show a project's board, plan and order tickets,
     /// hand one out.
     fn board(&self, caller: Caller, request: BoardRequest) -> Result<ServerResponse, AgentError> {
@@ -646,6 +710,11 @@ impl ServerOrchestration {
                 .ok_or_else(|| AgentError::usage("give --project: this terminal belongs to no project"))
         };
         let planner = || runtime.store().read(|m| m.planner_of(&caller));
+        // The board belongs to the project, not to one of its worktrees.
+        let board_owner = |project_id: String| match self.layouts.get() {
+            Some(layouts) => layouts.main_project_of(&project_id),
+            None => project_id,
+        };
         let broadcast = |project_id: &str| {
             let event = OrchestrationEvent::Board {
                 project_id: project_id.to_string(),
@@ -850,6 +919,38 @@ impl ServerOrchestration {
 impl ServerExtension for ServerOrchestration {
     fn started(&self, context: ServerContext) {
         let layouts = Arc::new(LayoutStore::open(Some(super::orchestration_dir().join("layouts.json"))));
+        let alive = context.clone();
+        layouts.set_liveness(move |terminal| alive.is_live(terminal));
+        // A project made for a new pane (the TUI's "new") runs the app's
+        // on_project_open hook, as the app's "Add Project".
+        layouts.set_new_project_hook(|record| {
+            let global = notmux_config::settings::load_settings().hooks;
+            notmux_hooks::fire_on_project_open_in(
+                &record.hooks,
+                &record.id,
+                &record.name,
+                &record.path,
+                None,
+                None,
+                &global,
+                None,
+                None,
+            );
+        });
+        ensure_registry(&layouts, &context);
+        // The TUI's former workspaces (`tui:` projects) are listed projects
+        // now; their terminals keep running. Only into a list the server
+        // keeps (else at a later start).
+        if layouts.registry_ready() {
+            let listing = context.clone();
+            layouts.fold_own_projects(&context, &|terminal| {
+                listing
+                    .list()
+                    .into_iter()
+                    .find(|t| t.terminal_id == terminal)
+                    .and_then(|t| t.cwd)
+            });
+        }
         let _ = self.layouts.set(layouts.clone());
         // Runs whose terminal survived (an upgrade, an app restart) keep
         // running; the others were interrupted.
@@ -882,9 +983,37 @@ impl ServerExtension for ServerOrchestration {
                 format!(r#"{{"type":"error","code":"internal","message":"cannot encode the answer: {e}"}}"#)
             });
         }
+        if let Ok(envelope) = serde_json::from_str::<RegistryEnvelope>(body)
+            && envelope.kind == notmux_state::registry::REQUEST_KIND
+        {
+            let response = self.registry(envelope.request);
+            return serde_json::to_string(&response).unwrap_or_else(|e| {
+                format!(r#"{{"type":"error","code":"internal","message":"cannot encode the answer: {e}"}}"#)
+            });
+        }
         if let Ok(envelope) = serde_json::from_str::<notmux_core::remote_project::ProjectEnvelope>(body)
             && envelope.kind == notmux_core::remote_project::REQUEST_KIND
         {
+            // Changes of the project list are the server's (as for local
+            // clients), not the app's.
+            if let notmux_core::remote_project::ProjectRequest::Action { action } = &envelope.request
+                && let Some(op) = registry_op_of(action)
+            {
+                // The app's answers name a new folder `folder_id`.
+                let key = if matches!(op, ProjectOp::CreateFolder { .. }) { "folder_id" } else { "project_id" };
+                let response = match self.registry(RegistryRequest::Op { op }) {
+                    RegistryResponse::Done { project } => notmux_core::remote_project::ProjectResponse::Ok {
+                        value: project.map(|id| serde_json::json!({ key: id })),
+                    },
+                    RegistryResponse::Error { message, .. } => {
+                        notmux_core::remote_project::ProjectResponse::Error { message }
+                    }
+                    _ => notmux_core::remote_project::ProjectResponse::Ok { value: None },
+                };
+                return serde_json::to_string(&response).unwrap_or_else(|e| {
+                    format!(r#"{{"type":"error","message":"cannot encode the answer: {e}"}}"#)
+                });
+            }
             let response = super::remote_projects::handle(
                 &self.projects,
                 self.layouts.get().map(|l| l.as_ref()),
@@ -971,9 +1100,11 @@ mod tests {
             ], "project_order": ["shop"]}"#,
         )
         .map_err(|e| e.to_string())?;
-        assert_eq!(board_owner_in(&data, "wt"), "shop");
-        assert_eq!(board_owner_in(&data, "shop"), "shop");
-        assert_eq!(board_owner_in(&data, "dir:/tmp"), "dir:/tmp");
+        let layouts = LayoutStore::open(None);
+        layouts.import_workspace(&ServerContext::detached(), &data);
+        assert_eq!(layouts.main_project_of("wt"), "shop");
+        assert_eq!(layouts.main_project_of("shop"), "shop");
+        assert_eq!(layouts.main_project_of("dir:/tmp"), "dir:/tmp");
         Ok(())
     }
 

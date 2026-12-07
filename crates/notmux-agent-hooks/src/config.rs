@@ -87,6 +87,15 @@ impl ConfigFile {
 /// Stage all files before publishing any. If a later replacement fails, restore
 /// earlier files only while they still contain our write, never over a user's edit.
 pub(super) fn commit(changes: &[(&ConfigFile, String)]) -> Result<(), String> {
+    // A trial notes the changes and writes nothing.
+    if super::in_trial() {
+        for (file, text) in changes {
+            if file.original.as_deref() != Some(text) {
+                super::note_write(file.original.as_deref().map(str::as_bytes));
+            }
+        }
+        return Ok(());
+    }
     let mut staged = Vec::new();
     for (file, text) in changes {
         if file.original.as_deref() == Some(text) {

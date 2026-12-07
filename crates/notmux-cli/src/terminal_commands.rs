@@ -196,43 +196,6 @@ fn fail(e: String) -> i32 {
 
 // ── Subcommands ─────────────────────────────────────────────────────────────
 
-pub fn cli_projects(args: &[String]) -> i32 {
-    let parsed = parse_args(args);
-    let token = match ensure_token() {
-        Ok(t) => t,
-        Err(e) => return fail(e),
-    };
-    let state = match fetch_state(&token) {
-        Ok(s) => s,
-        Err(e) => return fail(e),
-    };
-    if parsed.json {
-        let rows: Vec<_> = state
-            .projects
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "id": p.id,
-                    "name": p.name,
-                    "path": p.path,
-                    "focused": state.focused_project_id.as_deref() == Some(p.id.as_str()),
-                })
-            })
-            .collect();
-        println!("{}", serde_json::json!(rows));
-    } else {
-        for p in &state.projects {
-            let focused = if state.focused_project_id.as_deref() == Some(p.id.as_str()) {
-                "*"
-            } else {
-                ""
-            };
-            println!("{}\t{}\t{}\t{}", p.id, p.name, p.path, focused);
-        }
-    }
-    0
-}
-
 pub fn cli_terminals(args: &[String]) -> i32 {
     let parsed = parse_args(args);
     let token = match ensure_token() {
@@ -849,36 +812,6 @@ pub fn cli_wait_output(args: &[String]) -> i32 {
             }));
         }
         std::thread::sleep(std::time::Duration::from_millis(opts.interval_ms));
-    }
-}
-
-pub fn cli_add_project(args: &[String]) -> i32 {
-    let parsed = parse_args(args);
-    let Some(path) = parsed.positional.first() else {
-        eprintln!("Usage: notmux add-project <path> [--name <name>]");
-        return 1;
-    };
-    let abs = match std::fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(e) => return fail(format!("invalid path {path}: {e}")),
-    };
-    let name = parsed.name.unwrap_or_else(|| {
-        abs.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| abs.display().to_string())
-    });
-    let token = match ensure_token() {
-        Ok(t) => t,
-        Err(e) => return fail(e),
-    };
-    let payload = serde_json::json!({
-        "action": "add_project",
-        "name": name,
-        "path": abs.to_string_lossy(),
-    });
-    match post_action(&token, &payload) {
-        Ok(_) => 0,
-        Err(e) => fail(e),
     }
 }
 
