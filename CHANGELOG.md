@@ -6,6 +6,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-07
+
+### Added
+
+- The session server keeps the project list (projects and their folders,
+  `orchestration/layouts.json`): the app, `notmux tui`, the CLI and apps on
+  other machines show the same list and ask the server for changes; project
+  and worktree hooks run there, whether or not the app is open.
+- `notmux tui`: "new" opens the app's Add Project dialog in the terminal,
+  with a small folder browser (`..`, ↑↓, ↵/→ open, ← up, double click) and a
+  search below the path.
+- `notmux tui`: "Rename Project" in the project menu.
+- `notmux tui`: a settings dialog (theme, indicators, sound, toasts) with
+  herdr's agent integrations: which agent hooks are installed, outdated or
+  missing, installed with Enter.
+- `notmux tui`: dropping a stack's tab on its own pane's edge pulls it out.
+- `notmux tui`: the agent row shows the agent's name from `notmux agent
+  start <name>` / `agent rename` (else its kind), as herdr; a project without
+  a git repository shows `no git` on its second line.
+- `notmux server status` shows the server's open file descriptors and warns
+  close to the limit.
+
+### Changed
+
+- The session server decides the agent state for every client (hooks first,
+  the screen fills the gaps): the app and `notmux tui` show the same. A
+  finished turn stays `done` until a key, click or paste in the pane; Esc or
+  Ctrl+C there ends a running turn.
+- A tab holds one pane, as in the app: dropping on the edge of a stacked
+  pane splits the whole stack; older layouts with splits in tabs are
+  flattened.
+
+### Fixed
+
+- The session server no longer leaks PTY descriptors at every `server
+  upgrade` (they were not close-on-exec): after many upgrades it ran out of
+  descriptors, agents blinked in and out of listings and no client could
+  connect. On macOS it raises its descriptor limit to 8192, as herdr.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

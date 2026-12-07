@@ -99,6 +99,17 @@ reaches every client as a `layout_changed` event. The orchestrator uses the
 same operations (`notmux pane …`, `notmux layout …`). Saved in
 `<config dir>/orchestration/layouts.json`.
 
+The server keeps the **project list** too (projects with their folders,
+colors, worktrees and hooks; the sidebar order): it takes it from the app's
+`workspace.json` once, at its first start, and keeps it from then on. Every
+client shows it — the app, `notmux tui` (also of other machines over SSH),
+`notmux project …` — and every change reaches every client as a
+`registry_changed` event. The app sends its own changes (on the revision it
+knows); adding, deleting, renaming projects, folders and colors, and
+creating and closing worktrees (`notmux project …`, `notmux worktree …`, the
+TUI's project menu, apps on other machines) the server carries out itself,
+with the app's lifecycle hooks, whether or not the app runs.
+
 The server starts on demand and exits by itself after 30 seconds without
 terminals and without clients.
 
@@ -145,9 +156,16 @@ ssh bridge ──┘   (0600, uid-checked)  └── PTY ── …
   queries through it. When a client disconnects, its terminals take the size
   of the client active before it.
 - **Server-side screen**: the server runs its own emulator per terminal. It
-  answers `read`, detects agents (from the foreground process and the same
-  screen rules as the app) and reports their state in listings — for every
-  client, over SSH too.
+  answers `read`, detects agents (from the foreground process) and decides
+  their state, reported in listings — for every client, over SSH too; the
+  app and `notmux tui` only show it (`pty_server/lifecycle.rs`). Hooks
+  first: what an agent's hooks report holds; the screen rules decide while
+  no hook has reported, and under a reported `blocked` a rule that shows
+  working or idle (not the idle fallback) ends the dialog. A reported
+  `done` stays `done` until a client sends `seen` (a key, click or paste
+  in the pane) or a new turn starts; a client's `interrupt` (Esc, Ctrl+C in
+  the pane) ends a running turn. Both go with `SetAgentState`, so an older
+  server only logs them.
 - **Listing**: terminals are listed in start order, with the foreground
   process's command line, its current directory (after a `cd`; macOS and
   Linux — also what a restored terminal starts in) and the agent state.
@@ -186,6 +204,19 @@ terminal (with the reason); it failed and no server answers (terminals saved
 on disk come back at the next start); or the outcome is unknown after 20 s.
 `notmux server status` shows whether this platform supports the handoff
 (`live handoff`, `live_handoff` in `--json`).
+
+Every descriptor the server keeps is close-on-exec, so neither `ps` nor the
+next server at an upgrade inherits the terminals' PTYs (descriptors that an
+older server leaked are marked so at start and end with the next upgrade).
+On macOS the server raises its soft limit of open files to 8192, as herdr
+does. `notmux server status` shows `descriptors <open> of <limit>` and warns
+from four fifths of the limit on; the server log warns at the same mark. At
+the limit the server can start no program and accept no client.
+
+Agent hooks in a terminal record their sessions in the server's config
+directory: the server gives every terminal its `NOTMUX_CONFIG_DIR` unless the
+command names one. Records an older version wrote to `~/.config/notmux`
+are read while the server's own store does not exist yet.
 
 On another machine, `notmux server upgrade --ssh <host> [--remote-command
 <path>]` runs the upgrade there with the notmux installed on that host —

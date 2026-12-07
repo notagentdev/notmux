@@ -31,26 +31,33 @@ terminal of the same server, the client never shows its own terminal.
   holds one or more terminals as tabs (the app's tab groups), one shown.
   There is no tab bar above the layout; each place has its own tab strip.
 - **Agent states** (herdr's): `●` yellow working, `●` red blocked (needs
-  you), `●` teal done (finished while you did not look), `○` green idle
-  (seen), `·` unknown. Done turns idle once the pane was visible. States come
-  from the server, so they work for remote machines too.
+  you), `●` teal done (finished, not looked at), `○` green idle (seen),
+  `·` unknown. The server decides them for every client, the app
+  included: done turns idle once a key, a click or a paste went into the
+  pane (here or in the app); Esc or Ctrl+C in the pane ends a running turn.
+  They work for remote machines too.
 
 ## Screen
 
-- **Sidebar** (26 columns, `prefix+b`): **Projects** above — the NotMux
-  app's projects from `workspace.json` in the same config directory, as the
-  app lists them: folders with their projects, worktrees under their main
-  project, the project's colored folder icon, its name, its terminal count,
-  the worktree count and the rolled-up agent state. Projects do not expand:
-  the agents are listed below. Clicking a project opens it with the app's
-  layout of it (splits with their sizes, tab groups as stacks) — the
-  same terminals, when the app runs on the session server
-  (`NOTMUX_SESSION_BACKEND=server` or the "NotMux server" backend); a
-  project without running terminals opens a shell in its directory. Changes
-  to the app's layout are followed within two seconds; until then the
-  arrangement made here (moved, stacked, added tabs) stays, and tabs added
-  here are kept when the app's layout changes. Workspaces of this client
-  only follow under "this terminal". **Agents** below — every agent with
+- **Sidebar** (26 columns, `prefix+b`): **Projects** above — the project
+  list the session server keeps (the same as in the app and for `notmux
+  project`), as the app lists it: folders with their projects, worktrees
+  under their main project, the project's colored folder icon, its name and
+  the rolled-up agent state. Every other connected machine's projects
+  follow under `@ <machine>`, from that machine's server. Clicking a project
+  shows its tree; a project without panes shows "Start Terminal". Deleting,
+  renaming ("Rename Project") and worktrees (the project menu) are carried
+  out by the project's server, whether or not the app runs. "new"
+  (`shift+n`) opens the app's "Add Project" dialog with a small open
+  dialog in it: target machine (when several), name, path, a search and
+  the path's folders (`..` first; this machine only). `↑↓` select a folder,
+  `↵`/`→` or a double click open it (its first folder is selected next),
+  `←` goes up; typing in the search lists the folders below the path whose
+  name holds it (nearest first, four levels deep). The name follows the
+  folder until it is typed. Without a selected folder `↵ add` lets the
+  machine's server make the project with a terminal; `esc` drops the
+  selection, then closes; `tab` changes the field. The server's own
+  workspaces follow under "workspaces". **Agents** below — every agent with
   machine (when several), workspace, name and state, local and on SSH
   machines. The last row shows the mode (PREFIX, NAVIGATE, RESIZE, COPY),
   disconnected machines and a named session, else the help key.
@@ -65,16 +72,18 @@ terminal of the same server, the client never shows its own terminal.
   name and `×` (close), the shown tab raised (in the accent colour in the
   focused pane), `+` for a new tab in that stack. `@host` when several
   machines are connected; `↑n` while scrolled back.
-- **The arrangement comes from the server**: a workspace of an app project,
-  and this client's own workspaces on this machine (kept as `tui:`
-  projects), show the session server's tree. Dragging, splitting, new tabs,
+- **The arrangement comes from the server**: a workspace of a listed
+  project, and the workspaces made here (kept as `tui:` projects), show the
+  tree of their machine's session server. Dragging, splitting, new tabs,
   closing, swapping, resizing (keys and dragged separators) and switching
   tabs go to the server as operations and come back as the new tree — in
   the app and every other client at the same time; the focus is shared as
   well. The orchestrator arranges the same trees with `notmux pane …` (see
   [Agent orchestration](agent-orchestration.md#arranging-panes)).
-  Workspaces of SSH machines stay this client's own. Pane names given here
-  and zoom stay in this client.
+  SSH machines work the same way through their own server; only a machine
+  whose server is older than this client gets workspaces of this client's
+  own. This client keeps where it looks and its sidebar in
+  `<config dir>/tui-view.json`.
 - **Orchestrated workers**: the server places a worker beside its root —
   the first splits the root to the right, later ones go below the previous
   worker (notherdr's placement); a root opened with `lead` becomes a tab on
@@ -115,7 +124,7 @@ The defaults are herdr's. Prefix: **`ctrl+b`**, then:
 | `n` / `p`, `1`–`9` | next / previous tab, tab n of the focused stack |
 | `shift+t` / `shift+x` | rename / close the shown tab (= the pane) |
 | `shift+p` | rename pane |
-| `shift+n` | new workspace |
+| `shift+n` | new project (the "Add Project" dialog) |
 | `shift+g` | new git worktree workspace (asks for the branch) |
 | `shift+w` / `shift+d` | rename / close workspace |
 | `w` | workspace navigation: `up`/`down` pick, `enter` switch, `1`–`9` jump, `h/j/k/l` move focus, `esc` leave |
@@ -123,7 +132,7 @@ The defaults are herdr's. Prefix: **`ctrl+b`**, then:
 | `o` | go to the latest notification (an agent that finished or needs input) |
 | `b` | toggle the sidebar |
 | `shift+b` | the project's kanban board (opens a board pane beside the focused pane, or shows it) |
-| `s` | settings (theme, sidebar, reload config) |
+| `s` | settings dialog (theme, indicators, sound, toasts, integrations) |
 | `shift+r` | reload the config |
 | `?` | key help; `/` filters it |
 | `q` | detach — everything keeps running |
@@ -274,8 +283,9 @@ directory = "~/.notmux/worktrees"       # default: <config dir>/worktrees
 ```
 
 **Sidebar tokens.** Agents: `state_icon`, `state_text`, `machine` (only with
-several machines), `workspace`, `tab`, `pane` (a name you gave), `agent`,
-`terminal_title`, `terminal_title_stripped`, `$name`. Spaces: `state_icon`,
+several machines), `workspace`, `tab`, `pane` (a name you gave), `agent` (the
+agent's name from `notmux agent start <name>` / `agent rename`, else its
+kind), `terminal_title`, `terminal_title_stripped`, `$name`. Spaces: `state_icon`,
 `state_text`, `workspace`, `branch`, `git_status`, `$name`. Values are joined
 by ` · ` (one space after `state_icon`); missing values and empty rows
 disappear. A token can be a table with `fg`, `bold`, `dim` and up to 16
@@ -306,8 +316,19 @@ Key names: `ctrl`, `alt`, `shift`, `cmd` with letters, digits, `enter`,
 `pagedown`, `f1`–`f24`, and `minus`, `plus`, `comma`, `period`,
 `ampersand`, `backtick`, `slash`, … `1..9` binds an indexed action.
 Problems in the file are shown when the client starts or reloads; they never
-stop it. Choosing a theme in settings writes `theme.name` and keeps the rest
-of the file.
+stop it. The settings dialog (herdr's) has a tab per section: theme,
+indicators, sound and toasts. `tab`/`←→` change the section, `↑↓` select
+(a theme shows at once), `↵` applies, `esc` closes; a mouse click on a tab
+or a choice works as well. Applying writes `theme.name`,
+`ui.status_indicators`, `ui.sound.enabled` or `ui.toast.delivery` and keeps
+the rest of the file, comments included; a theme applied closes the dialog,
+`esc` brings back the theme it opened with. "integrations" lists every
+agent notmux installs hooks for (claude, codex, notagent, notagent-lite,
+opencode, pi, antigravity, cursor, kimi): installed, update available
+(ours from another notmux), available (set up here, not installed) or not
+found. The state comes from a trial run of the installer that writes
+nothing; `↵ install` (shown only when an agent needs it) installs those and
+reads the list again.
 
 Custom commands get `NOTMUX_BIN_PATH`, `NOTMUX_ACTIVE_WORKSPACE`,
 `NOTMUX_ACTIVE_TAB`, `NOTMUX_ACTIVE_TERMINAL_ID` and

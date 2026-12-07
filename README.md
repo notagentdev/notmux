@@ -126,6 +126,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 ### Agent State
 - **Lifecycle state per terminal** - Every terminal that hosts a coding agent carries a state: `working`, `blocked` (needs a decision), `done` (finished, not yet looked at), `idle`, or `unknown`
 - **Sidebar rollup** - Project rows show the most urgent state of their terminals, so a blocked agent in a project that is scrolled or collapsed out of view is still visible
+- **One state for every client** - With the session server the server decides the state, and the app and `notmux tui` show the same; a finished turn stays `done` until you press a key, click or paste in the pane, and Esc or Ctrl+C there ends a running turn
 - **Hooks first, screen second** - Agent hooks (`notmux hooks setup`) report state authoritatively; for agents without hooks herdr's detection manifests read the visible screen (22 agents, among them Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Pi, Kimi Code, Antigravity, Qwen Code and GitHub Copilot)
 - **Scriptable** - `notmux wait --until blocked` blocks until an agent needs you, `notmux wait-output --regex` waits for screen text, `notmux agent-explain` shows how a state was determined, and every transition lands in the event log
 
@@ -174,7 +175,7 @@ notmux action '<json>'               # any raw ActionRequest
 notmux events --follow               # tail the event log
 notmux pane list                     # the panes of a project (also move, swap, split, resize)
 notmux pane zoom self                # zoom a pane (also current, neighbor, edges, rename, process-info)
-notmux project list                  # the app's projects (also get, add, focus, rename, delete)
+notmux project list                  # the server's projects (also get, add, focus, rename, delete)
 notmux worktree create --branch feature/x --project shop --focus   # a git worktree as a project (also list, close [--merge])
 notmux machine add devbox            # machines over SSH (also list, remove, status, connect)
 notmux server status                 # the session server (see below)
@@ -196,7 +197,8 @@ the session backend in Settings → Terminal, or start the app with
 `NOTMUX_SESSION_BACKEND=server`.
 
 - **Server-side screen** - The server runs its own emulator per terminal: it renders the screen, answers the program's queries, detects agents and their state, and keeps selection, scroll position and Kitty graphics per terminal for every client
-- **Many clients at once** - The app, any number of `notmux tui` windows and the CLI attach to the same server; pane layouts, focus, zoom, pane names and the sidebar order are shared between them
+- **Many clients at once** - The app, any number of `notmux tui` windows and the CLI attach to the same server; the project list, pane layouts, focus, zoom, pane names and the sidebar order are shared between them
+- **The server keeps the projects** - Projects and their folders live in the server (`orchestration/layouts.json`); the app, `notmux tui`, the CLI and apps on other machines show them and ask for changes, and the project hooks run there whether or not the app is open
 - **Sizes follow you** - A terminal shown by several clients takes the size of the client you work in (your latest input, the app window in front), as herdr's foreground client; when that client leaves, the one active before takes over
 - **Upgrades without stopping terminals** - `notmux server upgrade` hands every PTY to a server of the new version
 - **Restore after a restart** - The server saves its terminals and their rendered history; after a stop, crash or reboot they come back, and agent conversations are resumed (`claude --resume`, `codex resume`, …)
@@ -204,7 +206,7 @@ the session backend in Settings → Terminal, or start the app with
 - **Without any window** - `notmux server spawn|send|keys|read|wait|kill` drive terminals from scripts; named sessions (`--session work`) are separate servers
 
 ```bash
-notmux server status     # version, pid, socket, running and restorable terminals
+notmux server status     # version, pid, socket, terminals, open file descriptors
 notmux server list       # terminals: id, pid, state, size, clients, command, cwd
 notmux server agents     # terminals running an agent, with its state
 notmux server upgrade    # move every terminal to a server of this version
@@ -220,8 +222,10 @@ A terminal client for the session server, modelled on herdr's TUI. It runs in
 any terminal and organises the terminals of this machine and other machines in
 workspaces of tabs of split panes; detaching leaves every terminal running.
 
-- **Sidebar** - The NotMux projects (drag-and-drop to reorder), workspaces with their most urgent agent state, git branch and ahead/behind, and every agent
-- **Projects as in the app** - The project menu creates, merges and closes worktrees, folds worktree groups and closes a project's panes; a closed last pane leaves the middle with a "Start Terminal" button, as the app's empty project
+- **Sidebar** - The NotMux projects (drag-and-drop to reorder) with their most urgent agent state and git branch with ahead/behind (`no git` for a folder without a repository), and every agent with its name from `notmux agent start <name>`
+- **Projects as in the app** - "new" opens the app's Add Project dialog with a small folder browser and a search below the path; the project menu renames a project, creates, merges and closes worktrees, folds worktree groups and closes a project's panes; a closed last pane leaves the middle with a "Start Terminal" button, as the app's empty project
+- **Panes as in the app** - Splits and tab stacks follow the app's layout; dropping a stack's tab on its own pane's edge pulls it out
+- **Settings dialog** - Theme, indicators, sound, toasts and the agent integrations (hooks for Claude Code, Codex, OpenCode, Pi, Cursor, Kimi and more: installed, outdated, missing; installed with Enter)
 - **herdr's keymap** - Prefix key, navigate, resize and copy modes, a go-to picker, rename dialogs, pane swap and border dragging, context menus and popups
 - **Agent attention** - The pane's frame flashes when an agent finishes or needs input (`flash_panes`, on by default); toasts, terminal or system notifications and sounds for background agents
 - **Kitty graphics**, a git panel, board panes, custom commands and plugins
@@ -328,7 +332,9 @@ Settings are stored in `~/.config/notmux/`:
 | File | Purpose |
 |------|---------|
 | `settings.json` | Theme, font, shell, scrollback, hooks, and other preferences |
-| `workspace.json` | Projects, layouts, and terminal state |
+| `workspace.json` | The app's view (widths, focus, pinned view); its projects and layouts until the session server takes them over |
+| `orchestration/layouts.json` | The session server's project list and pane trees |
+| `tui-view.json` | What `notmux tui` shows and its sidebar |
 | `keybindings.json` | Custom keyboard shortcuts |
 | `notmux.yaml` (project root) | Project services and Docker Compose configuration |
 
