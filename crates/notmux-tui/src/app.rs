@@ -26,31 +26,70 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use ratatui::DefaultTerminal;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use notmux_core::api::ActionRequest;
+use notmux_state::registry::ProjectOp;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+pub(crate) mod add_project;
 pub(crate) mod board;
 pub(crate) mod git_panel;
+pub(crate) mod settings;
 mod shared;
 
 pub(crate) const MESSAGE_TTL: Duration = Duration::from_secs(4);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// notherdr's resource bar refresh.
 const RESOURCES_INTERVAL: Duration = Duration::from_secs(2);
-/// How long an action handed to the app may take (the server gives a
-/// worktree 90 s).
-const APP_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a project list change may take (worktrees run git and hooks).
+const PROJECT_OP_TIMEOUT: Duration = Duration::from_secs(120);
 const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
-/// Key under which the layout is stored on the server.
-const LAYOUT_KEY: &str = "tui";
-/// Terminals placed in tabs automatically on a first start.
-const AUTO_TABS: usize = 9;
+/// Key under which older versions stored this client's view on the server
+/// (read once, when the view file does not exist yet).
+const OLD_LAYOUT_KEY: &str = "tui";
+/// This client's view, in the config directory: presentation, the
+/// client's own (herdr's runtime/client boundary), not the server's.
+const VIEW_FILE: &str = "tui-view.json";
 /// Share of a split one resize step moves.
 const RESIZE_STEP: f32 = 0.05;
+
+/// What this client keeps of its own (in [`VIEW_FILE`]): where it looks
+/// and its chrome. The arrangement of every machine's projects is its
+/// server's; only workspaces of a machine whose server keeps none (older
+/// than this client) are kept here. Reads the layout older versions stored
+/// (its field names).
+#[derive(Default, Serialize, Deserialize)]
+struct SavedView {
+    /// The project shown (herdr's per-client location).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sidebar_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sidebar_split: Option<f32>,
+    /// Workspaces of other machines.
+    #[serde(default)]
+    workspaces: Vec<crate::layout::Workspace>,
+    /// Names given to panes of other machines.
+    #[serde(default)]
+    pane_names: std::collections::BTreeMap<String, String>,
+    /// Older versions: the active workspace's index.
+    #[serde(default, skip_serializing)]
+    active: usize,
+}
+
+impl SavedView {
+    fn from_json(json: &str) -> Self {
+        let mut view: SavedView = serde_json::from_str(json).unwrap_or_default();
+        if view.location.is_none() {
+            view.location = view.workspaces.get(view.active).and_then(|w| w.project.clone());
+        }
+        view
+    }
+}
 
 /// Where a machine's server runs; decides how new terminals are built.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,8 +142,26 @@ pub(crate) enum Hit {
     /// tabs (a new tab in that stack).
     StackTab(PaneRef),
     StackNew(PaneRef),
+    /// A group's tab (a split kept as one tab): shows it, by its first
+    /// pane; it is not dragged, as in the app.
+    StackGroup(PaneRef),
     GotoRow(usize),
     MenuItem(usize),
+    /// The settings dialog (a press elsewhere closes it), its section
+    /// tabs, its choices and its apply and close buttons.
+    SettingsPanel,
+    SettingsTab(settings::SettingsSection),
+    SettingsChoice(usize),
+    SettingsApply,
+    SettingsClose,
+    /// The "Add Project" dialog (a press elsewhere closes it), its fields,
+    /// its targets (index), its folder rows and its buttons.
+    AddProjectPanel,
+    AddProjectField(add_project::AddField),
+    AddProjectTarget(usize),
+    AddProjectEntry(usize),
+    AddProjectAdd,
+    AddProjectClose,
     /// A card of a board pane: column and row.
     BoardCard(PaneRef, usize, usize),
     /// A column of a board pane (its menu: plan, reload, show more).
@@ -147,7 +204,11 @@ pub(crate) struct TabDrag {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Prompt {
-    RenameWorkspace(usize),
+    /// A workspace (its index) and its project's key, taken when the prompt
+    /// opened: the project is renamed even when workspaces moved meanwhile.
+    RenameWorkspace(usize, Option<String>),
+    /// The app's "Rename Project" (project key).
+    RenameProject(String),
     RenamePane(PaneRef),
     NewWorktree,
     /// The branch of a new worktree of an app project (its id): the app's
@@ -178,7 +239,6 @@ pub(crate) enum MenuAction {
     /// Focus the pane (if any), then run the action.
     Run(Option<PaneRef>, Action),
     RunOnWorkspace(usize, Action),
-    Theme(&'static str),
     /// Open the project (project id), then run the action in it.
     RunOnProject(String, Action),
     /// Open the project (project id).
@@ -198,6 +258,10 @@ pub(crate) enum MenuAction {
     ClearPaneName(PaneRef),
     /// Ask before closing every pane of the project (project id).
     CloseProject(String),
+    /// The app's "Delete Project": the app removes the project (project id).
+    DeleteProject(String),
+    /// The app's "Rename Project": ask for the name (project id).
+    RenameProject(String),
 }
 
 pub(crate) struct Menu {
@@ -237,6 +301,10 @@ pub(crate) enum Mode {
     },
     Confirm(Confirm),
     Menu(Menu),
+    /// herdr's settings dialog.
+    Settings(settings::Settings),
+    /// The app's "Add Project" dialog ("new").
+    AddProject(add_project::AddProject),
 }
 
 /// An entry of the sidebar's top list.
@@ -343,6 +411,47 @@ fn with_identity(
     command
 }
 
+/// The server's agent names (`agent start <name>`, `agent rename`) by
+/// terminal id; empty when the server cannot tell.
+fn agent_names(client: &ServerClient) -> HashMap<String, String> {
+    use notmux_core::automation::AutomationRequest;
+    use notmux_core::orchestration::{ServerRequest, ServerResponse};
+    let Ok(body) = serde_json::to_string(&ServerRequest::Automation {
+        request: AutomationRequest::List,
+        caller_terminal: None,
+    }) else {
+        return HashMap::new();
+    };
+    match client.extension(&body, Duration::from_secs(5)).map(|answer| serde_json::from_str(&answer)) {
+        Ok(Ok(ServerResponse::Automation { result })) => names_from(&result),
+        _ => HashMap::new(),
+    }
+}
+
+/// The names in an `agent list` answer.
+fn names_from(result: &serde_json::Value) -> HashMap<String, String> {
+    let agents: Vec<notmux_core::automation::AgentView> = result
+        .get("agents")
+        .and_then(|agents| serde_json::from_value(agents.clone()).ok())
+        .unwrap_or_default();
+    agents
+        .into_iter()
+        .filter_map(|agent| Some((agent.terminal_id, agent.name.filter(|n| !n.is_empty())?)))
+        .collect()
+}
+
+impl App {
+    /// herdr's agent label: the agent's name when it has one, else what it
+    /// is.
+    pub(crate) fn agent_label(&self, pane: &PaneRef, info: &TerminalInfo) -> String {
+        self.machine_index(&pane.host)
+            .and_then(|index| self.agent_names.get(index))
+            .and_then(|names| names.get(&pane.id))
+            .cloned()
+            .unwrap_or_else(|| label(info))
+    }
+}
+
 /// What a terminal runs: its agent, else its foreground program.
 pub(crate) fn label(info: &TerminalInfo) -> String {
     if let Some(kind) = &info.agent_kind {
@@ -381,18 +490,20 @@ pub struct App {
     /// Machines whose connection is gone.
     pub(crate) down: Vec<bool>,
     events: Receiver<(usize, ClientEvent)>,
-    /// Listings, with the time each was asked for.
-    lists: Receiver<(usize, Instant, Vec<TerminalInfo>)>,
+    /// Listings, with the time each was asked for, and the agent names.
+    lists: Receiver<(usize, Instant, Vec<TerminalInfo>, HashMap<String, String>)>,
     /// Resource usage answers per machine.
     resource_answers: Receiver<(usize, Option<ResourceUsage>)>,
-    /// Actions handed to the app (worktrees): where their threads answer,
-    /// and the answers.
-    app_action_tx: Sender<String>,
-    app_action_answers: Receiver<String>,
+    /// Project list changes sent to the server (they may take a while):
+    /// where their threads answer, and the answers.
+    project_op_tx: Sender<String>,
+    project_op_answers: Receiver<String>,
     /// Each machine's last resource usage (`None`: not known).
     pub(crate) resources: Vec<Option<ResourceUsage>>,
     /// Every terminal of every machine, in each server's start order.
     pub(crate) known: Vec<Vec<TerminalInfo>>,
+    /// Each machine's agent names (`agent start <name>`), by terminal id.
+    agent_names: Vec<HashMap<String, String>>,
     pub(crate) panes: HashMap<PaneRef, Pane>,
     pub(crate) layout: Layout,
     layout_changed: Option<Instant>,
@@ -416,23 +527,23 @@ pub struct App {
     pub(crate) entry_drag: Option<EntryDrag>,
     /// The mouse pointer shape last asked of the outer terminal (OSC 22).
     pointer: &'static str,
-    /// The project of the workspace shown last: the empty middle offers to
-    /// start a terminal in it again.
-    pub(crate) last_project: Option<String>,
+    /// The server project this client shows (herdr's per-client location):
+    /// its workspace, or an empty middle with "Start Terminal" while it has
+    /// no panes. The arrangement itself is the server's.
+    pub(crate) location: Option<String>,
+    /// A pane the server is about to show (opened or adopted here): it is
+    /// focused once its tree arrives. `rename`: then ask for the
+    /// workspace's name (`ui.prompt_new_workspace_name`).
+    want: Option<(PaneRef, bool)>,
     /// A tab being dragged.
     pub(crate) tab_drag: Option<TabDrag>,
     /// The pane a mouse press went to (for drags and releases).
     mouse_target: Option<PaneRef>,
     /// A text selection being made with the mouse.
     selecting: Option<PaneRef>,
-    /// The server's last agent state per terminal.
+    /// The server's last agent state per terminal (the server decides it,
+    /// `done` included: a finished turn until a client says it was seen).
     raw_status: HashMap<PaneRef, AgentStatus>,
-    /// Agents that finished while not visible: shown as done until seen.
-    pub(crate) unseen: HashSet<PaneRef>,
-    /// Agents whose turn ended (working or blocked → idle), as notherdr's
-    /// pending completions: the "Turn Complete" badge shows until a key or
-    /// a click goes into the pane, or the state changes again.
-    completions: HashSet<PaneRef>,
     /// Panes that asked for attention, latest last.
     pub(crate) notifications: Vec<PaneRef>,
     last_pane: Option<PaneRef>,
@@ -455,20 +566,22 @@ pub struct App {
     pub(crate) workspace_metadata: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     metadata_fetched: Option<Instant>,
     input_source: crate::inputsource::Switcher,
-    /// The NotMux app's projects (workspace.json).
-    pub(crate) projects: crate::projects::Projects,
-    projects_checked: Instant,
+    /// Each machine's project list (by machine index), as its server
+    /// keeps it.
+    pub(crate) projects: Vec<crate::projects::Projects>,
+    /// The NotMux config directory (this client's view file).
+    config_dir: std::path::PathBuf,
     /// The user works here (input): the next draw sends the sizes of the
     /// shown terminals as this client's, so they win over the other
     /// clients' (the server's foreground client). At most once a second.
     assert_sizes: bool,
     sizes_asserted: Option<Instant>,
-    /// Per project, the app's terminals last mirrored: the app layout is
-    /// mirrored again only when it changes, so the TUI's own arrangement
-    /// (stacked, moved, added panes) stays otherwise.
+    /// Per project (its key), the terminals last mirrored: the server's
+    /// tree is mirrored again only when it changes.
     mirrored: HashMap<String, std::collections::BTreeSet<PaneRef>>,
-    /// The arrangement the session server keeps (see `shared`).
-    shared: shared::Shared,
+    /// The arrangement each machine's session server keeps (by machine
+    /// index; see `shared`).
+    shared: Vec<shared::Shared>,
     /// Board panes: the boards shown and their selection.
     pub(crate) boards: board::Boards,
     /// The outer terminal's cell size in pixels (for Kitty images).
@@ -565,14 +678,14 @@ impl App {
                         }
                         let asked = Instant::now();
                         if let Ok(list) = client.list()
-                            && tx.send((index, asked, list)).is_err()
+                            && tx.send((index, asked, list, agent_names(&client))).is_err()
                         {
                             break;
                         }
                     }
                 })?;
         }
-        let (app_action_tx, app_action_answers) = std::sync::mpsc::channel();
+        let (project_op_tx, project_op_answers) = std::sync::mpsc::channel();
         let (resource_tx, resource_answers) = std::sync::mpsc::channel();
         for (index, machine) in machines.iter().enumerate() {
             let client = machine.client.clone();
@@ -598,6 +711,9 @@ impl App {
             .map(|m| m.client.list().unwrap_or_default())
             .collect();
         let down = vec![false; machines.len()];
+        // Each machine's project list and arrangement, by machine index.
+        let projects = machines.iter().map(|_| crate::projects::Projects::default()).collect();
+        let shared = machines.iter().map(|_| shared::Shared::default()).collect();
         let (mut config, problems) = config::Config::load(&options.config_dir);
         config.app_theme = options.app_theme.clone();
         let (keymap, key_problems) = config.keymap();
@@ -611,10 +727,11 @@ impl App {
             events,
             lists,
             resource_answers,
-            app_action_tx,
-            app_action_answers,
+            project_op_tx,
+            project_op_answers,
             // One entry per machine (`known` has one per machine as well).
             resources: vec![None; known.len()],
+            agent_names: vec![HashMap::new(); known.len()],
             known,
             panes: HashMap::new(),
             layout: Layout::default(),
@@ -633,13 +750,12 @@ impl App {
             last_divider_click: None,
             entry_drag: None,
             pointer: "default",
-            last_project: None,
+            location: None,
+            want: None,
             tab_drag: None,
             mouse_target: None,
             selecting: None,
             raw_status: HashMap::new(),
-            unseen: HashSet::new(),
-            completions: HashSet::new(),
             notifications: Vec::new(),
             last_pane: None,
             git: GitWatcher::start(),
@@ -652,12 +768,12 @@ impl App {
             workspace_metadata: Default::default(),
             metadata_fetched: None,
             input_source: crate::inputsource::Switcher::default(),
-            projects: crate::projects::Projects::new(&options.config_dir),
-            projects_checked: Instant::now(),
+            projects,
+            config_dir: options.config_dir.clone(),
             assert_sizes: false,
             sizes_asserted: None,
             mirrored: HashMap::new(),
-            shared: shared::Shared::default(),
+            shared,
             boards: board::Boards::default(),
             cell: cell_size(),
             outer_images: crate::kitty::Outer::default(),
@@ -687,20 +803,34 @@ impl App {
             id: terminal_id.to_string(),
         };
         if self.layout.locate(&pane).is_none() {
-            if !self.open(&pane) {
-                return;
+            // Not in a project yet: the server puts it into the shown one
+            // (else the project of its directory) and zooms it there; it is
+            // focused once it is there.
+            if self.adopt(&pane)
+                && let Some(index) = self.machine_index(&pane.host)
+            {
+                let _ = self.pane_op(
+                    index,
+                    notmux_layout::shared::PaneOp::Zoom {
+                        pane: pane.id.clone(),
+                        zoom: Some(true),
+                    },
+                );
             }
-            self.layout.add_tab(pane.clone());
+            return;
         }
         self.focus_pane(&pane);
         // A pane of a server project zooms through the server, which keeps
         // the zoom for every client.
-        if self.backed(&pane).is_some()
+        if let Some((index, _)) = self.backed_on(&pane)
             && self
-                .pane_op(notmux_layout::shared::PaneOp::Zoom {
-                    pane: pane.id.clone(),
-                    zoom: Some(true),
-                })
+                .pane_op(
+                    index,
+                    notmux_layout::shared::PaneOp::Zoom {
+                        pane: pane.id.clone(),
+                        zoom: Some(true),
+                    },
+                )
                 .is_ok()
         {
             return;
@@ -787,80 +917,243 @@ impl App {
         (count > 1 || own_name).then(|| self.tab_label(workspace, tab))
     }
 
-    /// Bring back the saved layout, start terminals left over from a
-    /// restart, and fall back to tabs for what runs (or a new shell).
+    /// Bring back this client's view (what it showed, the sidebar) and the
+    /// server's arrangement of every project; a first start opens a shell.
     fn restore_layout(&mut self) {
-        let saved = self
-            .machines
-            .first()
-            .and_then(|m| m.client.layout(LAYOUT_KEY).ok().flatten())
-            .and_then(|json| Layout::from_json(&json));
-        if let Some(saved) = saved {
-            self.layout = saved;
-            let known: Vec<PaneRef> = self.all_known().into_iter().map(|(p, _)| p).collect();
-            self.layout.retain(|p| known.contains(p));
-            for pane in self.layout.all_panes() {
-                if !self.open(&pane) {
-                    self.layout.remove_pane(&pane);
-                }
-            }
-        }
-        // The server's arrangement of every project (worker panes the
-        // orchestration opened while this client was away included); the
-        // app's projects with terminals on this server come first.
-        self.fetch_shared();
-        self.sync_projects();
-        if let Some(first) = self
-            .projects
-            .rows
-            .iter()
-            .find_map(|r| match r {
-                crate::projects::Row::Project(p) => self.layout.project_workspace(&p.id),
-                crate::projects::Row::Folder { .. } => None,
+        let view = std::fs::read_to_string(self.config_dir.join(VIEW_FILE))
+            .ok()
+            .or_else(|| {
+                self.machines
+                    .first()
+                    .and_then(|m| m.client.layout(OLD_LAYOUT_KEY).ok().flatten())
             })
-            && self.layout.workspace().and_then(|w| w.project.as_ref()).is_none()
+            .map(|json| SavedView::from_json(&json))
+            .unwrap_or_default();
+        self.layout.sidebar_width = view.sidebar_width;
+        self.layout.sidebar_split = view.sidebar_split;
+        // Every machine's arrangement (worker panes the orchestration
+        // opened while this client was away included) and project list.
+        for index in 0..self.machines.len() {
+            self.fetch_shared(index);
+        }
+        // Workspaces of this client's own are only kept for machines whose
+        // server keeps no arrangement; a server that keeps one gets the
+        // saved ones of its machine (an older client kept them).
+        let served = self.served_hosts();
+        self.layout.workspaces = view.workspaces.into_iter().filter(|w| w.project.is_none()).collect();
+        self.layout.pane_names = view
+            .pane_names
+            .into_iter()
+            .filter(|(key, _)| key.split_once('/').is_none_or(|(host, _)| !served.contains(host)))
+            .collect();
+        let known: Vec<PaneRef> = self.all_known().into_iter().map(|(p, _)| p).collect();
+        self.layout.retain(|p| known.contains(p));
+        for pane in self.layout.all_panes() {
+            if !self.open(&pane) {
+                self.layout.remove_pane(&pane);
+            }
+        }
+        self.hand_over_served();
+        self.location = view.location;
+        self.sync_projects();
+        // Without a saved place: the first listed project with panes here.
+        if self.location.is_none()
+            && let Some(first) = self.sidebar_rows().into_iter().find_map(|r| match r {
+                crate::projects::Row::Project(p) => self.layout.project_workspace(&p.id).map(|_| p.id),
+                crate::projects::Row::Folder { .. } | crate::projects::Row::Machine { .. } => None,
+            })
         {
-            self.layout.active = first;
+            self.show_project(&first);
         }
-        if self.layout.workspaces.is_empty() {
-            let candidates: Vec<PaneRef> = self
-                .all_known()
-                .into_iter()
-                .filter(|(_, info)| !info.exited || info.dormant)
-                .map(|(p, _)| p)
-                .take(AUTO_TABS)
-                .collect();
-            for pane in candidates {
-                if self.open(&pane) {
-                    self.layout.add_tab(pane);
-                }
-            }
-            if let Some(workspace) = self.layout.workspaces.first_mut() {
-                workspace.active = 0;
-            }
-            self.layout.active = 0;
-        }
-        if self.layout.workspaces.is_empty() {
+        if self.layout.workspaces.is_empty() && self.location.is_none() {
             self.new_workspace();
         }
-        // This client's own workspaces here: kept by the server from now on.
-        self.share_own_workspaces();
         self.layout_changed = Some(Instant::now());
     }
 
-    /// Mirror the NotMux app's projects: a project whose terminals run on
-    /// this machine's server gets a workspace with the app's layout of them
-    /// (re-built when the app's layout changes); the app's terminal names
-    /// carry over; workspaces of removed projects go (their terminals keep
-    /// running).
-    fn sync_projects(&mut self) {
-        let Some(local) = self.machines.iter().position(|m| m.origin == Origin::Local) else {
+    /// The machines whose server keeps the arrangement of their panes.
+    fn served_hosts(&self) -> HashSet<String> {
+        (0..self.machines.len())
+            .filter(|index| self.served(*index))
+            .map(|index| self.machines[index].name.clone())
+            .collect()
+    }
+
+    /// This client's own workspaces with panes of machines whose server
+    /// keeps the arrangement (saved by an older client, or kept while that
+    /// server was older): those panes go to their servers; the panes of
+    /// other machines stay in this client's workspace.
+    fn hand_over_served(&mut self) {
+        let served = self.served_hosts();
+        let known: Vec<PaneRef> = self.all_known().into_iter().map(|(p, _)| p).collect();
+        let mut kept = Vec::new();
+        let mut handed = Vec::new();
+        for ws in std::mem::take(&mut self.layout.workspaces) {
+            if ws.project.is_some() || !ws.panes().iter().any(|p| served.contains(&p.host)) {
+                kept.push(ws);
+                continue;
+            }
+            handed.push(ws.clone());
+            let mut rest = ws;
+            rest.tabs = rest
+                .tabs
+                .into_iter()
+                .filter_map(|mut tab| {
+                    let root = tab.root.clone().retain(&|p| !served.contains(&p.host))?;
+                    tab.focus = root.panes().into_iter().next()?;
+                    tab.root = root;
+                    Some(tab)
+                })
+                .collect();
+            if !rest.tabs.is_empty() {
+                rest.active = rest.active.min(rest.tabs.len() - 1);
+                kept.push(rest);
+            }
+        }
+        let changed = !handed.is_empty();
+        self.layout.workspaces = kept;
+        self.layout.active = self.layout.active.min(self.layout.workspaces.len().saturating_sub(1));
+        for ws in handed {
+            let hosts: std::collections::BTreeSet<String> =
+                ws.panes().into_iter().map(|p| p.host).filter(|h| served.contains(h)).collect();
+            for host in hosts {
+                self.hand_over_workspace(&ws, &host, &known);
+            }
+        }
+        if changed {
+            self.layout_changed();
+        }
+    }
+
+    /// A workspace of this client's own, given to machine `host`'s server:
+    /// its running panes there go into one project (the project of the
+    /// workspace's directory, else a new one named as the workspace was).
+    fn hand_over_workspace(&mut self, workspace: &crate::layout::Workspace, host: &str, known: &[PaneRef]) {
+        let panes: Vec<PaneRef> = workspace
+            .panes()
+            .into_iter()
+            .filter(|p| p.host == host && known.contains(p))
+            .collect();
+        let Some(first) = panes.first() else {
             return;
         };
-        let host = self.machines[local].name.clone();
+        let Some(index) = self.machine_index(&first.host) else {
+            return;
+        };
+        let adopted = self.pane_op(
+            index,
+            notmux_layout::shared::PaneOp::Adopt {
+                project: None,
+                terminal: first.id.clone(),
+                name: Some(workspace.name.clone()),
+                path: workspace.cwd.clone(),
+            },
+        );
+        if adopted.is_err() {
+            return;
+        }
+        // The project the server made for it: the one whose tree shows it.
+        self.fetch_shared(index);
+        let project = self.shared[index]
+            .projects
+            .values()
+            .find(|p| p.layout.as_ref().is_some_and(|l| l.find_pane_path(&first.id).is_some()))
+            .map(|p| p.id.clone());
+        let Some(project) = project else {
+            return;
+        };
+        for pane in panes.iter().skip(1).filter(|p| p.host == first.host) {
+            let _ = self.pane_op(
+                index,
+                notmux_layout::shared::PaneOp::Adopt {
+                    project: Some(project.clone()),
+                    terminal: pane.id.clone(),
+                    name: None,
+                    path: None,
+                },
+            );
+        }
+        self.fetch_shared(index);
+    }
+
+    /// Show the server's projects: every project whose tree on this
+    /// machine's server has running panes gets a workspace with that tree
+    /// (re-built when the server changes it), with the server's pane names;
+    /// the workspaces of projects without panes or gone go (their terminals
+    /// keep running). The project this client shows keeps an empty
+    /// workspace. Nothing here changes the server's arrangement.
+    fn sync_projects(&mut self) {
+        self.mirror_projects();
+        self.place_location();
+        self.claim_want();
+    }
+
+    fn mirror_projects(&mut self) {
+        // Every project key of every machine whose server keeps the
+        // arrangement.
+        let mut keys: HashSet<String> = HashSet::new();
+        let mut changed = false;
+        for index in 0..self.machines.len() {
+            if self.served(index) {
+                changed |= self.mirror_machine(index, &mut keys);
+                // Its project list did not arrive yet: its workspaces stay
+                // as they are until it does.
+                if !self.shared[index].registry_known {
+                    for w in &self.layout.workspaces {
+                        if let Some(key) = &w.project
+                            && self.target_of(key).is_some_and(|(machine, _)| machine == index)
+                        {
+                            keys.insert(key.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let before = self.layout.workspaces.len();
+        // The active workspace, by its project or (one of this client's
+        // own) its first pane.
+        let active = self
+            .layout
+            .workspace()
+            .map(|w| (w.project.clone(), w.panes().into_iter().next()));
+        let location = self.location.clone();
+        // Workspaces of projects that are gone, and empty ones (but the
+        // shown project's).
+        self.layout.workspaces.retain(|w| match &w.project {
+            None => !w.tabs.is_empty(),
+            Some(key) => keys.contains(key) && (!w.tabs.is_empty() || location.as_ref() == Some(key)),
+        });
+        if self.layout.workspaces.len() != before {
+            let found = active.and_then(|(project, first)| match project {
+                Some(key) => self.layout.project_workspace(&key),
+                None => self
+                    .layout
+                    .workspaces
+                    .iter()
+                    .position(|w| w.project.is_none() && w.panes().into_iter().next() == first),
+            });
+            self.layout.active = found
+                .unwrap_or(0)
+                .min(self.layout.workspaces.len().saturating_sub(1));
+            changed = true;
+        }
+        if changed {
+            self.layout_changed();
+            // New workspaces of zoomed server projects start zoomed.
+            for index in 0..self.shared.len() {
+                let zoomed = self.shared[index].zoomed.clone();
+                self.take_zoom(index, zoomed);
+            }
+        }
+    }
+
+    /// Mirror machine `index`'s server projects into workspaces (named by
+    /// their keys, which go into `keys`); `true` when anything changed.
+    fn mirror_machine(&mut self, index: usize, keys: &mut HashSet<String>) -> bool {
+        let host = self.machines[index].name.clone();
         let live: HashSet<String> = self
             .known
-            .get(local)
+            .get(index)
             .map(|list| {
                 list.iter()
                     .filter(|t| !t.exited && !t.dormant)
@@ -869,43 +1162,42 @@ impl App {
             })
             .unwrap_or_default();
         let mut changed = false;
-        let mut projects: Vec<crate::projects::Project> = self
-            .projects
+        let mut projects: Vec<crate::projects::Project> = self.projects[index]
             .rows
             .iter()
             .filter_map(|r| match r {
                 crate::projects::Row::Project(p) => Some(p.clone()),
-                crate::projects::Row::Folder { .. } => None,
+                crate::projects::Row::Folder { .. } | crate::projects::Row::Machine { .. } => None,
             })
             .collect();
-        // The server's arrangement wins: its tree and pane names; an app
-        // project the server lacks gets the app's saved tree once.
+        // The server's tree and pane names.
         for p in &mut projects {
-            match self.shared.projects.get(&p.id) {
-                Some(s) => {
-                    p.layout = s.layout.clone();
-                    p.terminal_names = s.terminal_names.clone();
-                }
-                None => {
-                    let p = p.clone();
-                    self.seed_project(&p);
-                }
+            if let Some(s) = self.shared[index].projects.get(&p.id) {
+                p.layout = s.layout.clone();
+                p.terminal_names = s.terminal_names.clone();
             }
         }
-        // This client's own workspaces kept by the server.
-        let app_ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
-        for s in self.shared.projects.values() {
-            if s.id.starts_with(shared::OWN_PREFIX) && !app_ids.contains(&s.id) {
-                projects.push(crate::projects::Project::from_shared(s));
-            }
-        }
+        // The server's projects of their own, in the same order in every
+        // client (by name, then id).
+        let listed: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
+        let mut own: Vec<&notmux_layout::shared::SharedProject> = self.shared[index]
+            .projects
+            .values()
+            .filter(|s| s.id.starts_with(shared::OWN_PREFIX) && !listed.contains(&s.id))
+            .collect();
+        own.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        projects.extend(own.into_iter().map(crate::projects::Project::from_shared));
         for p in &projects {
-            let revision = self.shared.projects.get(&p.id).map(|s| s.revision);
+            let key = self.key_of(index, &p.id);
+            keys.insert(key.clone());
+            // Only the server's trees are shown; a project it has no tree of
+            // yet gets one with its first pane (an event).
+            let Some(revision) = self.shared[index].projects.get(&p.id).map(|s| s.revision) else {
+                continue;
+            };
             // The server keeps the names of its projects' panes: a name it
             // dropped (`pane rename --clear`, another client) goes here too.
-            if revision.is_some()
-                && let Some(layout) = &p.layout
-            {
+            if let Some(layout) = &p.layout {
                 for id in layout.collect_terminal_ids() {
                     let key = PaneRef {
                         host: host.clone(),
@@ -935,13 +1227,22 @@ impl App {
                 .unwrap_or_default();
             let wanted: std::collections::BTreeSet<PaneRef> =
                 tabs.iter().flat_map(|t| t.root.panes()).collect();
-            let existing = self.layout.project_workspace(&p.id);
+            let existing = self.layout.project_workspace(&key);
             if wanted.is_empty() {
+                // No running pane: the workspace empties (and goes, unless
+                // this client shows the project).
                 if let Some(w) = existing {
                     let ws = &mut self.layout.workspaces[w];
                     ws.name = p.name.clone();
                     ws.cwd = Some(p.path.clone());
+                    if !ws.tabs.is_empty() {
+                        ws.tabs.clear();
+                        ws.active = 0;
+                        changed = true;
+                    }
                 }
+                self.mirrored.remove(&key);
+                self.shared[index].mirrored.remove(&p.id);
                 continue;
             }
             let current: std::collections::BTreeSet<PaneRef> = existing
@@ -951,30 +1252,16 @@ impl App {
             // own (the server's tree never holds it).
             let board_tab = (!p.id.starts_with(shared::OWN_PREFIX)).then(|| board::board_tab_pane(&host, &p.id));
             let board_missing = board_tab.as_ref().is_some_and(|b| !current.contains(b));
-            // A tree from the server is shown again when it changed (a new
-            // revision) or more of its terminals run now. Without the
-            // server's tree: an unchanged app layout, or (after a restart) a
-            // saved workspace already holding all its terminals, keeps the
-            // TUI's arrangement.
-            let unchanged = match revision {
-                Some(revision) => {
-                    existing.is_some()
-                        && self.shared.mirrored.get(&p.id) == Some(&revision)
-                        && self.mirrored.get(&p.id) == Some(&wanted)
-                }
-                None => match self.mirrored.get(&p.id) {
-                    Some(last) => *last == wanted && existing.is_some(),
-                    None => existing.is_some() && wanted.is_subset(&current),
-                },
-            };
+            // The server's tree is shown again when it changed (a new
+            // revision) or other of its terminals run now.
+            let unchanged = existing.is_some()
+                && self.shared[index].mirrored.get(&p.id) == Some(&revision)
+                && self.mirrored.get(&key) == Some(&wanted);
             if unchanged && !board_missing {
-                self.mirrored.insert(p.id.clone(), wanted);
                 continue;
             }
-            self.mirrored.insert(p.id.clone(), wanted.clone());
-            if let Some(revision) = revision {
-                self.shared.mirrored.insert(p.id.clone(), revision);
-            }
+            self.mirrored.insert(key.clone(), wanted.clone());
+            self.shared[index].mirrored.insert(p.id.clone(), revision);
             // The pane focused here stays focused when it is still shown.
             let kept_focus = existing
                 .and_then(|w| self.layout.workspaces[w].tabs.first())
@@ -989,39 +1276,33 @@ impl App {
                 })
                 .collect();
             if tabs.is_empty() {
+                // None of its panes can be shown: as without panes.
+                if let Some(w) = existing
+                    && !self.layout.workspaces[w].tabs.is_empty()
+                {
+                    self.layout.workspaces[w].tabs.clear();
+                    self.layout.workspaces[w].active = 0;
+                    changed = true;
+                }
                 continue;
             }
             if let Some(tab) = tabs.first_mut() {
-                if revision.is_none() {
-                    // Panes the TUI added to this project stay, stacked onto
-                    // the mirrored layout's focused pane.
-                    for pane in current.iter().filter(|p| !wanted.contains(*p) && self.panes.contains_key(*p)) {
-                        let focus = tab.focus.clone();
-                        tab.root.stack_onto(&focus, pane.clone());
-                    }
-                    let focus = tab.focus.clone();
-                    tab.root.reveal(&focus);
-                } else {
-                    // The server's tree as it is: its shown tabs; the focus
-                    // stays, else the shared focus, else the first pane.
-                    let shared_focus = self
-                        .shared
-                        .focus
-                        .as_ref()
-                        .filter(|f| f.project_id == p.id)
-                        .and_then(|f| f.pane.clone())
-                        .map(|id| PaneRef { host: host.clone(), id });
-                    let shown = |root: &Node, f: &PaneRef| {
-                        root.leaf_of(f).is_some_and(|(panes, active)| panes.get(active) == Some(f))
-                    };
-                    let focus = [kept_focus, shared_focus]
-                        .into_iter()
-                        .flatten()
-                        .find(|f| shown(&tab.root, f))
-                        .or_else(|| tab.root.panes().into_iter().find(|f| shown(&tab.root, f)));
-                    if let Some(focus) = focus {
-                        tab.focus = focus;
-                    }
+                // The server's tree as it is: its shown tabs; the focus
+                // stays, else the shared focus, else the first pane.
+                let shared_focus = self.shared[index]
+                    .focus
+                    .as_ref()
+                    .filter(|f| f.project_id == p.id)
+                    .and_then(|f| f.pane.clone())
+                    .map(|id| PaneRef { host: host.clone(), id });
+                let shown = |root: &Node, f: &PaneRef| root.shows(f);
+                let focus = [kept_focus, shared_focus]
+                    .into_iter()
+                    .flatten()
+                    .find(|f| shown(&tab.root, f))
+                    .or_else(|| tab.root.panes().into_iter().find(|f| shown(&tab.root, f)));
+                if let Some(focus) = focus {
+                    tab.focus = focus;
                 }
             }
             for pane in tabs.iter().flat_map(|t| t.root.panes()) {
@@ -1049,7 +1330,7 @@ impl App {
                     ws.active = ws.active.min(tabs.len() - 1);
                     ws.tabs = tabs;
                     if let Some(tab) = ws.tabs.first_mut() {
-                        tab.zoom = zoom && revision.is_some();
+                        tab.zoom = zoom;
                     }
                     if !p.name.is_empty() {
                         ws.name = p.name.clone();
@@ -1059,29 +1340,124 @@ impl App {
                     }
                 }
                 None => {
-                    self.layout.add_project_workspace(&p.id, &p.name, &p.path, tabs);
+                    self.layout.add_project_workspace(&key, &p.name, &p.path, tabs);
                 }
             }
             changed = true;
         }
-        let ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
-        let before = self.layout.workspaces.len();
-        let active_project = self.layout.workspace().and_then(|w| w.project.clone());
-        self.layout
-            .workspaces
-            .retain(|w| w.project.as_ref().is_none_or(|id| ids.contains(id)));
-        if self.layout.workspaces.len() != before {
-            self.layout.active = active_project
-                .and_then(|id| self.layout.project_workspace(&id))
-                .unwrap_or(0)
-                .min(self.layout.workspaces.len().saturating_sub(1));
-            changed = true;
-        }
-        if changed {
+        changed
+    }
+
+    /// The shown project's workspace becomes the active one; while the
+    /// project has no panes it is an empty workspace (the middle offers
+    /// "Start Terminal"). A project that is gone is shown no more.
+    fn place_location(&mut self) {
+        let Some(id) = self.location.clone() else {
+            return;
+        };
+        let Some((name, path)) = self.project_name_path(&id) else {
+            self.location = None;
+            return;
+        };
+        let w = match self.layout.project_workspace(&id) {
+            Some(w) => w,
+            None => {
+                self.layout_changed();
+                self.layout.add_project_workspace(&id, &name, &path, Vec::new())
+            }
+        };
+        if self.layout.active != w {
+            self.layout.active = w;
             self.layout_changed();
-            // New workspaces of zoomed server projects start zoomed.
-            let zoomed = self.shared.zoomed.clone();
-            self.take_zoom(zoomed);
+        }
+    }
+
+    /// A project's (a key) name and directory: its list entry's, else its
+    /// tree's (a project of its own).
+    pub(crate) fn project_name_path(&self, key: &str) -> Option<(String, String)> {
+        let (index, id) = self.target_of(key)?;
+        self.projects[index]
+            .project(&id)
+            .map(|p| (p.name.clone(), p.path.clone()))
+            .or_else(|| self.shared[index].projects.get(&id).map(|p| (p.name.clone(), p.path.clone())))
+    }
+
+    /// The sidebar's project rows of every machine, by key: this machine's,
+    /// then every other machine's under its name (as the app shows a
+    /// remote host's projects).
+    pub(crate) fn sidebar_rows(&self) -> Vec<crate::projects::Row> {
+        let local = self.local_index();
+        let mut rows: Vec<crate::projects::Row> = local
+            .and_then(|index| self.projects.get(index))
+            .map(|p| p.rows.clone())
+            .unwrap_or_default();
+        for (index, machine) in self.machines.iter().enumerate() {
+            if Some(index) == local || self.projects[index].rows.is_empty() {
+                continue;
+            }
+            rows.push(crate::projects::Row::Machine {
+                name: machine.name.clone(),
+            });
+            rows.extend(crate::projects::keyed_rows(&self.projects[index].rows, &machine.name));
+        }
+        rows
+    }
+
+    /// A project's row (a key), as the sidebar names it.
+    pub(crate) fn project_row(&self, key: &str) -> Option<crate::projects::Project> {
+        let (index, id) = self.target_of(key)?;
+        let project = self.projects[index].project(&id)?.clone();
+        if Some(index) == self.local_index() {
+            return Some(project);
+        }
+        match crate::projects::keyed_rows(&[crate::projects::Row::Project(project)], &self.machines[index].name).pop() {
+            Some(crate::projects::Row::Project(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Whether the project (a key) is a top-level sidebar entry of its
+    /// machine (one that can be dragged).
+    pub(crate) fn is_top_entry(&self, key: &str) -> bool {
+        self.target_of(key)
+            .is_some_and(|(index, id)| self.projects[index].top.contains(&id))
+    }
+
+    /// The location follows the active workspace (after this client's user
+    /// switched or focused somewhere).
+    fn note_location(&mut self) {
+        self.location = self.layout.workspace().and_then(|w| w.project.clone());
+    }
+
+    /// Show a project here: its workspace, or its empty middle while it has
+    /// no panes.
+    pub(crate) fn show_project(&mut self, id: &str) {
+        self.remember_focus();
+        self.location = Some(id.to_string());
+        self.place_location();
+    }
+
+    /// Focus `pane` (opened or adopted here) once the server's tree shows
+    /// it.
+    pub(crate) fn show_when_there(&mut self, pane: PaneRef, rename: bool) {
+        self.want = Some((pane, rename));
+        self.claim_want();
+    }
+
+    fn claim_want(&mut self) {
+        let Some((pane, rename)) = self.want.clone() else {
+            return;
+        };
+        if self.layout.locate(&pane).is_none() {
+            return;
+        }
+        self.want = None;
+        self.focus_pane(&pane);
+        if rename && let Some(ws) = self.layout.workspace() {
+            self.mode = Mode::Prompt {
+                field: TextField::with_text(&ws.name),
+                purpose: Prompt::RenameWorkspace(self.layout.active, ws.project.clone()),
+            };
         }
     }
 
@@ -1090,50 +1466,39 @@ impl App {
         self.is_board(pane) || self.info(pane).is_some_and(|i| !i.exited && !i.dormant)
     }
 
-    /// Open a NotMux project: its workspace, or a new one with a shell in
-    /// the project's directory.
+    /// Show a NotMux project here: its panes, or (without any) the empty
+    /// middle whose "Start Terminal" starts one, as in the app.
     pub(crate) fn activate_project(&mut self, id: &str) {
-        if let Some(w) = self.layout.project_workspace(id) {
-            self.switch_workspace(w);
-            return;
-        }
-        let Some(project) = self.projects.project(id).cloned() else {
-            return;
-        };
-        let Some(local) = self.machines.iter().position(|m| m.origin == Origin::Local) else {
-            self.say("projects open on this machine");
-            return;
-        };
-        self.new_workspace_in(local, Some(project.path.clone()));
-        if let Some(ws) = self.layout.workspace_mut() {
-            ws.project = Some(project.id.clone());
-            ws.name = project.name.clone();
-            ws.named = true;
-        }
-        self.layout_changed();
+        self.show_project(id);
     }
 
     /// What the sidebar's top list offers, in order: the app's projects,
     /// then this client's own workspaces.
     pub(crate) fn space_items(&self) -> Vec<SpaceItem> {
         let mut items: Vec<SpaceItem> = self
-            .projects
-            .rows
-            .iter()
+            .sidebar_rows()
+            .into_iter()
             .filter_map(|r| match r {
-                crate::projects::Row::Project(p) => Some(SpaceItem::Project(p.id.clone())),
-                crate::projects::Row::Folder { .. } => None,
+                crate::projects::Row::Project(p) => Some(SpaceItem::Project(p.id)),
+                crate::projects::Row::Folder { .. } | crate::projects::Row::Machine { .. } => None,
             })
             .collect();
-        items.extend(
-            self.layout
-                .workspaces
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.project.is_none())
-                .map(|(i, _)| SpaceItem::Workspace(i)),
-        );
+        items.extend(self.own_workspaces().into_iter().map(SpaceItem::Workspace));
         items
+    }
+
+    /// The workspaces that are not app projects (the server's projects of
+    /// their own, other machines' workspaces), by name: the same list in
+    /// every client.
+    pub(crate) fn own_workspaces(&self) -> Vec<usize> {
+        let mut own: Vec<usize> = (0..self.layout.workspaces.len())
+            .filter(|w| self.layout.workspaces[*w].is_own())
+            .collect();
+        own.sort_by(|a, b| {
+            let (a, b) = (&self.layout.workspaces[*a], &self.layout.workspaces[*b]);
+            (&a.name, &a.project).cmp(&(&b.name, &b.project))
+        });
+        own
     }
 
     fn activate_item(&mut self, item: &SpaceItem) {
@@ -1395,10 +1760,15 @@ impl App {
     }
 
     fn new_tab(&mut self) {
-        if let Some(focus) = self.focused()
-            && self.backed(&focus).is_some()
+        let focus = self.focused();
+        if let Some(focus) = &focus
+            && self.backed(focus).is_some()
         {
-            self.tab_shared(&focus);
+            self.tab_shared(focus);
+            return;
+        }
+        if focus.is_none() {
+            self.start_terminal();
             return;
         }
         let index = self.current_machine();
@@ -1409,6 +1779,17 @@ impl App {
             self.layout.add_tab(pane);
             self.layout_changed();
         }
+    }
+
+    /// A shell where none runs: in the shown project (the server opens it
+    /// there), else in a new workspace.
+    pub(crate) fn start_terminal(&mut self) {
+        let Some((index, id)) = self.location.as_deref().and_then(|key| self.target_of(key)) else {
+            self.create_workspace(false);
+            return;
+        };
+        let (name, path) = self.location.clone().and_then(|key| self.project_name_path(&key)).unzip();
+        self.open_in(index, Some(id), name, path, None, false);
     }
 
     /// A new tab the user asked for: ask for its name
@@ -1427,39 +1808,50 @@ impl App {
         }
     }
 
-    /// A new workspace the user asked for (`ui.prompt_new_workspace_name`).
-    fn new_workspace_asked(&mut self) {
+    fn new_workspace(&mut self) {
+        self.create_workspace(false);
+    }
+
+    /// A new workspace with a shell. The machine's server makes it (a
+    /// project of its own) and this client shows it once it is there;
+    /// `rename`: then ask for its name.
+    fn create_workspace(&mut self, rename: bool) {
+        let index = self.current_machine();
+        let local = Some(index) == self.local_index();
+        let cwd = self
+            .new_terminal_cwd(index)
+            .or_else(|| local.then(|| std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned())).flatten());
+        if self.served(index) {
+            // The server lists a new project in this directory (named after
+            // it, as the app's "Add Project"), also where one is listed.
+            self.open_in(index, None, None, cwd, None, rename);
+            return;
+        }
+        // A machine whose server keeps no arrangement (older than this
+        // client): a workspace of this client.
         let before = self.layout.workspaces.len();
-        self.new_workspace();
-        if self.config.ui.prompt_new_workspace_name && self.layout.workspaces.len() != before {
+        self.new_workspace_in(index, cwd);
+        if rename && self.layout.workspaces.len() != before {
             let w = self.layout.active;
             if let Some(ws) = self.layout.workspaces.get(w) {
                 self.mode = Mode::Prompt {
-                    purpose: Prompt::RenameWorkspace(w),
+                    purpose: Prompt::RenameWorkspace(w, ws.project.clone()),
                     field: TextField::with_text(&ws.name),
                 };
             }
         }
     }
 
-    fn new_workspace(&mut self) {
-        let index = self.current_machine();
-        let cwd = self
-            .new_terminal_cwd(index)
-            .or_else(|| std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned()));
-        self.new_workspace_in(index, cwd);
-    }
-
+    /// A workspace of this client with a new terminal on machine `index`
+    /// (another machine: this machine's workspaces are the server's).
     fn new_workspace_in(&mut self, index: usize, cwd: Option<String>) {
         let size = self.full_size();
         if let Some(pane) = self.spawn_terminal(index, size, cwd.clone()) {
             self.remember_focus();
             let local = self.machines.get(index).is_some_and(|m| m.origin == Origin::Local);
             self.layout.add_workspace(cwd.filter(|_| local), pane);
+            self.note_location();
             self.layout_changed();
-            if local {
-                self.share_own_workspaces();
-            }
         }
     }
 
@@ -1513,16 +1905,11 @@ impl App {
             self.share_focus();
             dirty |= self.drain_lists();
             dirty |= self.drain_resources();
-            dirty |= self.drain_app_actions();
+            dirty |= self.drain_project_ops();
+            self.retry_registries();
             dirty |= self.deliver_notices();
             dirty |= self.tick_git_panel();
             dirty |= self.update_flashes();
-            if self.projects_checked.elapsed() >= Duration::from_secs(2) {
-                self.projects_checked = Instant::now();
-                self.projects.refresh();
-                self.sync_projects();
-                dirty = true;
-            }
             if event::poll(Duration::from_millis(16))? {
                 loop {
                     let event = event::read()?;
@@ -1569,13 +1956,48 @@ impl App {
         }
     }
 
+    /// Store this client's view (see [`SavedView`]); each machine's server
+    /// keeps the arrangement of its projects itself (only workspaces of a
+    /// machine whose server keeps none are this client's).
     fn save_layout(&mut self) {
         self.layout_changed = None;
-        let Some(machine) = self.machines.first() else {
-            return;
+        let unserved: HashSet<String> = (0..self.machines.len())
+            .filter(|index| !self.served(*index))
+            .map(|index| self.machines[index].name.clone())
+            .collect();
+        let theirs = |host: &str| unserved.contains(host);
+        let view = SavedView {
+            location: self.location.clone(),
+            sidebar_width: self.layout.sidebar_width,
+            sidebar_split: self.layout.sidebar_split,
+            workspaces: self
+                .layout
+                .workspaces
+                .iter()
+                .filter(|w| w.project.is_none() && w.panes().iter().all(|p| theirs(&p.host)))
+                .cloned()
+                .collect(),
+            pane_names: self
+                .layout
+                .pane_names
+                .iter()
+                .filter(|(key, _)| key.split_once('/').is_some_and(|(host, _)| theirs(host)))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            active: 0,
         };
-        if let Ok(json) = serde_json::to_string(&self.layout) {
-            machine.client.set_layout(LAYOUT_KEY, &json);
+        let path = self.config_dir.join(VIEW_FILE);
+        let write = || -> std::io::Result<()> {
+            let json = serde_json::to_string(&view).map_err(std::io::Error::other)?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, json)?;
+            std::fs::rename(&tmp, &path)
+        };
+        if let Err(e) = write() {
+            log::warn!("tui: cannot save the view to {}: {e}", path.display());
         }
     }
 
@@ -1622,7 +2044,7 @@ impl App {
                     }
                 }
                 ClientEvent::Extension { body } => {
-                    if !self.on_layout_event(index, &body) {
+                    if !self.on_layout_event(index, &body) && !self.on_registry_event(index, &body) {
                         self.on_orchestration_event(index, &body);
                     }
                 }
@@ -1632,10 +2054,11 @@ impl App {
                     }
                     // Possibly a new server (an upgrade).
                     self.machines[index].client.cell_size(self.cell.0, self.cell.1);
-                    if Some(index) == self.local_index() {
-                        self.fetch_shared();
-                        self.sync_projects();
-                    }
+                    self.fetch_shared(index);
+                    // A server that keeps the arrangement now (upgraded)
+                    // gets this client's workspaces of its machine.
+                    self.hand_over_served();
+                    self.sync_projects();
                     for pane in self.panes.iter_mut().filter(|(p, _)| self.machines[index].name == p.host) {
                         pane.1.lost = false;
                     }
@@ -1671,8 +2094,14 @@ impl App {
                     self.focus_pane(&pane);
                 }
             }
-            Ok(OrchestrationEvent::Run { view }) => self.board_changed(&view.run.project_id),
-            Ok(OrchestrationEvent::Board { project_id }) => self.board_changed(&project_id),
+            Ok(OrchestrationEvent::Run { view }) => {
+                let key = self.key_of(index, &view.run.project_id);
+                self.board_changed(&key);
+            }
+            Ok(OrchestrationEvent::Board { project_id }) => {
+                let key = self.key_of(index, &project_id);
+                self.board_changed(&key);
+            }
             Ok(OrchestrationEvent::PaneRemoved { .. }) => {}
             Err(e) => log::debug!("tui: unknown orchestration event: {e}"),
         }
@@ -1699,8 +2128,9 @@ impl App {
             return;
         }
         let name = self.pane_label(&pane);
-        if let Some(project) = self.backed(&pane) {
-            self.exited_shared(&pane, &project);
+        let backed = self.backed(&pane).is_some();
+        if backed {
+            self.exited_shared(&pane);
         }
         self.panes.remove(&pane);
         self.machines[index].client.forget(terminal_id);
@@ -1708,7 +2138,13 @@ impl App {
             list.retain(|t| t.terminal_id != terminal_id);
         }
         if self.layout.locate(&pane).is_some() {
-            self.layout.remove_pane(&pane);
+            if backed {
+                // The server's tree loses it (the event follows); shown
+                // without it at once.
+                self.sync_projects();
+            } else {
+                self.layout.remove_pane(&pane);
+            }
             self.layout_changed();
             match exit_code {
                 Some(code) if code != 0 => self.say(format!("{name} exited with {code}")),
@@ -1744,8 +2180,11 @@ impl App {
 
     fn drain_lists(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((index, asked, mut list)) = self.lists.try_recv() {
+        while let Ok((index, asked, mut list, names)) = self.lists.try_recv() {
             changed = true;
+            if let Some(slot) = self.agent_names.get_mut(index) {
+                *slot = names;
+            }
             // Terminals started after the listing was asked for are not in
             // it yet: keep them.
             let newer: Vec<String> = self
@@ -1771,10 +2210,17 @@ impl App {
             if let Some(slot) = self.known.get_mut(index) {
                 *slot = list;
             }
+            let any_gone = !gone.is_empty();
             for pane in gone {
                 self.panes.remove(&pane);
-                self.layout.remove_pane(&pane);
+                // A server project's pane leaves with the re-built trees.
+                if self.backed(&pane).is_none() {
+                    self.layout.remove_pane(&pane);
+                }
                 self.layout_changed();
+            }
+            if any_gone {
+                self.sync_projects();
             }
             self.track_statuses();
         }
@@ -1821,12 +2267,11 @@ impl App {
         self.watch_git();
     }
 
-    /// Done-until-seen and notifications from state changes.
+    /// Notifications from the server's state changes.
     fn track_statuses(&mut self) {
         for (pane, info) in self.all_known() {
             if info.agent_kind.is_none() {
                 self.raw_status.remove(&pane);
-                self.completions.remove(&pane);
                 continue;
             }
             let raw = info
@@ -1837,16 +2282,8 @@ impl App {
             let previous = self.raw_status.insert(pane.clone(), raw);
             let visible = self.is_visible(&pane);
             let finished = matches!(raw, AgentStatus::Idle | AgentStatus::Done);
-            // Idle and done are both a finished turn: a move between them
-            // keeps the badge.
-            if !finished {
-                self.completions.remove(&pane);
-            } else if matches!(previous, Some(AgentStatus::Working | AgentStatus::Blocked)) {
-                self.completions.insert(pane.clone());
-            }
             match previous {
                 Some(AgentStatus::Working | AgentStatus::Blocked) if finished && !visible => {
-                    self.unseen.insert(pane.clone());
                     self.notify(&pane, &info, crate::sound::Sound::Done);
                 }
                 Some(before) if raw == AgentStatus::Blocked && before != AgentStatus::Blocked && !visible => {
@@ -1983,7 +2420,6 @@ impl App {
     fn mark_visible_seen(&mut self) {
         let visible: Vec<PaneRef> = self.view.panes.iter().map(|(p, _, _)| p.clone()).collect();
         for pane in visible {
-            self.unseen.remove(&pane);
             self.notifications.retain(|p| *p != pane);
         }
     }
@@ -1994,7 +2430,9 @@ impl App {
         let mut dirs: Vec<String> = (0..self.layout.workspaces.len())
             .filter_map(|w| self.workspace_dir(w))
             .collect();
-        for row in &self.projects.rows {
+        // This machine's projects (git runs here).
+        let rows = self.local_index().and_then(|index| self.projects.get(index)).map(|p| p.rows.as_slice());
+        for row in rows.unwrap_or_default() {
             if let crate::projects::Row::Project(project) = row
                 && !project.path.is_empty()
                 && !dirs.contains(&project.path)
@@ -2020,35 +2458,21 @@ impl App {
             .or_else(|| ws.cwd.clone())
     }
 
-    /// The agent state the UI shows for a terminal; `None` without agent.
-    pub(crate) fn status_of(&self, pane: &PaneRef, info: &TerminalInfo) -> Option<AgentStatus> {
+    /// The agent state the UI shows for a terminal, as its server decides
+    /// it; `None` without agent.
+    pub(crate) fn status_of(&self, _pane: &PaneRef, info: &TerminalInfo) -> Option<AgentStatus> {
         info.agent_kind.as_ref()?;
-        let raw = info
-            .agent_state
-            .as_deref()
-            .map(AgentStatus::from_state)
-            .unwrap_or(AgentStatus::Unknown);
-        Some(match raw {
-            AgentStatus::Idle | AgentStatus::Done => {
-                if self.unseen.contains(pane) {
-                    AgentStatus::Done
-                } else {
-                    AgentStatus::Idle
-                }
-            }
-            other => other,
-        })
+        Some(info.agent_state.as_deref().map(AgentStatus::from_state).unwrap_or(AgentStatus::Unknown))
     }
 
     /// notherdr's attention badge of a pane: "Needs input" while the agent
-    /// is blocked, "Turn Complete" until the finished turn is acknowledged.
+    /// is blocked, "Turn Complete" while the server shows the finished turn
+    /// as not seen.
     pub(crate) fn badge(&self, pane: &PaneRef) -> Option<AgentStatus> {
-        if self.raw_status.get(pane) == Some(&AgentStatus::Blocked) {
-            Some(AgentStatus::Blocked)
-        } else if self.completions.contains(pane) {
-            Some(AgentStatus::Done)
-        } else {
-            None
+        match self.raw_status.get(pane) {
+            Some(AgentStatus::Blocked) => Some(AgentStatus::Blocked),
+            Some(AgentStatus::Done) => Some(AgentStatus::Done),
+            _ => None,
         }
     }
 
@@ -2084,9 +2508,28 @@ impl App {
             .map(|(_, status)| *status)
     }
 
-    /// A key or click went into the pane: its finished turn is seen.
+    /// A key, a click or a paste went into the pane: its finished turn is
+    /// seen; its server hears it (it decides for every client).
     pub(crate) fn acknowledge(&mut self, pane: &PaneRef) {
-        self.completions.remove(pane);
+        self.tell_agent(pane, AgentStatus::Done, notmux_terminal::pty_server::lifecycle::SEEN);
+    }
+
+    /// Tell the pane's server `event` while its agent shows `when` (and,
+    /// for an interrupt, a running turn).
+    fn tell_agent(&mut self, pane: &PaneRef, when: AgentStatus, event: &str) {
+        let status = self.raw_status.get(pane).copied();
+        let applies = match when {
+            AgentStatus::Working => matches!(status, Some(AgentStatus::Working | AgentStatus::Blocked | AgentStatus::Unknown)),
+            other => status == Some(other),
+        };
+        if !applies {
+            return;
+        }
+        if let Some(index) = self.machine_index(&pane.host)
+            && let Err(e) = self.machines[index].client.set_agent_state(&pane.id, event)
+        {
+            log::warn!("agent {event} for {} not sent: {e}", pane.id);
+        }
     }
 
     /// The most urgent agent state in a workspace.
@@ -2106,6 +2549,10 @@ impl App {
         for (w, ws) in self.layout.workspaces.iter().enumerate() {
             for (t, tab) in ws.tabs.iter().enumerate() {
                 for pane in tab.root.panes() {
+                    // A pane is listed once, even if shown twice.
+                    if seen.contains(&pane) {
+                        continue;
+                    }
                     if let Some(info) = self.info(&pane).cloned() {
                         seen.insert(pane.clone());
                         out.push(Entry {
@@ -2215,11 +2662,16 @@ impl App {
     fn sync_input_source(&mut self) {
         let ascii = self.popup.is_none()
             && match &self.mode {
-                Mode::Terminal | Mode::Prompt { .. } => false,
+                Mode::Terminal | Mode::Prompt { .. } | Mode::AddProject(_) => false,
                 Mode::Help { typing, .. } => !typing,
                 Mode::Goto(goto) => !goto.searching,
                 Mode::Copy(state) => state.search.is_none(),
-                Mode::Prefix | Mode::Navigate { .. } | Mode::Resize | Mode::Confirm(_) | Mode::Menu(_) => true,
+                Mode::Prefix
+                | Mode::Navigate { .. }
+                | Mode::Resize
+                | Mode::Confirm(_)
+                | Mode::Menu(_)
+                | Mode::Settings(_) => true,
             };
         let enabled = self.config.experimental.switch_ascii_input_source_in_prefix;
         self.input_source.sync(enabled, ascii);
@@ -2236,13 +2688,17 @@ impl App {
             Mode::Prompt { field, .. } => field.insert_str(text),
             Mode::Goto(goto) if goto.searching => goto.query.insert_str(text),
             Mode::Help { filter, typing: true, .. } => filter.insert_str(text),
+            Mode::AddProject(dialog) => {
+                let dialog = dialog.clone();
+                self.add_project_paste(text, dialog);
+            }
             Mode::Terminal | Mode::Prefix => {
                 let pasted = self.focused_pane().map(|(pane_ref, pane)| {
                     pane.term.send_paste(text);
                     pane_ref.clone()
                 });
                 if let Some(pane_ref) = pasted {
-                    self.completions.remove(&pane_ref);
+                    self.acknowledge(&pane_ref);
                 }
             }
             _ => {}
@@ -2311,6 +2767,8 @@ impl App {
                 Mode::Terminal
             }
             Mode::Menu(menu) => return self.menu_key(key, menu),
+            Mode::Settings(settings) => return self.settings_key(key, settings),
+            Mode::AddProject(dialog) => return self.add_project_key(key, dialog),
         };
     }
 
@@ -2335,7 +2793,16 @@ impl App {
             pane.term.clear_selection();
             self.machines[index].client.send_input(&pane_ref.id, &bytes);
             let pane_ref = pane_ref.clone();
-            self.completions.remove(&pane_ref);
+            self.acknowledge(&pane_ref);
+            // Esc or Ctrl+C ends a running turn; no hook reports it.
+            let interrupt = match key.code {
+                KeyCode::Esc => key.modifiers.is_empty(),
+                KeyCode::Char('c') => key.modifiers == KeyModifiers::CONTROL,
+                _ => false,
+            };
+            if interrupt {
+                self.tell_agent(&pane_ref, AgentStatus::Working, notmux_terminal::pty_server::lifecycle::INTERRUPT);
+            }
         }
     }
 
@@ -2350,18 +2817,26 @@ impl App {
             return;
         }
         // A hidden tab of a shared stack: the server shows it everywhere.
-        let hidden = self.layout.locate(pane).is_some_and(|(w, t)| {
-            self.layout.workspaces[w].tabs[t]
-                .root
-                .leaf_of(pane)
-                .is_some_and(|(panes, active)| panes.get(active) != Some(pane))
-        });
+        let hidden = self
+            .layout
+            .locate(pane)
+            .is_some_and(|(w, t)| !self.layout.workspaces[w].tabs[t].root.shows(pane));
         self.remember_focus();
         if self.layout.focus(pane) {
+            self.note_location();
             self.layout_changed();
         }
-        if hidden && self.backed(pane).is_some() {
-            let _ = self.pane_op(notmux_layout::shared::PaneOp::Focus { pane: pane.id.clone() });
+        // A hidden tab of a server stack: the server shows it (in every
+        // client; the focus stays this client's).
+        if hidden
+            && let Some((index, project)) = self.backed_on(pane)
+            && self
+                .pane_op(index, notmux_layout::shared::PaneOp::Show { pane: pane.id.clone() })
+                .is_err()
+        {
+            // Refused: show the server's tree again, not the tab picked here.
+            self.shared[index].mirrored.remove(&project);
+            self.sync_projects();
         }
     }
 
@@ -2370,6 +2845,12 @@ impl App {
     pub(crate) fn show(&mut self, pane: &PaneRef) {
         if self.layout.locate(pane).is_some() {
             self.focus_pane(pane);
+            return;
+        }
+        // A terminal of this machine no project shows: the server puts it
+        // into the project shown here (else a new one of its own).
+        if self.is_local(pane) {
+            self.adopt(pane);
             return;
         }
         if self.open(pane) {
@@ -2399,11 +2880,14 @@ impl App {
         let Some(other) = neighbor(&placed, &focus, direction) else {
             return;
         };
-        if self.backed(&focus).is_some() {
-            let _ = self.pane_op(notmux_layout::shared::PaneOp::Swap {
-                pane: focus.id.clone(),
-                target: other.id.clone(),
-            });
+        if let Some((index, _)) = self.backed_on(&focus) {
+            let _ = self.pane_op(
+                index,
+                notmux_layout::shared::PaneOp::Swap {
+                    pane: focus.id.clone(),
+                    target: other.id.clone(),
+                },
+            );
             return;
         }
         if let Some(tab) = self.layout.active_tab_mut() {
@@ -2434,6 +2918,7 @@ impl App {
         if index < self.layout.workspaces.len() && index != self.layout.active {
             self.remember_focus();
             self.layout.active = index;
+            self.note_location();
             self.layout_changed();
         }
     }
@@ -2441,19 +2926,19 @@ impl App {
     /// Show tab `index` of the focused pane's stack (tabs are stacked panes;
     /// there is no tab bar above the panes).
     fn switch_tab(&mut self, index: usize) {
-        if let Some((panes, active)) = self.layout.focused_stack()
+        if let Some((tabs, active)) = self.layout.focused_stack()
             && index != active
-            && let Some(pane) = panes.get(index).cloned()
+            && let Some(tab) = tabs.get(index).cloned()
         {
-            self.focus_pane(&pane);
+            self.focus_pane(&tab.pane);
         }
     }
 
     fn step_tab(&mut self, forward: bool) {
-        let Some((panes, active)) = self.layout.focused_stack() else {
+        let Some((tabs, active)) = self.layout.focused_stack() else {
             return;
         };
-        let n = panes.len();
+        let n = tabs.len();
         if n > 1 {
             let next = if forward { (active + 1) % n } else { (active + n - 1) % n };
             self.switch_tab(next);
@@ -2464,23 +2949,36 @@ impl App {
         let Some(focus) = self.focused() else {
             return;
         };
-        if self.backed(&focus).is_some() {
+        if let Some((machine, _)) = self.backed_on(&focus) {
             // Reordering is a move onto a neighbouring tab (it lands after
             // its target).
-            let Some((panes, index)) = self.layout.focused_stack() else {
+            let Some((tabs, index)) = self.layout.focused_stack() else {
                 return;
             };
+            // Only pane tabs move this way: a group, or a pane in one,
+            // would land in the group's split.
+            if tabs.get(index).is_none_or(|tab| tab.group || tab.pane != focus) {
+                return;
+            }
+            let neighbor = if forward { index + 1 } else { index.wrapping_sub(1) };
+            if tabs.get(neighbor).is_some_and(|tab| tab.group) || (!forward && index >= 2 && tabs[index - 2].group) {
+                return;
+            }
+            let panes: Vec<PaneRef> = tabs.into_iter().map(|tab| tab.pane).collect();
             let (pane, target) = match (forward, index) {
                 (true, i) if i + 1 < panes.len() => (focus.clone(), panes[i + 1].clone()),
                 (false, i) if i >= 2 => (focus.clone(), panes[i - 2].clone()),
                 (false, 1) => (panes[0].clone(), focus.clone()),
                 _ => return,
             };
-            let _ = self.pane_op(notmux_layout::shared::PaneOp::Move {
-                pane: pane.id,
-                target: target.id,
-                zone: notmux_layout::shared::Zone::Stack,
-            });
+            let _ = self.pane_op(
+                machine,
+                notmux_layout::shared::PaneOp::Move {
+                    pane: pane.id,
+                    target: target.id,
+                    zone: notmux_layout::shared::Zone::Stack,
+                },
+            );
             return;
         }
         let moved = self
@@ -2517,8 +3015,8 @@ impl App {
         let Some(index) = self.machine_index(&pane.host) else {
             return;
         };
-        if let Some(project) = self.backed(pane) {
-            self.close_shared(pane, &project);
+        if self.backed(pane).is_some() {
+            self.close_shared(pane);
             return;
         }
         self.machines[index].client.kill(&pane.id);
@@ -2544,33 +3042,43 @@ impl App {
         match confirm {
             Confirm::ClosePane(pane) => self.kill(&pane),
             Confirm::CloseWorkspace(w) => {
-                for pane in self.layout.close_workspace(w) {
-                    self.kill(&pane);
+                // A server project: the server closes every pane of it.
+                match self.layout.workspaces.get(w).and_then(|ws| ws.project.clone()) {
+                    Some(project) if self.has_shared(&project) => self.close_project(&project),
+                    _ => {
+                        for pane in self.layout.close_workspace(w) {
+                            self.kill(&pane);
+                        }
+                    }
                 }
             }
-            Confirm::CloseWorktree(id, merge) => {
-                let name = self.projects.project(&id).map(|p| p.name.clone()).unwrap_or_default();
+            Confirm::CloseWorktree(key, merge) => {
+                let name = self.project_row(&key).map(|p| p.name).unwrap_or_default();
                 let (doing, done) = if merge {
                     (format!("merging and closing {name}…"), format!("{name} merged and closed"))
                 } else {
                     (format!("closing {name}…"), format!("{name} closed"))
                 };
-                self.send_app_action(ActionRequest::CloseWorktree { project_id: id, merge }, doing, done);
+                if let Some((index, project)) = self.target_of(&key) {
+                    self.send_project_op(index, ProjectOp::CloseWorktree { project, merge }, doing, done);
+                }
             }
-            Confirm::CloseProject(id) => self.close_project_panes(&id),
+            Confirm::CloseProject(id) => self.close_project(&id),
         }
         self.layout_changed();
     }
 
-    /// The app project a new worktree of project `id` belongs to: a main
-    /// project in a git repository itself, a worktree's main project.
-    fn worktree_owner(&self, id: &str) -> Option<String> {
-        let project = self.projects.project(id)?;
+    /// The listed project (a key) a new worktree of project `key` belongs
+    /// to: a main project in a git repository itself, a worktree's main
+    /// project. Another machine's repository its server checks.
+    fn worktree_owner(&self, key: &str) -> Option<String> {
+        let project = self.project_row(key)?;
         let main = match &project.parent {
-            Some(parent) => self.projects.project(parent)?,
+            Some(parent) => self.project_row(parent)?,
             None => project,
         };
-        notmux_git::is_git_repo(Path::new(&main.path)).then(|| main.id.clone())
+        let here = self.target_of(&main.id).map(|(index, _)| index) == self.local_index();
+        (!here || notmux_git::is_git_repo(Path::new(&main.path))).then_some(main.id)
     }
 
     /// The app's "Create Worktree...": ask for the branch.
@@ -2584,53 +3092,50 @@ impl App {
     /// The app's "Close Worktree" asks first (its dialog); always, as it
     /// can lose work.
     fn ask_close_worktree(&mut self, project_id: String, merge: bool) {
-        let Some(project) = self.projects.project(&project_id) else {
+        let Some(project) = self.project_row(&project_id) else {
             return;
         };
-        let dirty = notmux_git::has_uncommitted_changes(Path::new(&project.path));
-        let question = match (merge, dirty) {
-            (true, _) => format!("merge {} into its main branch and close it? y to confirm", project.name),
-            (false, true) => format!(
+        // Uncommitted changes are known of this machine's worktrees; of
+        // another machine's they are not, so the question warns of them.
+        let here = self.target_of(&project_id).map(|(index, _)| index) == self.local_index();
+        let dirty = !here || notmux_git::has_uncommitted_changes(Path::new(&project.path));
+        let question = match (merge, dirty, here) {
+            (true, _, _) => format!("merge {} into its main branch and close it? y to confirm", project.name),
+            (false, true, true) => format!(
                 "close {} and lose its uncommitted changes? y to confirm",
                 project.name
             ),
-            (false, false) => format!("close worktree {}? y to confirm", project.name),
+            (false, true, false) => format!(
+                "close {} (uncommitted changes there are lost)? y to confirm",
+                project.name
+            ),
+            (false, false, _) => format!("close worktree {}? y to confirm", project.name),
         };
         self.say(question);
         self.mode = Mode::Confirm(Confirm::CloseWorktree(project_id, merge));
     }
 
-    /// The app's "Create Worktree..." with `branch` (a new one unless the
-    /// repository has it).
-    fn create_app_worktree(&mut self, project_id: String, branch: String) {
-        let Some(project) = self.projects.project(&project_id) else {
+    /// The app's "Create Worktree..." with `branch` (the server creates the
+    /// branch unless the repository has it).
+    fn create_app_worktree(&mut self, project_key: String, branch: String) {
+        let Some((index, project)) = self.target_of(&project_key) else {
             return;
         };
-        let create_branch = !notmux_git::list_branches(Path::new(&project.path)).contains(&branch);
         let doing = format!("creating worktree {branch}…");
         let done = format!("worktree {branch} created");
-        self.send_app_action(
-            ActionRequest::CreateWorktree {
-                project_id,
-                branch,
-                create_branch,
-            },
-            doing,
-            done,
-        );
+        self.send_project_op(index, ProjectOp::CreateWorktree { project, branch }, doing, done);
     }
 
-    /// Hand an action to the NotMux app of this machine through the session
-    /// server (as apps on other machines do), on a thread: worktrees take a
-    /// while. The answer comes back as a message; the project list shows
-    /// the change once the app saved it.
-    fn send_app_action(&mut self, action: ActionRequest, doing: String, done: String) {
-        use notmux_core::remote_project::{ProjectEnvelope, ProjectRequest, ProjectResponse};
-        let Some(index) = self.local_index() else {
-            self.say("no local session server");
+    /// Send a project list change to machine `index`'s session server,
+    /// which carries it out (with or without an app), on a thread:
+    /// worktrees take a while. The answer comes back as a message; the
+    /// list shows the change with the server's event.
+    fn send_project_op(&mut self, index: usize, op: ProjectOp, doing: String, done: String) {
+        use notmux_state::registry::{RegistryEnvelope, RegistryRequest, RegistryResponse};
+        if index >= self.machines.len() {
             return;
-        };
-        let body = match serde_json::to_string(&ProjectEnvelope::new(ProjectRequest::Action { action })) {
+        }
+        let body = match serde_json::to_string(&RegistryEnvelope::new(RegistryRequest::Op { op })) {
             Ok(body) => body,
             Err(e) => {
                 self.say(format!("cannot encode the request: {e}"));
@@ -2638,14 +3143,15 @@ impl App {
             }
         };
         let client = self.machines[index].client.clone();
-        let tx = self.app_action_tx.clone();
+        let tx = self.project_op_tx.clone();
         self.say(doing);
-        let spawned = std::thread::Builder::new().name("tui-app-action".into()).spawn(move || {
-            let message = match client.extension(&body, APP_ACTION_TIMEOUT) {
-                Ok(answer) => match serde_json::from_str::<ProjectResponse>(&answer) {
-                    Ok(ProjectResponse::Ok { .. }) => done,
-                    Ok(ProjectResponse::Error { message }) => message,
-                    Ok(_) | Err(_) => "unexpected answer from the session server".to_string(),
+        let spawned = std::thread::Builder::new().name("tui-project-op".into()).spawn(move || {
+            let message = match client.extension(&body, PROJECT_OP_TIMEOUT) {
+                Ok(answer) => match serde_json::from_str::<RegistryResponse>(&answer) {
+                    Ok(RegistryResponse::Done { .. }) => done,
+                    Ok(RegistryResponse::Error { message, .. }) => message,
+                    Ok(_) => "unexpected answer from the session server".to_string(),
+                    Err(_) => "the session server is older than this client; run `notmux server upgrade`".to_string(),
                 },
                 Err(e) => format!("{e:#}"),
             };
@@ -2656,13 +3162,11 @@ impl App {
         }
     }
 
-    /// Answers of actions handed to the app.
-    fn drain_app_actions(&mut self) -> bool {
+    /// Answers of project list changes sent to the server.
+    fn drain_project_ops(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(message) = self.app_action_answers.try_recv() {
+        while let Ok(message) = self.project_op_answers.try_recv() {
             self.say(message);
-            self.projects.refresh();
-            self.sync_projects();
             changed = true;
         }
         changed
@@ -2678,7 +3182,8 @@ impl App {
                 }
             }
             Action::Settings => self.open_settings(),
-            Action::NewWorkspace => self.new_workspace_asked(),
+            // "new" is the app's "Add Project": the dialog asks the name.
+            Action::NewWorkspace => self.open_add_project(),
             Action::NewWorktree => {
                 // In an app project the app makes it (its hooks, a project
                 // under the main one); elsewhere a plain git worktree.
@@ -2700,7 +3205,7 @@ impl App {
                 let w = self.layout.active;
                 if let Some(ws) = self.layout.workspaces.get(w) {
                     self.mode = Mode::Prompt {
-                        purpose: Prompt::RenameWorkspace(w),
+                        purpose: Prompt::RenameWorkspace(w, ws.project.clone()),
                         field: TextField::with_text(&ws.name),
                     };
                 }
@@ -3105,15 +3610,36 @@ impl App {
         }
     }
 
+    /// Rename a project (its key) through its machine's server.
+    fn rename_project_to(&mut self, key: &str, text: String) {
+        // A project of its own: its server names it.
+        if notmux_layout::shared::is_own_project(crate::projects::raw_id(key)) {
+            self.rename_project(key, text);
+            return;
+        }
+        // A listed project: its server renames it.
+        let (doing, done) = (format!("renaming to {text}…"), format!("renamed to {text}"));
+        if let Some((index, project)) = self.target_of(key) {
+            self.send_project_op(index, ProjectOp::Rename { project, name: text }, doing, done);
+        }
+    }
+
     fn prompt_done(&mut self, purpose: Prompt, text: String) {
         let text = text.trim().to_string();
         match purpose {
-            Prompt::RenameWorkspace(w) => {
-                if let Some(ws) = self.layout.workspaces.get_mut(w)
-                    && !text.is_empty()
-                {
-                    ws.name = text;
-                    ws.named = true;
+            Prompt::RenameProject(key) if !text.is_empty() => self.rename_project_to(&key, text),
+            Prompt::RenameProject(_) => {}
+            Prompt::RenameWorkspace(w, project) => {
+                match project {
+                    _ if text.is_empty() => {}
+                    Some(key) => self.rename_project_to(&key, text),
+                    // A workspace of this client: still the one asked about.
+                    None => {
+                        if let Some(ws) = self.layout.workspaces.get_mut(w).filter(|ws| ws.project.is_none()) {
+                            ws.name = text;
+                            ws.named = true;
+                        }
+                    }
                 }
             }
             Prompt::RenamePane(pane) => {
@@ -3187,15 +3713,19 @@ impl App {
         }
         match command.output() {
             Ok(output) if output.status.success() => {
-                let local = self
-                    .machines
-                    .iter()
-                    .position(|m| m.origin == Origin::Local)
-                    .unwrap_or(0);
-                self.new_workspace_in(local, Some(target_text.clone()));
-                if let Some(ws) = self.layout.workspace_mut() {
-                    ws.name = format!("{repo_name}/{branch}");
-                }
+                // A project of its own there, made by this machine's server
+                // (git ran here).
+                let Some(local) = self.local_index() else {
+                    return;
+                };
+                self.open_in(
+                    local,
+                    None,
+                    Some(format!("{repo_name}/{branch}")),
+                    Some(target_text.clone()),
+                    None,
+                    false,
+                );
                 crate::plugins::Plugins::new(&self.config.dir).fire(
                     "worktree.created",
                     &serde_json::json!({
@@ -3213,27 +3743,6 @@ impl App {
             }
             Err(e) => self.say(format!("git: {e}")),
         }
-    }
-
-    fn open_settings(&mut self) {
-        let mut items: Vec<(String, MenuAction)> = Palette::NAMES
-            .iter()
-            .map(|name| {
-                let mark = if self.config.theme.name == *name { "● " } else { "  " };
-                (format!("{mark}theme: {name}"), MenuAction::Theme(name))
-            })
-            .collect();
-        items.push((
-            format!("  sidebar: {}", if self.sidebar { "shown" } else { "hidden" }),
-            MenuAction::Run(None, Action::ToggleSidebar),
-        ));
-        items.push(("  reload config".into(), MenuAction::Run(None, Action::ReloadConfig)));
-        self.mode = Mode::Menu(Menu {
-            title: "settings".into(),
-            items,
-            at: Position::new(self.view.panes_area.x + 2, self.view.panes_area.y + 1),
-            cursor: 0,
-        });
     }
 
     /// notherdr's global menu, opened from the sidebar's `menu` launcher:
@@ -3267,7 +3776,8 @@ impl App {
         });
     }
 
-    fn reload_config(&mut self) {
+    /// Load `tui.toml` again (keys, theme, settings); the problems found.
+    fn load_config_again(&mut self) -> Vec<String> {
         let (mut config, problems) = config::Config::load(&self.config.dir);
         config.app_theme = self.config.app_theme.clone();
         let (keymap, key_problems) = config.keymap();
@@ -3276,6 +3786,11 @@ impl App {
         self.config = config;
         let mut notes = problems;
         notes.extend(key_problems);
+        notes
+    }
+
+    fn reload_config(&mut self) {
+        let notes = self.load_config_again();
         if notes.is_empty() {
             self.say(format!("config reloaded from {}", self.config.path().display()));
         } else {
@@ -3335,9 +3850,11 @@ impl App {
                             }
                             self.add_pane(pane.clone(), &client, &info, Some(size));
                             self.remember_focus();
-                            self.layout.add_tab(pane);
-                            if let Some(tab) = self.layout.active_tab_mut() {
-                                tab.zoom = true;
+                            if !self.place_started(&pane, None, true, None) {
+                                self.layout.add_tab(pane);
+                                if let Some(tab) = self.layout.active_tab_mut() {
+                                    tab.zoom = true;
+                                }
                             }
                             self.layout_changed();
                         }
@@ -3479,11 +3996,19 @@ impl App {
             list.push(info.clone());
         }
         self.add_pane(pane_ref.clone(), &client, &info, Some(size));
+        let focus = self.focused();
+        self.remember_focus();
+        // Into the shown project, through the server.
+        let side = (pane.placement == "split").then_some(notmux_layout::shared::Side::Right);
+        let zoom = !matches!(pane.placement.as_str(), "split" | "tab");
+        let title = (!pane.title.is_empty()).then(|| pane.title.clone());
+        if self.place_started(&pane_ref, side, zoom, title) {
+            self.layout_changed();
+            return;
+        }
         if !pane.title.is_empty() {
             self.layout.pane_names.insert(pane_ref.key(), pane.title.clone());
         }
-        let focus = self.focused();
-        self.remember_focus();
         match (pane.placement.as_str(), focus) {
             ("split", Some(focus)) => {
                 if let Some(tab) = self.layout.active_tab_mut() {
@@ -3697,28 +4222,36 @@ impl App {
             MenuAction::CreateWorktree(id) => self.ask_worktree_branch(id),
             MenuAction::CloseWorktree(id, merge) => self.ask_close_worktree(id, merge),
             MenuAction::CloseProject(id) => {
-                let name = self.projects.project(&id).map(|p| p.name.clone()).unwrap_or_default();
+                let name = self.project_row(&id).map(|p| p.name).unwrap_or_default();
                 let n = self.project_panes(&id);
                 self.ask(
                     Confirm::CloseProject(id),
                     format!("close project {name} and kill its {n} pane(s)? y to confirm"),
                 );
             }
+            MenuAction::RenameProject(key) => {
+                let name = self.project_row(&key).map(|p| p.name).unwrap_or_default();
+                self.mode = Mode::Prompt {
+                    purpose: Prompt::RenameProject(key),
+                    field: TextField::with_text(&name),
+                };
+            }
+            MenuAction::DeleteProject(key) => {
+                let name = self.project_row(&key).map(|p| p.name).unwrap_or_default();
+                if let Some((index, project)) = self.target_of(&key) {
+                    self.send_project_op(
+                        index,
+                        ProjectOp::Delete { project },
+                        format!("deleting {name}…"),
+                        format!("{name} deleted"),
+                    );
+                }
+            }
             MenuAction::RightClickToPane(pane, to_pane) => self.set_right_click(&pane, to_pane),
             MenuAction::ClearPaneName(pane) => {
                 self.layout.pane_names.remove(&pane.key());
                 self.rename_shared(&pane, None);
                 self.layout_changed();
-            }
-            MenuAction::Theme(name) => {
-                if name == "notmux" || Palette::named(name).is_some() {
-                    self.config.theme.name = name.to_string();
-                    self.palette = self.config.palette();
-                    match self.config.save_theme(name) {
-                        Ok(()) => self.say(format!("theme {name}")),
-                        Err(e) => self.say(format!("theme {name} (not saved: {e})")),
-                    }
-                }
             }
         }
     }
@@ -3759,7 +4292,13 @@ impl App {
         }
         let overlay = matches!(
             self.mode,
-            Mode::Menu(_) | Mode::Goto(_) | Mode::Help { .. } | Mode::Prompt { .. } | Mode::Confirm(_)
+            Mode::Menu(_)
+                | Mode::Goto(_)
+                | Mode::Help { .. }
+                | Mode::Prompt { .. }
+                | Mode::Confirm(_)
+                | Mode::Settings(_)
+                | Mode::AddProject(_)
         );
         if !overlay
             && let Some(handle) = self.view.splits.iter().find(|s| s.separator.contains(at))
@@ -3804,6 +4343,20 @@ impl App {
     fn mouse_event(&mut self, mouse: MouseEvent) {
         let at = Position::new(mouse.column, mouse.row);
         // Overlays take the mouse first.
+        if let Mode::Settings(settings) = &self.mode {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                let settings = settings.clone();
+                self.settings_mouse(at, settings);
+            }
+            return;
+        }
+        if let Mode::AddProject(dialog) = &self.mode {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                let dialog = dialog.clone();
+                self.add_project_mouse(at, dialog);
+            }
+            return;
+        }
         match &self.mode {
             Mode::Menu(_) | Mode::Goto(_) | Mode::Help { .. } | Mode::Prompt { .. } | Mode::Confirm(_) => {
                 if let MouseEventKind::Down(_) = mouse.kind {
@@ -3893,7 +4446,7 @@ impl App {
                     && let Some((target, outer, _)) = self.pane_at(at)
                 {
                     let zone = crate::layout::Zone::at(outer, at.x, at.y);
-                    if self.backed(&drag.pane).is_some() {
+                    if let Some((machine, _)) = self.backed_on(&drag.pane) {
                         use crate::layout::Zone as Local;
                         use notmux_layout::shared::Zone as Shared;
                         let zone = match zone {
@@ -3903,12 +4456,19 @@ impl App {
                             Local::Top => Shared::Up,
                             Local::Bottom => Shared::Down,
                         };
-                        if drag.pane != target {
-                            let _ = self.pane_op(notmux_layout::shared::PaneOp::Move {
-                                pane: drag.pane.id.clone(),
-                                target: target.id.clone(),
-                                zone,
-                            });
+                        // A pane moves within its machine's tree; onto the
+                        // edge of its own pane (the shown tab of a stack) it
+                        // leaves the stack.
+                        let onto_itself = drag.pane == target && zone == Shared::Stack;
+                        if !onto_itself && target.host == drag.pane.host {
+                            let _ = self.pane_op(
+                                machine,
+                                notmux_layout::shared::PaneOp::Move {
+                                    pane: drag.pane.id.clone(),
+                                    target: target.id.clone(),
+                                    zone,
+                                },
+                            );
                         }
                     } else if self.layout.move_pane(&drag.pane, &target, zone) {
                         self.layout_changed();
@@ -3988,7 +4548,7 @@ impl App {
             }
             Some(Hit::Project(id)) => {
                 // Open it; a drag from a top-level one moves it.
-                if self.projects.top.contains(&id) {
+                if self.is_top_entry(&id) {
                     self.entry_drag = Some(EntryDrag {
                         id: id.clone(),
                         at,
@@ -4015,6 +4575,10 @@ impl App {
                 self.new_tab_asked();
                 return;
             }
+            Some(Hit::StackGroup(pane)) => {
+                self.focus_pane(&pane);
+                return;
+            }
             Some(Hit::StackTab(pane)) => {
                 // Show it; a drag from here moves it (see Drag / Up).
                 self.focus_pane(&pane);
@@ -4037,10 +4601,10 @@ impl App {
                 return;
             }
             Some(Hit::StartTerminal(project)) => {
-                match project.filter(|id| self.projects.project(id).is_some()) {
-                    Some(id) => self.activate_project(&id),
-                    None => self.do_action(Action::NewWorkspace),
+                if let Some(id) = project {
+                    self.show_project(&id);
                 }
+                self.start_terminal();
                 return;
             }
             _ => {}
@@ -4157,9 +4721,12 @@ impl App {
             // The app's project menu, as far as the TUI can do it (names and
             // order as in notmux-views-sidebar's context menu).
             Some(Hit::Project(id) | Hit::GroupToggle(id)) => {
-                let Some(project) = self.projects.project(&id) else {
+                let Some(project) = self.project_row(&id) else {
                     return;
                 };
+                // Git runs where the project is: this machine's checks here,
+                // another's on its server.
+                let here = self.target_of(&id).map(|(index, _)| index) == self.local_index();
                 let mut items = vec![
                     ("Add Terminal".to_string(), MenuAction::RunOnProject(id.clone(), Action::NewTab)),
                     ("Copy Path".to_string(), MenuAction::CopyPath(project.path.clone())),
@@ -4174,11 +4741,13 @@ impl App {
                         items.push(("Merge & Close".to_string(), MenuAction::CloseWorktree(id.clone(), true)));
                         items.push(("Close Worktree".to_string(), MenuAction::CloseWorktree(id.clone(), false)));
                     }
-                    None if notmux_git::is_git_repo(Path::new(&project.path)) => {
+                    None if !here || notmux_git::is_git_repo(Path::new(&project.path)) => {
                         items.push(("Create Worktree...".to_string(), MenuAction::CreateWorktree(id.clone())));
                     }
                     None => {}
                 }
+                // After the worktree entries, as in the app.
+                items.push(("Rename Project".to_string(), MenuAction::RenameProject(id.clone())));
                 // herdr's group entry (the app folds by its arrow, no menu
                 // entry to name it after).
                 if project.worktrees > 0 {
@@ -4187,8 +4756,10 @@ impl App {
                 }
                 // As "close workspace": every pane of the project.
                 if self.project_panes(&id) > 0 {
-                    items.push(("Close Project".to_string(), MenuAction::CloseProject(id)));
+                    items.push(("Close Project".to_string(), MenuAction::CloseProject(id.clone())));
                 }
+                // The app's last entry, asked no more than there.
+                items.push(("Delete Project".to_string(), MenuAction::DeleteProject(id)));
                 (project.name.clone(), items)
             }
             Some(Hit::Workspace(w)) => (
@@ -4323,6 +4894,20 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_list_answers_give_the_named_agents() {
+        let result = serde_json::json!({ "agents": [
+            { "pane_id": "a", "terminal_id": "t1", "name": "lavafix8", "kind": "claude",
+              "agent_status": "working", "activity": "" },
+            { "pane_id": "b", "terminal_id": "t2", "kind": "claude",
+              "agent_status": "idle", "activity": "" },
+        ]});
+        let names = names_from(&result);
+        assert_eq!(names.get("t1").map(String::as_str), Some("lavafix8"));
+        assert!(!names.contains_key("t2"));
+        assert!(names_from(&serde_json::json!({})).is_empty());
+    }
 
     #[test]
     fn the_frame_flash_blinks_twice_and_ends_dark() {

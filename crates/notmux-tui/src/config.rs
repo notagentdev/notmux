@@ -853,19 +853,48 @@ impl Config {
 
     /// Store `theme.name`, keeping the rest of the file as it is.
     pub fn save_theme(&self, name: &str) -> std::io::Result<()> {
-        let path = self.path();
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut doc = text
-            .parse::<DocumentMut>()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if !doc.contains_table("theme") {
-            doc["theme"] = toml_edit::table();
+        self.save_setting(&["theme", "name"], Value::from(name))
+    }
+
+    /// Store one setting at `path` (tables, then the key: `ui.sound.enabled`
+    /// is `["ui", "sound", "enabled"]`), keeping the rest of the file as it
+    /// is (herdr's `config::write_edit`).
+    pub fn save_setting(&self, path: &[&str], value: Value) -> std::io::Result<()> {
+        let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        let file = self.path();
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut doc = text.parse::<DocumentMut>().map_err(|e| invalid(e.to_string()))?;
+        let Some((key, tables)) = path.split_last() else {
+            return Err(invalid("no setting named".into()));
+        };
+        let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+        for name in tables {
+            if !table.contains_key(name) {
+                let mut new = toml_edit::Table::new();
+                new.set_implicit(true);
+                table.insert(name, Item::Table(new));
+            }
+            table = table
+                .get_mut(name)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(|| invalid(format!("{} is not a table", path.join("."))))?;
         }
-        doc["theme"]["name"] = toml_edit::value(name);
+        match table.get_mut(key) {
+            // A comment beside the old value stays.
+            Some(Item::Value(old)) => {
+                let decor = old.decor().clone();
+                *old = value;
+                *old.decor_mut() = decor;
+            }
+            Some(item) => *item = Item::Value(value),
+            None => {
+                table.insert(key, Item::Value(value));
+            }
+        }
         std::fs::create_dir_all(&self.dir)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = file.with_extension("toml.tmp");
         std::fs::write(&tmp, doc.to_string())?;
-        std::fs::rename(&tmp, &path)
+        std::fs::rename(&tmp, &file)
     }
 }
 
@@ -965,6 +994,34 @@ directory = "/tmp/wt"
         assert!(problems.is_empty());
         assert_eq!(again.theme.name, "catppuccin-latte");
         assert!(again.ui.bell);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_are_saved_into_their_tables_keeping_comments() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("nmx-tui-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join(FILE_NAME),
+            "[ui]\nstatus_indicators = \"dots\" # mine\nsound = { enabled = true }\n",
+        )?;
+        let (config, _) = Config::load(&dir);
+        config.save_setting(&["ui", "status_indicators"], Value::from("symbols"))?;
+        config.save_setting(&["ui", "sound", "enabled"], Value::from(false))?;
+        config.save_setting(&["ui", "toast", "delivery"], Value::from("system"))?;
+        let text = std::fs::read_to_string(dir.join(FILE_NAME))?;
+        assert!(text.contains("# mine"), "{text}");
+        let (again, problems) = Config::load(&dir);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(again.ui.symbol_indicators);
+        assert!(!again.ui.sound.enabled);
+        assert_eq!(again.ui.toast.delivery, Delivery::System);
+        // A key where a table should be: refused, the file kept.
+        std::fs::write(dir.join(FILE_NAME), "ui = 5\n")?;
+        assert!(config.save_setting(&["ui", "bell"], Value::from(true)).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join(FILE_NAME))?, "ui = 5\n");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

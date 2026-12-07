@@ -1,18 +1,15 @@
-//! The NotMux app's projects for the TUI: `workspace.json` in the shared
-//! config directory, read (never written) and re-read when it changes. The
-//! sidebar lists them like the app — folders with their projects, worktrees
-//! under their main project — and a project opens with the app's layout of
-//! it (splits and tab groups, as stacks, of the same terminals, which live on
-//! the shared session server).
+//! The project list for the TUI, as the session server keeps it for every
+//! client (`notmux_state::registry`) with each project's tree on the server.
+//! The sidebar lists them like the app — folders with their projects,
+//! worktrees under their main project — in the server's order.
 
 use crate::layout::{Node, PaneRef, Tab};
 use notmux_core::theme::FolderColor;
 use notmux_core::types::SplitDirection;
 use notmux_layout::LayoutNode;
-use notmux_state::WorkspaceData;
+use notmux_layout::shared::SharedProject;
+use notmux_state::registry::{ProjectRecord, Registry};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// One project as the sidebar shows it.
 #[derive(Clone, Debug)]
@@ -34,7 +31,7 @@ pub struct Project {
     /// The terminals of its folded worktrees: their agents' state shows on
     /// this row, as in herdr.
     pub folded_terminals: Vec<String>,
-    /// Names the user gave terminals in the app.
+    /// Names the user gave its terminals.
     pub terminal_names: HashMap<String, String>,
     pub layout: Option<LayoutNode>,
     /// The layout serialized, to notice changes.
@@ -89,14 +86,68 @@ impl PartialEq for Project {
 pub enum Row {
     Folder { id: String, name: String, color: FolderColor, collapsed: bool },
     Project(Project),
+    /// Another machine: its projects follow (as the app shows a remote
+    /// host's projects).
+    Machine { name: String },
 }
 
-/// Reads `workspace.json` when it changed; the order of its top-level
-/// entries comes from the session server once a client set one.
+/// Separates a machine from a project id in a key (never in a host name or
+/// an id).
+const KEY_SEPARATOR: char = '\u{1f}';
+
+/// How this client names machine `host`'s project `id` (workspaces,
+/// sidebar, menus): the id itself on this machine (`host: None`),
+/// `@host␟id` on another, so ids of two machines never meet.
+pub fn key(host: Option<&str>, id: &str) -> String {
+    match host {
+        None => id.to_string(),
+        Some(host) => format!("@{host}{KEY_SEPARATOR}{id}"),
+    }
+}
+
+/// The machine (`None`: this one) and the project id of a key.
+pub fn split_key(key: &str) -> (Option<&str>, &str) {
+    match key.strip_prefix('@').and_then(|rest| rest.split_once(KEY_SEPARATOR)) {
+        Some((host, id)) => (Some(host), id),
+        None => (None, key),
+    }
+}
+
+/// The project id of a key, on its machine.
+pub fn raw_id(key: &str) -> &str {
+    split_key(key).1
+}
+
+/// Another machine's rows as this client names them: every id a key of
+/// `host`.
+pub fn keyed_rows(rows: &[Row], host: &str) -> Vec<Row> {
+    let k = |id: &str| key(Some(host), id);
+    rows.iter()
+        .map(|row| match row {
+            Row::Folder { id, name, color, collapsed } => Row::Folder {
+                id: k(id),
+                name: name.clone(),
+                color: *color,
+                collapsed: *collapsed,
+            },
+            Row::Project(p) => {
+                let mut p = p.clone();
+                p.id = k(&p.id);
+                p.parent = p.parent.as_deref().map(k);
+                Row::Project(p)
+            }
+            Row::Machine { name } => Row::Machine { name: name.clone() },
+        })
+        .collect()
+}
+
+/// The server's project list, trees, sidebar order and folded worktrees,
+/// arranged as sidebar rows.
+#[derive(Default)]
 pub struct Projects {
-    path: PathBuf,
-    modified: Option<SystemTime>,
-    data: Option<WorkspaceData>,
+    registry: Registry,
+    /// The server's tree of each project that has one.
+    trees: HashMap<String, SharedProject>,
     /// The server's sidebar order.
     order: Vec<String>,
     /// The server's projects with folded worktrees.
@@ -118,38 +169,46 @@ fn terminal_ids(node: &LayoutNode, out: &mut Vec<String>) {
     }
 }
 
-/// The top-level entries of a workspace (project and folder ids) in the
-/// server's `order`: folders and main projects, not worktrees.
-pub fn top_level(data: &WorkspaceData, order: &[String]) -> Vec<String> {
-    let shown: Vec<String> = data
-        .project_order
+/// The top-level entries of the registry (folders and the main projects
+/// no folder holds) in the server's `order`.
+pub fn top_level(registry: &Registry, order: &[String]) -> Vec<String> {
+    let in_folder = |id: &str| registry.folders.iter().any(|f| f.project_ids.iter().any(|p| p == id));
+    let shown: Vec<String> = registry
+        .folders
         .iter()
-        .filter(|id| {
-            data.folders.iter().any(|f| &f.id == *id)
-                || data.projects.iter().any(|p| &p.id == *id && p.worktree_info.is_none())
-        })
-        .cloned()
+        .map(|f| f.id.clone())
+        .chain(
+            registry
+                .projects
+                .iter()
+                .filter(|p| p.worktree_info.is_none() && !in_folder(&p.id))
+                .map(|p| p.id.clone()),
+        )
         .collect();
     notmux_layout::shared::arrange(&shown, order)
 }
 
-/// The sidebar rows of a workspace: its top-level entries in the server's
-/// `order` (`project_order` holds project and folder ids); a folder lists
-/// its projects; worktrees follow their main project unless it is in
-/// `collapsed`; hidden projects are skipped like in the app.
-pub fn rows(data: &WorkspaceData, order: &[String], collapsed: &[String]) -> Vec<Row> {
-    let find = |id: &str| data.projects.iter().find(|p| p.id == id);
+/// The sidebar rows: the top-level entries in the server's `order`; a
+/// folder lists its projects; worktrees follow their main project unless it
+/// is in `collapsed`.
+pub fn rows(
+    registry: &Registry,
+    trees: &HashMap<String, SharedProject>,
+    order: &[String],
+    collapsed: &[String],
+) -> Vec<Row> {
+    let find = |id: &str| registry.project(id);
     // A project and, under it, its worktrees (folded into its row).
     let add = |out: &mut Vec<Row>, id: &str, depth: u8| {
         let Some(p) = find(id) else {
             return;
         };
-        let mut row = project_row(p, depth);
+        let mut row = project_row(p, trees.get(&p.id), depth);
         let worktrees: Vec<Project> = p
             .worktree_ids
             .iter()
             .filter_map(|wt| find(wt))
-            .map(|w| project_row(w, depth + 1))
+            .map(|w| project_row(w, trees.get(&w.id), depth + 1))
             .collect();
         row.collapsed = !worktrees.is_empty() && collapsed.contains(&p.id);
         if row.collapsed {
@@ -161,8 +220,8 @@ pub fn rows(data: &WorkspaceData, order: &[String], collapsed: &[String]) -> Vec
         }
     };
     let mut out = Vec::new();
-    for id in &top_level(data, order) {
-        if let Some(folder) = data.folders.iter().find(|f| &f.id == id) {
+    for id in &top_level(registry, order) {
+        if let Some(folder) = registry.folders.iter().find(|f| &f.id == id) {
             out.push(Row::Folder {
                 id: folder.id.clone(),
                 name: folder.name.clone(),
@@ -181,9 +240,10 @@ pub fn rows(data: &WorkspaceData, order: &[String], collapsed: &[String]) -> Vec
     out
 }
 
-fn project_row(p: &notmux_state::ProjectData, depth: u8) -> Project {
+fn project_row(p: &ProjectRecord, tree: Option<&SharedProject>, depth: u8) -> Project {
+    let layout = tree.and_then(|t| t.layout.clone());
     let mut terminals = Vec::new();
-    if let Some(layout) = &p.layout {
+    if let Some(layout) = &layout {
         terminal_ids(layout, &mut terminals);
     }
     terminals.retain(|t| !p.hidden_terminals.get(t).copied().unwrap_or(false));
@@ -198,42 +258,37 @@ fn project_row(p: &notmux_state::ProjectData, depth: u8) -> Project {
         collapsed: false,
         terminals,
         folded_terminals: Vec::new(),
-        terminal_names: p.terminal_names.clone(),
-        layout: p.layout.clone(),
-        layout_json: p
-            .layout
+        terminal_names: tree.map(|t| t.terminal_names.clone()).unwrap_or_default(),
+        layout_json: layout
             .as_ref()
             .and_then(|l| serde_json::to_string(l).ok())
             .unwrap_or_default(),
+        layout,
     }
 }
 
 impl Projects {
-    pub fn new(config_dir: &Path) -> Self {
-        let mut projects = Self {
-            path: config_dir.join("workspace.json"),
-            modified: None,
-            data: None,
-            order: Vec::new(),
-            collapsed: Vec::new(),
-            rows: Vec::new(),
-            top: Vec::new(),
-        };
-        projects.refresh();
-        projects
+    /// The server's project list; `true` when the rows changed.
+    pub fn set_registry(&mut self, registry: Registry) -> bool {
+        self.registry = registry;
+        self.arrange()
     }
 
-    /// Re-read the file when it changed; `true` when the rows changed.
-    pub fn refresh(&mut self) -> bool {
-        let modified = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        if modified.is_some() && modified == self.modified {
-            return false;
-        }
-        self.modified = modified;
-        self.data = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<WorkspaceData>(&text).ok());
+    /// Every tree of the server (a listing); `true` when the rows changed.
+    pub fn set_trees(&mut self, trees: &HashMap<String, SharedProject>) -> bool {
+        self.trees = trees.clone();
         self.arrange()
+    }
+
+    /// A project's new tree; `true` when the rows changed.
+    pub fn set_tree(&mut self, tree: &SharedProject) -> bool {
+        self.trees.insert(tree.id.clone(), tree.clone());
+        self.arrange()
+    }
+
+    /// A project's tree is gone; `true` when the rows changed.
+    pub fn remove_tree(&mut self, id: &str) -> bool {
+        self.trees.remove(id).is_some() && self.arrange()
     }
 
     /// The server's sidebar order; `true` when the rows changed.
@@ -267,11 +322,8 @@ impl Projects {
     }
 
     fn arrange(&mut self) -> bool {
-        let (rows, top) = match &self.data {
-            Some(data) => (rows(data, &self.order, &self.collapsed), top_level(data, &self.order)),
-            None => (Vec::new(), Vec::new()),
-        };
-        self.top = top;
+        let rows = rows(&self.registry, &self.trees, &self.order, &self.collapsed);
+        self.top = top_level(&self.registry, &self.order);
         if rows == self.rows {
             return false;
         }
@@ -296,7 +348,7 @@ pub fn tabs(layout: &LayoutNode, host: &str, live: &dyn Fn(&str) -> bool) -> Vec
         return Vec::new();
     };
     let focus = match &root {
-        Node::Stack { panes, active } => panes.get(*active).cloned(),
+        Node::Stack { tabs, active } => tabs.get(*active).and_then(|tab| tab.panes().into_iter().next()),
         other => other.panes().into_iter().next(),
     };
     focus
@@ -323,22 +375,22 @@ fn convert(node: &LayoutNode, host: &str, live: &dyn Fn(&str) -> bool) -> Option
             id: slot_id.clone(),
         })),
         LayoutNode::Tabs { children, active_tab } => {
-            // Each tab's terminals, in order; the active tab's first one shown.
-            let mut panes = Vec::new();
+            // Each tab as it is, a split too (the app shows it in its tab).
+            let mut tabs = Vec::new();
             let mut shown = 0;
             for (i, child) in children.iter().enumerate() {
                 if let Some(node) = convert(child, host, live) {
                     if i == *active_tab {
-                        shown = panes.len();
+                        shown = tabs.len();
                     }
-                    panes.extend(node.panes());
+                    tabs.push(node);
                 }
             }
-            match panes.len() {
+            match tabs.len() {
                 0 => None,
-                1 => panes.into_iter().next().map(Node::leaf),
+                1 => tabs.into_iter().next(),
                 n => Some(Node::Stack {
-                    panes,
+                    tabs,
                     active: shown.min(n - 1),
                 }),
             }
@@ -376,6 +428,30 @@ fn fold(mut parts: Vec<(f32, Node)>, vertical: bool) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notmux_state::WorkspaceData;
+
+    /// The registry and trees the server takes from this workspace.
+    fn server_view(data: &WorkspaceData) -> (Registry, HashMap<String, SharedProject>) {
+        let trees = data
+            .projects
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    SharedProject {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        path: p.path.clone(),
+                        layout: p.layout.clone(),
+                        terminal_names: p.terminal_names.clone(),
+                        managed_runs: p.managed_runs.clone(),
+                        revision: 0,
+                    },
+                )
+            })
+            .collect();
+        (Registry::of(data), trees)
+    }
 
     const WORKSPACE: &str = r#"{
       "version": 1,
@@ -399,7 +475,8 @@ mod tests {
     #[test]
     fn rows_follow_the_app_sidebar_order() -> Result<(), String> {
         let data: WorkspaceData = serde_json::from_str(WORKSPACE).map_err(|e| e.to_string())?;
-        let rows = rows(&data, &[], &[]);
+        let (registry, trees) = server_view(&data);
+        let rows = rows(&registry, &trees, &[], &[]);
         assert_eq!(names(&rows), vec!["folder Work", "  docs", "app", "  app-feat"]);
         let Some(Row::Project(app)) = rows.get(2) else {
             return Err("no app row".into());
@@ -414,6 +491,7 @@ mod tests {
             .map(|r| match r {
                 Row::Folder { name, .. } => format!("folder {name}"),
                 Row::Project(p) => format!("{}{}", "  ".repeat(usize::from(p.depth)), p.name),
+                Row::Machine { name } => format!("machine {name}"),
             })
             .collect()
     }
@@ -423,9 +501,13 @@ mod tests {
     #[test]
     fn the_server_order_arranges_the_top_level_entries() -> Result<(), String> {
         let data: WorkspaceData = serde_json::from_str(WORKSPACE).map_err(|e| e.to_string())?;
+        let (registry, trees) = server_view(&data);
         let order = vec!["p1".to_string(), "f1".to_string()];
-        assert_eq!(top_level(&data, &order), order);
-        assert_eq!(names(&rows(&data, &order, &[])), vec!["app", "  app-feat", "folder Work", "  docs"]);
+        assert_eq!(top_level(&registry, &order), order);
+        assert_eq!(
+            names(&rows(&registry, &trees, &order, &[])),
+            vec!["app", "  app-feat", "folder Work", "  docs"]
+        );
         Ok(())
     }
 
@@ -434,8 +516,9 @@ mod tests {
     #[test]
     fn folded_worktrees_go_into_their_main_project_row() -> Result<(), String> {
         let data: WorkspaceData = serde_json::from_str(WORKSPACE).map_err(|e| e.to_string())?;
+        let (registry, trees) = server_view(&data);
         let collapsed = vec!["p1".to_string(), "p2".to_string()];
-        let rows = rows(&data, &[], &collapsed);
+        let rows = rows(&registry, &trees, &[], &collapsed);
         assert_eq!(names(&rows), vec!["folder Work", "  docs", "app"]);
         let Some(Row::Project(app)) = rows.get(2) else {
             return Err("no app row".into());
@@ -450,15 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn keys_name_another_machines_projects_apart() -> Result<(), String> {
+        assert_eq!(key(None, "p1"), "p1");
+        let remote = key(Some("me@box"), "dir:/srv/x");
+        assert_eq!(split_key(&remote), (Some("me@box"), "dir:/srv/x"));
+        assert_eq!(split_key("tui:1"), (None, "tui:1"));
+        assert_eq!(raw_id(&remote), "dir:/srv/x");
+        let data: WorkspaceData = serde_json::from_str(WORKSPACE).map_err(|e| e.to_string())?;
+        let (registry, trees) = server_view(&data);
+        let rows = keyed_rows(&rows(&registry, &trees, &[], &[]), "box");
+        let Some(Row::Project(feat)) = rows.get(3) else {
+            return Err("no worktree row".into());
+        };
+        assert_eq!(split_key(&feat.id), (Some("box"), "w1"));
+        assert_eq!(feat.parent.as_deref().map(split_key), Some((Some("box"), "p1")));
+        Ok(())
+    }
+
+    #[test]
     fn toggling_a_group_folds_or_unfolds_it_sorted() {
         let mut projects = Projects {
-            path: PathBuf::new(),
-            modified: None,
-            data: None,
-            order: Vec::new(),
             collapsed: vec!["b".to_string()],
-            rows: Vec::new(),
-            top: Vec::new(),
+            ..Projects::default()
         };
         assert_eq!(projects.toggled_collapsed("a"), vec!["a", "b"]);
         assert_eq!(projects.toggled_collapsed("b"), Vec::<String>::new());
@@ -479,7 +575,7 @@ mod tests {
                 assert!(*vertical);
                 assert!((ratio - 0.7).abs() < 1e-6);
                 // The tab group is a stack showing its active tab (t3).
-                assert!(matches!(second.as_ref(), Node::Stack { panes, active: 1 } if panes.len() == 2));
+                assert!(matches!(second.as_ref(), Node::Stack { tabs, active: 1 } if tabs.len() == 2));
             }
             _ => return Err("expected a split".into()),
         }
@@ -487,6 +583,38 @@ mod tests {
         let some = tabs(&layout, "local", &|id| id == "t1");
         assert_eq!(some[0].root.panes().len(), 1);
         assert!(tabs(&layout, "local", &|_| false).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_kept_as_one_tab_stays_a_split_in_its_tab() -> Result<(), String> {
+        let terminal = |id: &str| LayoutNode::Terminal {
+            slot_id: id.to_string(),
+            terminal_id: Some(id.to_string()),
+            minimized: false,
+            detached: false,
+            shell_type: Default::default(),
+            zoom_level: 1.0,
+        };
+        let layout = LayoutNode::Tabs {
+            children: vec![
+                terminal("a"),
+                LayoutNode::Split {
+                    direction: SplitDirection::Vertical,
+                    sizes: vec![50.0, 50.0],
+                    children: vec![terminal("b"), terminal("c")],
+                },
+            ],
+            active_tab: 1,
+        };
+        let all = tabs(&layout, "local", &|_| true);
+        let root = &all.first().ok_or("no tab")?.root;
+        let Node::Stack { tabs, active: 1 } = root else {
+            return Err(format!("expected a stack showing its group, got {root:?}"));
+        };
+        assert!(matches!(tabs.as_slice(), [Node::Pane { .. }, Node::Split { vertical: true, .. }]));
+        // The shown group's first pane has the focus.
+        assert_eq!(all[0].focus.id, "b");
         Ok(())
     }
 }

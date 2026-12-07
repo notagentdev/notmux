@@ -11,6 +11,7 @@ notmux-core = { path = "../notmux-core" }
 notmux-state = { path = "../notmux-state" }
 notmux-layout = { path = "../notmux-layout" }
 notmux-git = { path = "../notmux-git" }
+notmux-agent-hooks = { path = "../notmux-agent-hooks" }
 notagent_theme = { path = "../notagent-theme" }
 ratatui = "0.30"
 anyhow = "1.0"

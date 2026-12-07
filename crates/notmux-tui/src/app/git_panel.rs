@@ -380,7 +380,10 @@ impl App {
         if first.as_ref().is_some_and(|p| !local(p)) {
             return None;
         }
-        if ws.project.as_deref().is_some_and(|id| !id.starts_with(shared::OWN_PREFIX))
+        if ws
+            .project
+            .as_deref()
+            .is_some_and(|key| !crate::projects::raw_id(key).starts_with(shared::OWN_PREFIX))
             && let Some(cwd) = &ws.cwd
         {
             return Some(cwd.clone());

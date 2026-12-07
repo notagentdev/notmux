@@ -108,18 +108,20 @@ impl Boards {
 }
 
 impl App {
-    /// The project whose board a board pane shows: a worktree shows its
-    /// main project's (the board belongs to the project).
+    /// The project (a key) whose board a board pane shows: a worktree shows
+    /// its main project's (the board belongs to the project).
     pub(crate) fn board_project(&self, pane: &PaneRef) -> Option<String> {
+        let index = self.machine_index(&pane.host)?;
         let project = match board_tab_project(&pane.id) {
-            Some(project) => project.to_string(),
+            Some(project) => self.key_of(index, project),
             None => self.backed(pane)?,
         };
-        Some(self.projects.project(&project).and_then(|p| p.parent.clone()).unwrap_or(project))
+        Some(self.project_row(&project).and_then(|p| p.parent).unwrap_or(project))
     }
 
-    fn board_call(&self, request: BoardRequest) -> Result<ServerResponse, String> {
-        let index = self.local_index().ok_or("no local server")?;
+    /// A board request to the server of the board's project (a key).
+    fn board_call(&self, project: &str, request: BoardRequest) -> Result<ServerResponse, String> {
+        let (index, _) = self.target_of(project).ok_or("the project's machine is gone")?;
         let body = serde_json::to_string(&ServerRequest::Board {
             caller: Default::default(),
             request,
@@ -138,9 +140,12 @@ impl App {
 
     /// Ask the server for a project's board.
     pub(crate) fn fetch_board(&mut self, project: &str) {
-        match self.board_call(BoardRequest::Show {
-            project_id: Some(project.to_string()),
-        }) {
+        match self.board_call(
+            project,
+            BoardRequest::Show {
+                project_id: Some(crate::projects::raw_id(project).to_string()),
+            },
+        ) {
             Ok(ServerResponse::Board { board }) => {
                 self.boards.errors.remove(project);
                 self.boards.boards.insert(project.to_string(), board);
@@ -172,7 +177,7 @@ impl App {
 
     /// Change the board and show it as it is now.
     fn board_change(&mut self, project: &str, request: BoardRequest) {
-        if let Err(e) = self.board_call(request) {
+        if let Err(e) = self.board_call(project, request) {
             self.say(format!("board: {e}"));
         }
         self.fetch_board(project);
@@ -346,7 +351,11 @@ impl App {
                     .map(|r| r.terminal_id.clone());
                 match terminal {
                     Some(pane_id) => {
-                        if let Err(e) = self.pane_op(notmux_layout::shared::PaneOp::Focus { pane: pane_id }) {
+                        let index = self.target_of(&project).map(|(index, _)| index);
+                        let focused = index
+                            .ok_or_else(|| "the project's machine is gone".to_string())
+                            .and_then(|index| self.pane_op(index, notmux_layout::shared::PaneOp::Focus { pane: pane_id }));
+                        if let Err(e) = focused {
                             self.say(format!("board: {e}"));
                         }
                     }
@@ -430,7 +439,7 @@ impl App {
             Prompt::BoardAdd(project) if !text.is_empty() => self.board_change(
                 &project.clone(),
                 BoardRequest::Add {
-                    project_id: Some(project),
+                    project_id: Some(crate::projects::raw_id(&project).to_string()),
                     title: text,
                     body: String::new(),
                     index: None,
@@ -485,19 +494,18 @@ impl App {
         let Some((w, _)) = self.layout.locate(&focus) else {
             return;
         };
-        // Every NotMux project of this machine has the board (a worktree its
-        // main project's): also one without terminals or opened here first,
+        // Every listed NotMux project has the board (a worktree its main
+        // project's): also one without terminals or opened here first,
         // which the mirrored layout gave no board tab.
-        let local = self.local_index().map(|i| self.machines[i].name.clone());
-        let project = self.layout.workspaces[w]
-            .project
-            .clone()
-            .filter(|id| local.as_deref() == Some(focus.host.as_str()) && self.projects.project(id).is_some());
+        let machine = self.machine_index(&focus.host);
+        let project = self.layout.workspaces[w].project.clone().filter(|key| {
+            self.project_row(key).is_some() && self.target_of(key).map(|(index, _)| index) == machine
+        });
         let Some(project) = project else {
-            self.say("the board belongs to a NotMux project of this machine");
+            self.say("the board belongs to a listed NotMux project");
             return;
         };
-        let board = board_tab_pane(&focus.host, &project);
+        let board = board_tab_pane(&focus.host, crate::projects::raw_id(&project));
         if self.layout.locate(&board).is_none() {
             let ws = &mut self.layout.workspaces[w];
             if let Some(tab) = ws.tabs.first_mut()

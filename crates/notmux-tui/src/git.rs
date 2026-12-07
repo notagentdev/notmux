@@ -72,6 +72,14 @@ impl GitWatcher {
             .ok()
             .and_then(|shared| shared.known.get(dir).cloned().flatten())
     }
+
+    /// Whether `dir` was checked and holds no Git checkout (not yet checked:
+    /// false).
+    pub fn without_repo(&self, dir: &str) -> bool {
+        self.shared
+            .lock()
+            .is_ok_and(|shared| matches!(shared.known.get(dir), Some(None)))
+    }
 }
 
 fn git(dir: &str, args: &[&str]) -> Option<String> {
@@ -129,5 +137,19 @@ mod tests {
     #[test]
     fn a_missing_directory_has_no_info() {
         assert_eq!(read("/nonexistent/notmux-tui"), None);
+    }
+
+    #[test]
+    fn only_a_checked_directory_is_without_repo() {
+        let watcher = GitWatcher {
+            shared: Arc::new(Mutex::new(Shared::default())),
+        };
+        assert!(!watcher.without_repo("/plain"), "not checked yet");
+        if let Ok(mut shared) = watcher.shared.lock() {
+            shared.known.insert("/plain".into(), None);
+            shared.known.insert("/repo".into(), Some(GitInfo::default()));
+        }
+        assert!(watcher.without_repo("/plain"));
+        assert!(!watcher.without_repo("/repo"));
     }
 }

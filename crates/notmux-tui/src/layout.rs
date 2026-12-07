@@ -33,12 +33,50 @@ pub enum Node {
         first: Box<Node>,
         second: Box<Node>,
     },
-    /// Panes stacked in one place with a tab each, like the app's tab
-    /// groups; `active` is the one shown.
+    /// Tabs stacked in one place, like the app's tab groups: a tab is a
+    /// pane, or a split the app keeps as one tab; `active` is the one
+    /// shown. (Older layouts saved `panes`, one pane per tab.)
     Stack {
-        panes: Vec<PaneRef>,
+        #[serde(alias = "panes", deserialize_with = "stack_tabs")]
+        tabs: Vec<Node>,
         active: usize,
     },
+}
+
+/// A stack's tabs as saved: nodes, or the panes older versions saved.
+fn stack_tabs<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Node>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Node(Node),
+        Pane(PaneRef),
+    }
+    Ok(Vec::<Entry>::deserialize(deserializer)?
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Node(node) => node,
+            Entry::Pane(pane) => Node::leaf(pane),
+        })
+        .collect())
+}
+
+/// One tab of a stack's strip: a pane, or a group (a split kept as one
+/// tab, the app's "Tab n"), standing for it by its first pane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StripTab {
+    pub pane: PaneRef,
+    pub group: bool,
+}
+
+fn strip_tabs(tabs: &[Node]) -> Vec<StripTab> {
+    tabs.iter()
+        .filter_map(|tab| {
+            tab.panes().into_iter().next().map(|pane| StripTab {
+                pane,
+                group: !matches!(tab, Node::Pane { .. }),
+            })
+        })
+        .collect()
 }
 
 /// Where a dragged pane goes relative to the pane it is dropped on: a side
@@ -82,13 +120,18 @@ impl Zone {
     }
 }
 
-/// A leaf as placed: its whole area (tab strip included), its panes and
-/// the one shown.
+/// A leaf as placed: its whole area (tab strip included), its tabs, the
+/// one shown and the pane under the strip. A stack showing a group has
+/// only its strip here (`shown` is `None`); the group's panes are leaves
+/// of their own below it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leaf {
     pub area: Rect,
-    pub panes: Vec<PaneRef>,
+    pub tabs: Vec<StripTab>,
     pub active: usize,
+    pub shown: Option<PaneRef>,
+    /// Every pane of the stack: a focus among them marks the strip.
+    pub members: Vec<PaneRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +187,7 @@ impl Node {
     fn collect(&self, out: &mut Vec<PaneRef>) {
         match self {
             Node::Pane { pane } => out.push(pane.clone()),
-            Node::Stack { panes, .. } => out.extend(panes.iter().cloned()),
+            Node::Stack { tabs, .. } => tabs.iter().for_each(|tab| tab.collect(out)),
             Node::Split { first, second, .. } => {
                 first.collect(out);
                 second.collect(out);
@@ -155,28 +198,62 @@ impl Node {
     pub fn contains(&self, target: &PaneRef) -> bool {
         match self {
             Node::Pane { pane } => pane == target,
-            Node::Stack { panes, .. } => panes.contains(target),
+            Node::Stack { tabs, .. } => tabs.iter().any(|tab| tab.contains(target)),
             Node::Split { first, second, .. } => first.contains(target) || second.contains(target),
         }
     }
 
-    /// The leaf (pane or stack) holding `target`: its panes and the shown one.
-    pub fn leaf_of(&self, target: &PaneRef) -> Option<(Vec<PaneRef>, usize)> {
+    /// The strip drawn above `target`: the tabs of the stack it is a tab
+    /// of and the shown one; a pane of its own (also a pane of a group)
+    /// has a strip of one tab.
+    pub fn leaf_of(&self, target: &PaneRef) -> Option<(Vec<StripTab>, usize)> {
         match self {
-            Node::Pane { pane } => (pane == target).then(|| (vec![pane.clone()], 0)),
-            Node::Stack { panes, active } => panes.contains(target).then(|| (panes.clone(), *active)),
+            Node::Pane { pane } => (pane == target).then(|| {
+                let tab = StripTab {
+                    pane: pane.clone(),
+                    group: false,
+                };
+                (vec![tab], 0)
+            }),
+            Node::Stack { tabs, active } => match tabs.iter().find(|tab| tab.contains(target))? {
+                Node::Pane { .. } => Some((strip_tabs(tabs), *active)),
+                group => group.leaf_of(target),
+            },
             Node::Split { first, second, .. } => first.leaf_of(target).or_else(|| second.leaf_of(target)),
         }
     }
 
-    /// Show `target` in its stack. `false` when it is not in this tree.
+    /// The innermost stack holding `target` (as a tab, or in a group that
+    /// is one): its tabs and the shown one.
+    pub fn stack_of(&self, target: &PaneRef) -> Option<(Vec<StripTab>, usize)> {
+        match self {
+            Node::Pane { .. } => None,
+            Node::Stack { tabs, active } => {
+                let tab = tabs.iter().find(|tab| tab.contains(target))?;
+                tab.stack_of(target).or_else(|| Some((strip_tabs(tabs), *active)))
+            }
+            Node::Split { first, second, .. } => first.stack_of(target).or_else(|| second.stack_of(target)),
+        }
+    }
+
+    /// Whether `target` is on screen: every stack around it shows the tab
+    /// it is in.
+    pub fn shows(&self, target: &PaneRef) -> bool {
+        match self {
+            Node::Pane { pane } => pane == target,
+            Node::Stack { tabs, active } => tabs.get(*active).is_some_and(|tab| tab.shows(target)),
+            Node::Split { first, second, .. } => first.shows(target) || second.shows(target),
+        }
+    }
+
+    /// Show `target` in its stacks. `false` when it is not in this tree.
     pub fn reveal(&mut self, target: &PaneRef) -> bool {
         match self {
             Node::Pane { pane } => pane == target,
-            Node::Stack { panes, active } => match panes.iter().position(|p| p == target) {
+            Node::Stack { tabs, active } => match tabs.iter().position(|tab| tab.contains(target)) {
                 Some(i) => {
                     *active = i;
-                    true
+                    tabs[i].reveal(target)
                 }
                 None => false,
             },
@@ -189,18 +266,22 @@ impl Node {
         match self {
             Node::Pane { pane } if pane == target => {
                 *self = Node::Stack {
-                    panes: vec![pane.clone(), new],
+                    tabs: vec![Node::leaf(pane.clone()), Node::leaf(new)],
                     active: 1,
                 };
                 true
             }
             Node::Pane { .. } => false,
-            Node::Stack { panes, active } => {
-                if !panes.contains(target) {
+            Node::Stack { tabs, active } => {
+                let Some(i) = tabs.iter().position(|tab| tab.contains(target)) else {
                     return false;
+                };
+                // A pane of a group: stacked onto that pane, in the group.
+                if !matches!(tabs[i], Node::Pane { .. }) {
+                    return tabs[i].stack_onto(target, new);
                 }
-                panes.push(new);
-                *active = panes.len() - 1;
+                tabs.push(Node::leaf(new));
+                *active = tabs.len() - 1;
                 true
             }
             Node::Split { first, second, .. } => {
@@ -213,15 +294,18 @@ impl Node {
     pub fn reorder(&mut self, target: &PaneRef, forward: bool) -> bool {
         match self {
             Node::Pane { .. } => false,
-            Node::Stack { panes, active } => {
-                let Some(i) = panes.iter().position(|p| p == target) else {
+            Node::Stack { tabs, active } => {
+                let Some(i) = tabs.iter().position(|tab| tab.contains(target)) else {
                     return false;
                 };
+                if !matches!(tabs[i], Node::Pane { .. }) {
+                    return tabs[i].reorder(target, forward);
+                }
                 let j = if forward { i + 1 } else { i.wrapping_sub(1) };
-                if j >= panes.len() {
+                if j >= tabs.len() {
                     return false;
                 }
-                panes.swap(i, j);
+                tabs.swap(i, j);
                 *active = j;
                 true
             }
@@ -268,15 +352,7 @@ impl Node {
                     *pane = a.clone();
                 }
             }
-            Node::Stack { panes, .. } => {
-                for pane in panes.iter_mut() {
-                    if pane == a {
-                        *pane = b.clone();
-                    } else if pane == b {
-                        *pane = a.clone();
-                    }
-                }
-            }
+            Node::Stack { tabs, .. } => tabs.iter_mut().for_each(|tab| tab.swap(a, b)),
             Node::Split { first, second, .. } => {
                 first.swap(a, b);
                 second.swap(a, b);
@@ -287,6 +363,12 @@ impl Node {
     /// Move the nearest separator of the right orientation around `target`
     /// by `delta` (positive: right/down). `false` when there is none.
     pub fn resize(&mut self, target: &PaneRef, vertical: bool, delta: f32) -> bool {
+        // In a stack: the separators of the group it shows.
+        if let Node::Stack { tabs, active } = self {
+            return tabs
+                .get_mut(*active)
+                .is_some_and(|tab| tab.contains(target) && tab.resize(target, vertical, delta));
+        }
         let Node::Split {
             vertical: own,
             ratio,
@@ -313,16 +395,19 @@ impl Node {
         true
     }
 
-    /// The split at `path` (see [`SplitHandle`]).
+    /// The split at `path` (see [`SplitHandle`]); a stack takes no step,
+    /// the path goes on in the group it shows.
     pub fn at_path_mut(&mut self, path: &[bool]) -> Option<&mut Node> {
-        let Some((step, rest)) = path.split_first() else {
+        if path.is_empty() {
             return Some(self);
-        };
+        }
         match self {
             Node::Split { first, second, .. } => {
+                let (step, rest) = path.split_first()?;
                 if *step { second } else { first }.at_path_mut(rest)
             }
-            Node::Pane { .. } | Node::Stack { .. } => None,
+            Node::Stack { tabs, active } => tabs.get_mut(*active)?.at_path_mut(path),
+            Node::Pane { .. } => None,
         }
     }
 
@@ -332,18 +417,24 @@ impl Node {
     pub fn retain(self, keep: &impl Fn(&PaneRef) -> bool) -> Option<Node> {
         match self {
             Node::Pane { pane } => keep(&pane).then_some(Node::Pane { pane }),
-            Node::Stack { panes, active } => {
-                let shown = panes.get(active).cloned();
-                let kept: Vec<PaneRef> = panes.into_iter().filter(|p| keep(p)).collect();
+            Node::Stack { tabs, active } => {
+                let mut kept = Vec::new();
+                let mut shown = None;
+                for (i, tab) in tabs.into_iter().enumerate() {
+                    if let Some(tab) = tab.retain(keep) {
+                        if i == active {
+                            shown = Some(kept.len());
+                        }
+                        kept.push(tab);
+                    }
+                }
                 match kept.len() {
                     0 => None,
-                    1 => kept.into_iter().next().map(Node::leaf),
-                    _ => {
-                        let active = shown
-                            .and_then(|s| kept.iter().position(|p| *p == s))
-                            .unwrap_or(active.min(kept.len() - 1));
-                        Some(Node::Stack { panes: kept, active })
-                    }
+                    1 => kept.into_iter().next(),
+                    n => Some(Node::Stack {
+                        tabs: kept,
+                        active: shown.unwrap_or(active.min(n - 1)),
+                    }),
                 }
             }
             Node::Split {
@@ -377,20 +468,41 @@ impl Node {
                 out.panes.push((pane.clone(), area));
                 out.leaves.push(Leaf {
                     area,
-                    panes: vec![pane.clone()],
+                    tabs: strip_tabs(std::slice::from_ref(self)),
                     active: 0,
+                    shown: Some(pane.clone()),
+                    members: vec![pane.clone()],
                 });
             }
-            Node::Stack { panes, active } => {
-                let active = (*active).min(panes.len().saturating_sub(1));
-                if let Some(shown) = panes.get(active) {
-                    out.panes.push((shown.clone(), area));
+            Node::Stack { tabs, active } => {
+                let active = (*active).min(tabs.len().saturating_sub(1));
+                match tabs.get(active) {
+                    Some(Node::Pane { pane }) => {
+                        out.panes.push((pane.clone(), area));
+                        out.leaves.push(Leaf {
+                            area,
+                            tabs: strip_tabs(tabs),
+                            active,
+                            shown: Some(pane.clone()),
+                            members: self.panes(),
+                        });
+                    }
+                    // A group shown: the stack's strip, the group below it
+                    // (its panes with strips of their own), as in the app.
+                    Some(group) if area.height >= 3 => {
+                        out.leaves.push(Leaf {
+                            area: Rect::new(area.x, area.y, area.width, 1),
+                            tabs: strip_tabs(tabs),
+                            active,
+                            shown: None,
+                            members: self.panes(),
+                        });
+                        let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+                        group.place_at(below, gap, out, path);
+                    }
+                    Some(group) => group.place_at(area, gap, out, path),
+                    None => {}
                 }
-                out.leaves.push(Leaf {
-                    area,
-                    panes: panes.clone(),
-                    active,
-                });
             }
             Node::Split {
                 vertical,
@@ -500,13 +612,22 @@ pub struct Workspace {
     /// there when no focused terminal has one.
     #[serde(default)]
     pub cwd: Option<String>,
-    /// The NotMux project this workspace shows (its id in workspace.json);
+    /// The NotMux project this workspace shows (its id on the server);
     /// `None` for a workspace of this client only.
     #[serde(default)]
     pub project: Option<String>,
 }
 
 impl Workspace {
+    /// Not one of the app's projects: a project of its own on the server
+    /// (`tui:…`) or a workspace of this client (another machine). The
+    /// sidebar lists these below the app's projects.
+    pub fn is_own(&self) -> bool {
+        self.project
+            .as_deref()
+            .is_none_or(|key| notmux_layout::shared::is_own_project(crate::projects::raw_id(key)))
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.tabs.get(self.active)
     }
@@ -656,7 +777,9 @@ impl Layout {
                 tab.root = root;
                 workspace.tabs.push(tab);
             }
-            if workspace.tabs.is_empty() {
+            // A project's workspace stays without panes (the shown project's
+            // empty middle); the project mirror decides when it goes.
+            if workspace.tabs.is_empty() && workspace.project.is_none() {
                 if index < before {
                     removed_before_active += 1;
                 }
@@ -665,7 +788,7 @@ impl Layout {
             workspace.active = active_name
                 .and_then(|name| workspace.tabs.iter().position(|t| t.name == name))
                 .unwrap_or(workspace.active)
-                .min(workspace.tabs.len() - 1);
+                .min(workspace.tabs.len().saturating_sub(1));
             self.workspaces.push(workspace);
         }
         self.active = before
@@ -720,7 +843,25 @@ impl Layout {
     /// Move `pane` next to `target` (`zone` a side: split) or into its
     /// stack (`Center`), keeping its name; it ends focused.
     pub fn move_pane(&mut self, pane: &PaneRef, target: &PaneRef, zone: Zone) -> bool {
-        if pane == target || self.locate(target).is_none() || self.locate(pane).is_none() {
+        // Onto the edge of its own pane (the shown tab of a stack): it
+        // leaves the stack and goes beside the rest of it.
+        let mate;
+        let target = if pane == target {
+            let Some((w, t)) = self.locate(pane).filter(|_| zone != Zone::Center) else {
+                return false;
+            };
+            mate = self.workspaces[w].tabs[t]
+                .root
+                .leaf_of(pane)
+                .and_then(|(tabs, _)| tabs.into_iter().map(|tab| tab.pane).find(|p| p != pane));
+            match &mate {
+                Some(mate) => mate,
+                None => return false,
+            }
+        } else {
+            target
+        };
+        if self.locate(target).is_none() || self.locate(pane).is_none() {
             return false;
         }
         let name = self.pane_names.get(&pane.key()).cloned();
@@ -748,10 +889,11 @@ impl Layout {
         moved
     }
 
-    /// The focused stack's panes and the shown index.
-    pub fn focused_stack(&self) -> Option<(Vec<PaneRef>, usize)> {
+    /// The tabs of the stack around the focused pane and the shown index;
+    /// a pane in no stack is a stack of one.
+    pub fn focused_stack(&self) -> Option<(Vec<StripTab>, usize)> {
         let tab = self.active_tab()?;
-        tab.root.leaf_of(&tab.focus)
+        tab.root.stack_of(&tab.focus).or_else(|| tab.root.leaf_of(&tab.focus))
     }
 
     pub fn add_workspace(&mut self, cwd: Option<String>, pane: PaneRef) {
@@ -786,7 +928,7 @@ impl Layout {
     }
 
     /// The directory's name, or "1", "2", …; made unique.
-    fn next_workspace_name(&self, cwd: Option<&str>) -> String {
+    pub fn next_workspace_name(&self, cwd: Option<&str>) -> String {
         let base = cwd
             .and_then(|c| std::path::Path::new(c).file_name())
             .map(|n| n.to_string_lossy().into_owned())
@@ -885,6 +1027,15 @@ mod tests {
             host: "local".into(),
             id: id.into(),
         }
+    }
+
+    fn pane_tabs(ids: &[&str]) -> Vec<StripTab> {
+        ids.iter()
+            .map(|id| StripTab {
+                pane: pane(id),
+                group: false,
+            })
+            .collect()
     }
 
     #[test]
@@ -1015,10 +1166,10 @@ mod tests {
         layout.add_workspace(None, pane("a"));
         layout.add_tab(pane("b"));
         assert_eq!(layout.workspaces[0].tabs.len(), 1);
-        assert_eq!(layout.focused_stack(), Some((vec![pane("a"), pane("b")], 1)));
+        assert_eq!(layout.focused_stack(), Some((pane_tabs(&["a", "b"]), 1)));
         // Focusing a stacked pane shows it.
         layout.focus(&pane("a"));
-        assert_eq!(layout.focused_stack(), Some((vec![pane("a"), pane("b")], 0)));
+        assert_eq!(layout.focused_stack(), Some((pane_tabs(&["a", "b"]), 0)));
         // Removing down to one pane turns the stack back into a pane.
         layout.remove_pane(&pane("b"));
         assert_eq!(layout.active_tab().map(|t| t.root.clone()), Some(Node::leaf(pane("a"))));
@@ -1035,7 +1186,7 @@ mod tests {
         layout.pane_names.insert(pane("b").key(), "logs".into());
         // b onto a: one stack, name kept, b shown.
         assert!(layout.move_pane(&pane("b"), &pane("a"), Zone::Center));
-        assert_eq!(layout.focused_stack(), Some((vec![pane("a"), pane("b")], 1)));
+        assert_eq!(layout.focused_stack(), Some((pane_tabs(&["a", "b"]), 1)));
         assert_eq!(layout.pane_name(&pane("b")), Some("logs"));
         // b to the top of a: a stacked split with b first.
         assert!(layout.move_pane(&pane("b"), &pane("a"), Zone::Top));
@@ -1047,6 +1198,20 @@ mod tests {
             _ => return Err("expected a split".into()),
         }
         assert!(!layout.move_pane(&pane("a"), &pane("a"), Zone::Left));
+        // b stacked onto a again, then dragged to the right edge of its own
+        // pane: it leaves the stack, a | b.
+        assert!(layout.move_pane(&pane("b"), &pane("a"), Zone::Center));
+        assert!(!layout.move_pane(&pane("b"), &pane("b"), Zone::Center));
+        assert!(layout.move_pane(&pane("b"), &pane("b"), Zone::Right));
+        match layout.active_tab().map(|t| &t.root) {
+            Some(Node::Split {
+                vertical, first, second, ..
+            }) => {
+                assert!(vertical);
+                assert_eq!((first.panes(), second.panes()), (vec![pane("a")], vec![pane("b")]));
+            }
+            _ => return Err("expected a split".into()),
+        }
         Ok(())
     }
 
@@ -1102,5 +1267,81 @@ mod tests {
         let json = serde_json::to_string(&layout).map_err(|e| e.to_string())?;
         assert_eq!(Layout::from_json(&json), Some(layout));
         Ok(())
+    }
+
+    #[test]
+    fn stacks_saved_as_panes_load_as_pane_tabs() -> Result<(), String> {
+        let json = r#"{"kind":"stack","panes":[{"host":"local","id":"a"},{"host":"local","id":"b"}],"active":1}"#;
+        let node: Node = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let tabs = vec![Node::leaf(pane("a")), Node::leaf(pane("b"))];
+        assert_eq!(node, Node::Stack { tabs, active: 1 });
+        Ok(())
+    }
+
+    /// A stack of the pane `a` and the group `b | c`, the group shown.
+    fn stack_with_group() -> Node {
+        let group = Node::Split {
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(Node::leaf(pane("b"))),
+            second: Box::new(Node::leaf(pane("c"))),
+        };
+        Node::Stack {
+            tabs: vec![Node::leaf(pane("a")), group],
+            active: 1,
+        }
+    }
+
+    #[test]
+    fn a_group_in_a_stack_shows_as_its_split_below_the_strip() {
+        let root = stack_with_group();
+        let mut placement = Placement::default();
+        root.place(Rect::new(0, 0, 40, 10), 1, &mut placement);
+        // The stack's strip: a pane tab and the group's tab, the group shown.
+        let strip = &placement.leaves[0];
+        assert_eq!(strip.area, Rect::new(0, 0, 40, 1));
+        assert_eq!(strip.shown, None);
+        assert_eq!(strip.active, 1);
+        let groups: Vec<bool> = strip.tabs.iter().map(|t| t.group).collect();
+        assert_eq!(groups, vec![false, true]);
+        assert_eq!(strip.tabs[1].pane, pane("b"));
+        // Below it the split's panes, side by side, each a leaf of its own.
+        let placed: Vec<(PaneRef, Rect)> = placement.panes.clone();
+        assert_eq!(
+            placed,
+            vec![(pane("b"), Rect::new(0, 1, 20, 9)), (pane("c"), Rect::new(21, 1, 19, 9))]
+        );
+        assert_eq!(placement.leaves.len(), 3);
+        assert_eq!(placement.splits.len(), 1);
+    }
+
+    #[test]
+    fn panes_of_a_group_are_found_shown_and_revealed() -> Result<(), String> {
+        let mut root = stack_with_group();
+        assert!(root.shows(&pane("c")));
+        assert!(!root.shows(&pane("a")));
+        // A pane of the group has a strip of its own; its stack is the outer one.
+        let (own, _) = root.leaf_of(&pane("c")).ok_or("no leaf")?;
+        assert_eq!(own.len(), 1);
+        let (stack, active) = root.stack_of(&pane("c")).ok_or("no stack")?;
+        assert_eq!((stack.len(), active), (2, 1));
+        // Showing `a` hides the group.
+        assert!(root.reveal(&pane("a")));
+        assert!(root.shows(&pane("a")) && !root.shows(&pane("b")));
+        // The split of the group is reached through the stack by its path.
+        assert!(root.reveal(&pane("b")));
+        assert!(matches!(root.at_path_mut(&[]), Some(Node::Stack { .. })));
+        assert!(matches!(root.at_path_mut(&[false]), Some(Node::Pane { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_losing_a_pane_stays_a_tab() {
+        let root = stack_with_group();
+        let kept = root.retain(&|p| *p != pane("c"));
+        let tabs = vec![Node::leaf(pane("a")), Node::leaf(pane("b"))];
+        assert_eq!(kept, Some(Node::Stack { tabs, active: 1 }));
+        let only_group = stack_with_group().retain(&|p| *p != pane("a"));
+        assert!(matches!(only_group, Some(Node::Split { .. })));
     }
 }
