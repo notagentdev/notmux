@@ -7,6 +7,7 @@ use crate::persistence::HooksConfig;
 use crate::state::{LayoutNode, ProjectData, Workspace};
 use gpui::*;
 use notmux_layout::GRID_MAX_COLS;
+use notmux_state::registry::Registry;
 use std::collections::HashMap;
 use notmux_core::theme::FolderColor;
 
@@ -225,6 +226,21 @@ impl Workspace {
         global_hooks: &HooksConfig,
         cx: &mut Context<Self>,
     ) {
+        self.remove_project_inner(project_id, Some(global_hooks), cx);
+    }
+
+    /// Remove a project the session server removed (another client deleted
+    /// it): as `delete_project`, without its hooks (the server ran them).
+    pub fn forget_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.remove_project_inner(project_id, None, cx);
+    }
+
+    fn remove_project_inner(
+        &mut self,
+        project_id: &str,
+        global_hooks: Option<&HooksConfig>,
+        cx: &mut Context<Self>,
+    ) {
         // Capture project info before removal for the hook
         let folder = self.folder_for_project_or_parent(project_id);
         let hook_folder_id = folder.map(|f| f.id.clone());
@@ -335,7 +351,7 @@ impl Workspace {
         self.refocus_pinned_view(project_id, cx);
         self.notify_data(cx);
 
-        if let Some((project_hooks, id, name, path)) = hook_info {
+        if let (Some(global_hooks), Some((project_hooks, id, name, path))) = (global_hooks, hook_info) {
             hooks::fire_on_project_close(
                 &project_hooks,
                 &id,
@@ -347,6 +363,82 @@ impl Workspace {
                 cx,
             );
         }
+    }
+
+    /// Show the session server's project list: its projects and folders
+    /// replace the app's local ones, in its order (remote projects stay). A
+    /// project it no longer lists goes without its hooks (the server
+    /// removed it and ran them); a new one comes without panes (the
+    /// server's tree of it follows). `false` when nothing changed.
+    pub fn apply_shared_registry(&mut self, registry: &Registry, cx: &mut Context<Self>) -> bool {
+        if Registry::of(&self.data).same_content(registry) {
+            return false;
+        }
+        let gone: Vec<String> = self
+            .data
+            .projects
+            .iter()
+            .filter(|p| !p.is_remote && registry.project(&p.id).is_none())
+            .map(|p| p.id.clone())
+            .collect();
+        for id in &gone {
+            self.forget_project(id, cx);
+        }
+        let (remote, local): (Vec<ProjectData>, Vec<ProjectData>) =
+            std::mem::take(&mut self.data.projects).into_iter().partition(|p| p.is_remote);
+        let mut local: HashMap<String, ProjectData> = local.into_iter().map(|p| (p.id.clone(), p)).collect();
+        let mut projects: Vec<ProjectData> = registry
+            .projects
+            .iter()
+            .map(|record| {
+                let mut project = local.remove(&record.id).unwrap_or_else(|| record.to_project());
+                record.apply_to(&mut project);
+                project
+            })
+            .collect();
+        projects.extend(remote);
+        self.data.projects = projects;
+        let remote_folders: Vec<_> = self
+            .data
+            .folders
+            .iter()
+            .filter(|f| f.id.starts_with("remote:"))
+            .cloned()
+            .collect();
+        self.data.folders = registry.folders.iter().cloned().chain(remote_folders).collect();
+        // The sidebar order holds the top-level entries: folders and the
+        // projects no folder holds, main projects and worktrees whose main
+        // project is gone. Entries that are no longer top-level leave it,
+        // new ones join at its end (the server's order arranges them).
+        let data = &self.data;
+        let in_folder = |id: &str| data.folders.iter().any(|f| f.project_ids.iter().any(|p| p == id));
+        let top_project = |p: &ProjectData| {
+            !p.is_remote
+                && !in_folder(&p.id)
+                && p.worktree_info
+                    .as_ref()
+                    .is_none_or(|w| !data.projects.iter().any(|main| main.id == w.parent_project_id))
+        };
+        let is_top = |id: &str| {
+            data.folders.iter().any(|f| f.id == id) || data.projects.iter().any(|p| p.id == id && top_project(p))
+        };
+        let mut order: Vec<String> = data
+            .project_order
+            .iter()
+            .filter(|id| id.starts_with("remote:") || data.projects.iter().any(|p| p.is_remote && p.id == **id) || is_top(id))
+            .cloned()
+            .collect();
+        let new_tops: Vec<String> = data
+            .folders
+            .iter()
+            .map(|f| f.id.clone())
+            .chain(data.projects.iter().filter(|p| top_project(p)).map(|p| p.id.clone()))
+            .filter(|id| !order.contains(id))
+            .collect();
+        order.extend(new_tops);
+        self.data.project_order = order;
+        self.notify_data(cx);
+        true
     }
 
     /// First project in `project_order` (folders resolve to their first
@@ -1091,6 +1183,47 @@ mod tests {
     fn test_expand_tilde_other_user_unchanged() {
         let result = expand_tilde("~otheruser/path");
         assert_eq!(result, "~otheruser/path");
+    }
+
+    /// The server's list wins: a project it no longer lists goes, a new one
+    /// comes in its order, a renamed one keeps its panes.
+    #[gpui::test]
+    fn the_servers_project_list_replaces_the_local_one(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use notmux_state::registry::{ProjectRecord, Registry};
+        let mut data = make_workspace_data();
+        data.projects = vec![make_project("a"), make_project("b")];
+        data.project_order = vec!["a".into(), "b".into()];
+        let workspace = cx.new(|_cx| Workspace::new(data));
+        workspace.update(cx, |ws: &mut Workspace, cx| {
+            let renamed = ProjectRecord::new("a".into(), "renamed".into(), "/tmp/test".into());
+            let registry = Registry {
+                projects: vec![ProjectRecord::new("c".into(), "new".into(), "/tmp/new".into()), renamed],
+                folders: Vec::new(),
+                revision: 7,
+                removed: Vec::new(),
+            };
+            assert!(ws.apply_shared_registry(&registry, cx));
+            let ids: Vec<&str> = ws.data().projects.iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(ids, vec!["c", "a"]);
+            assert_eq!(ws.project("a").map(|p| p.name.as_str()), Some("renamed"));
+            assert!(ws.project("a").is_some_and(|p| p.layout.is_some()));
+            assert!(ws.project("b").is_none());
+            assert_eq!(ws.data().project_order, vec!["a".to_string(), "c".to_string()]);
+            // The same list again changes nothing.
+            assert!(!ws.apply_shared_registry(&registry, cx));
+            // A project the server moved into a folder leaves the top level.
+            let mut folded = registry.clone();
+            folded.folders.push(FolderData {
+                id: "f".into(),
+                name: "F".into(),
+                project_ids: vec!["a".into()],
+                collapsed: false,
+                folder_color: FolderColor::default(),
+            });
+            assert!(ws.apply_shared_registry(&folded, cx));
+            assert_eq!(ws.data().project_order, vec!["c".to_string(), "f".to_string()]);
+        });
     }
 }
 

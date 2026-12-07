@@ -1117,6 +1117,12 @@ impl Workspace {
             return;
         }
 
+        // A side of a tab splits its whole Tabs container, as `split_terminal`
+        // does: a tab holds one pane, never a split.
+        let target_path = match target_path.split_last() {
+            Some((_, parent)) if matches!(layout.get_at_path(parent), Some(LayoutNode::Tabs { .. })) => parent,
+            _ => target_path,
+        };
         let target_node = match layout.get_at_path(target_path) {
             Some(node) => node.clone(),
             None => return,

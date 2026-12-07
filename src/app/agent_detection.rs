@@ -38,6 +38,9 @@ use notmux_core::agent_state::{AgentState, AgentStateSource};
 use notmux_terminal::TerminalsRegistry;
 use notmux_terminal::agent_detect::{self, ScreenSnapshot};
 use notmux_terminal::agent_events;
+use notmux_terminal::pty_manager::PtyManager;
+use notmux_terminal::pty_server::lifecycle;
+use notmux_terminal::terminal::ServerAgent;
 use notmux_terminal::agent_sessions::{self, AgentSlotRecord};
 use notmux_terminal::terminal::{Terminal, child_process_commands};
 use notmux_workspace::state::Workspace;
@@ -109,15 +112,38 @@ fn identify(probe: Option<Option<String>>, store: StoreView) -> Identity {
 
 impl NotMux {
     pub(super) fn start_agent_detection_loop(&mut self, cx: &mut Context<Self>) {
-        spawn_agent_detection(self.terminals.clone(), self.workspace.clone(), cx);
+        spawn_agent_detection(self.terminals.clone(), self.workspace.clone(), self.pty_manager.clone(), cx);
     }
 }
 
+/// The agents of the terminals the session server runs, as it decides
+/// them (`None` without a connected server).
+async fn server_agents(pty_manager: &Arc<PtyManager>) -> Option<HashMap<String, ServerAgent>> {
+    let server = pty_manager.server().filter(|s| s.is_connected())?.clone();
+    let terminals = smol::unblock(move || server.list()).await.ok()?;
+    Some(
+        terminals
+            .into_iter()
+            .map(|info| {
+                let agent = ServerAgent {
+                    kind: info.agent_kind,
+                    state: info.agent_state.as_deref().and_then(AgentState::parse),
+                };
+                (info.terminal_id, agent)
+            })
+            .collect(),
+    )
+}
+
 /// Start the detection/drain loop. Shared by the GUI app and the headless
-/// server.
+/// server. For the terminals the session server runs, the server decides
+/// the agent (hooks first, the screen fills the gaps; the same for every
+/// client): the loop shows its decision and tells it what the user did
+/// here (looked at a finished turn, interrupted a running one).
 pub(super) fn spawn_agent_detection(
     terminals: TerminalsRegistry,
     workspace: Entity<Workspace>,
+    pty_manager: Arc<PtyManager>,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -158,7 +184,20 @@ pub(super) fn spawn_agent_detection(
             let mut store: Option<HashMap<String, AgentSlotRecord>> = None;
 
             let mut changed = false;
+            let mut server = server_agents(&pty_manager).await;
             for (id, term) in live {
+                // The server's terminal: its decision, nothing of our own.
+                if let Some(agents) = server.as_mut() {
+                    if let Some(agent) = agents.remove(&id) {
+                        if term.set_server_agent(Some(agent)) {
+                            changed = true;
+                        }
+                        continue;
+                    }
+                }
+                if term.server_decides_agent() && term.set_server_agent(None) {
+                    changed = true;
+                }
                 let entry = seen.entry(id.clone()).or_default();
                 let generation = term.content_generation();
                 let title = term.title();
@@ -261,6 +300,28 @@ pub(super) fn spawn_agent_detection(
             let transitions = agent_events::drain();
             if transitions.is_empty() && !changed {
                 continue;
+            }
+            // What the user did here goes to the server, which decides.
+            let told: Vec<(String, &'static str)> = transitions
+                .iter()
+                .filter_map(|t| match t.cause {
+                    "seen" => Some((t.terminal_id.clone(), lifecycle::SEEN)),
+                    "interrupt" => Some((t.terminal_id.clone(), lifecycle::INTERRUPT)),
+                    _ => None,
+                })
+                .filter(|(id, _)| terminals.lock().get(id).is_some_and(|t| t.server_decides_agent()))
+                .collect();
+            if !told.is_empty()
+                && let Some(server) = pty_manager.server().filter(|s| s.is_connected()).cloned()
+            {
+                smol::unblock(move || {
+                    for (id, event) in told {
+                        if let Err(e) = server.set_agent_state(&id, event) {
+                            log::warn!("agent {event} for {id} not sent: {e}");
+                        }
+                    }
+                })
+                .await;
             }
             for t in &transitions {
                 crate::event_log::emit(

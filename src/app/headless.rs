@@ -211,7 +211,7 @@ impl HeadlessApp {
         app.start_pty_event_loop(pty_events, cx);
 
         // Agent detection + lifecycle event drain (shared with the GUI)
-        super::agent_detection::spawn_agent_detection(terminals.clone(), workspace.clone(), cx);
+        super::agent_detection::spawn_agent_detection(terminals.clone(), workspace.clone(), pty_manager.clone(), cx);
 
         // Agent orchestration runs in the session server, not here.
 

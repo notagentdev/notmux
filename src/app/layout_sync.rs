@@ -1,14 +1,17 @@
-//! The app's pane arrangement comes from the session server, which keeps
-//! every project's tree for all clients (`notmux tui`, the orchestrator's
-//! `notmux pane …`). The app pushes a project's tree after each local change
-//! (on the server revision it knows), takes every tree the server announces,
-//! and shares the focus. Without the server backend nothing here runs.
+//! The app's projects and pane arrangement come from the session server,
+//! which keeps the project list (`notmux_state::registry`) and every
+//! project's tree for all clients (`notmux tui`, the CLI, the
+//! orchestrator's `notmux pane …`). The app pushes its project list and a
+//! project's tree after each local change (on the server revision it
+//! knows), takes every list and tree the server announces, and shares the
+//! focus. Without the server backend nothing here runs.
 
 use super::NotMux;
 use gpui::*;
 use notmux_layout::shared::{
     LayoutEnvelope, LayoutEvent, LayoutRequest, LayoutResponse, PaneOp, RightClick, SharedFocus, SharedProject,
 };
+use notmux_state::registry::{Registry, RegistryEnvelope, RegistryEvent, RegistryRequest, RegistryResponse};
 use notmux_workspace::state::{ProjectData, Workspace};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -39,6 +42,17 @@ pub(crate) struct LayoutSync {
     fullscreen: Option<(String, String)>,
     /// The panes passing right clicks on, last agreed with the server.
     right_click: Option<Vec<String>>,
+    /// The project list last agreed with the server (`None`: not fetched
+    /// yet, nothing is pushed).
+    registry: Option<Registry>,
+    /// A list the server announced while a push ran: shown after it, if
+    /// newer than what the push agreed (else it would undo a local change
+    /// still on its way).
+    pending_registry: Option<Registry>,
+    /// The order and focus announced while a push ran: they may name
+    /// projects of the held list, so they follow it.
+    pending_order: Option<Vec<String>>,
+    pending_focus: Option<(SharedFocus, bool)>,
 }
 
 /// The app's arrangement of a project, as the server keeps it.
@@ -72,6 +86,10 @@ fn request_body(request: LayoutRequest) -> Option<String> {
     serde_json::to_string(&LayoutEnvelope::new(request)).ok()
 }
 
+fn registry_body(request: RegistryRequest) -> Option<String> {
+    serde_json::to_string(&RegistryEnvelope::new(request)).ok()
+}
+
 impl NotMux {
     /// Follow the server's arrangement: watch local changes and fetch the
     /// server's trees.
@@ -84,20 +102,35 @@ impl NotMux {
         self.layout_resync(cx);
     }
 
-    /// Fetch every tree from the server (start, reconnect): the server's
-    /// tree wins for the projects it has; the others are pushed.
+    /// Fetch the project list and every tree from the server (start,
+    /// reconnect): the server's list and trees win; a server that keeps no
+    /// list yet gets the app's.
     pub(crate) fn layout_resync(&mut self, cx: &mut Context<Self>) {
         let Some(server) = self.pty_manager.server().cloned() else {
             return;
         };
-        let Some(body) = request_body(LayoutRequest::List) else {
+        let (Some(body), Some(registry_body)) = (request_body(LayoutRequest::List), registry_body(RegistryRequest::Get))
+        else {
             return;
         };
-        let answer = cx
-            .background_executor()
-            .spawn(async move { server.extension(&body, TIMEOUT) });
+        let answer = cx.background_executor().spawn(async move {
+            let registry = server.extension(&registry_body, TIMEOUT);
+            (registry, server.extension(&body, TIMEOUT))
+        });
         cx.spawn(async move |this: WeakEntity<NotMux>, cx| {
-            let answer = match answer.await {
+            let (registry, answer) = answer.await;
+            let registry = match registry.map(|a| serde_json::from_str::<RegistryResponse>(&a)) {
+                Ok(Ok(RegistryResponse::Registry { registry })) => registry,
+                Ok(_) => {
+                    log::warn!("layout sync: the server sent no project list (older than this app)");
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("layout sync: no project list from the server: {e:#}");
+                    return;
+                }
+            };
+            let answer = match answer {
                 Ok(answer) => answer,
                 Err(e) => {
                     log::warn!("layout sync: no arrangement from the server: {e:#}");
@@ -117,13 +150,16 @@ impl NotMux {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                // The list first: the trees belong to its projects.
+                this.take_registry(registry, cx);
                 this.layout_sync.known.clear();
                 for project in projects {
                     this.take_shared(project, cx);
                 }
                 this.layout_sync.ready = true;
                 if let Some(focus) = focus {
-                    this.take_focus(focus, cx);
+                    // The window keeps the project it shows (its own place).
+                    this.take_focus(focus, false, cx);
                 }
                 if order.is_empty() {
                     this.layout_sync.order = None;
@@ -145,8 +181,52 @@ impl NotMux {
         .detach();
     }
 
-    /// A layout event of the server; false when the body is none.
+    /// Show the server's project list. A server that keeps none yet
+    /// (revision 0) gets the app's with the next push.
+    fn take_registry(&mut self, registry: Registry, cx: &mut Context<Self>) {
+        // An older list than the one agreed (an event behind its answer).
+        if self
+            .layout_sync
+            .registry
+            .as_ref()
+            .is_some_and(|agreed| registry.revision < agreed.revision)
+        {
+            return;
+        }
+        let keeps_one = registry.revision > 0;
+        let first = self.layout_sync.registry.is_none();
+        self.layout_sync.registry = Some(registry.clone());
+        if keeps_one {
+            // The first list since the start: a project the app has that
+            // the server neither lists nor removed it made while away (not
+            // connected); it stays and goes to the server with the next push.
+            let shown = if first {
+                let local = Registry::of(self.workspace.read(cx).data());
+                let mut merged = registry.clone();
+                for project in local.projects {
+                    if merged.project(&project.id).is_none() && !registry.removed.contains(&project.id) {
+                        merged.projects.push(project);
+                    }
+                }
+                merged
+            } else {
+                registry
+            };
+            self.workspace.update(cx, |ws, cx| ws.apply_shared_registry(&shown, cx));
+        }
+    }
+
+    /// A layout or project list event of the server; false when the body
+    /// is none.
     pub(crate) fn on_layout_event(&mut self, body: &str, cx: &mut Context<Self>) -> bool {
+        if let Ok(RegistryEvent::RegistryChanged { registry }) = serde_json::from_str::<RegistryEvent>(body) {
+            if self.layout_sync.busy {
+                self.layout_sync.pending_registry = Some(registry);
+            } else if self.layout_sync.registry.is_some() {
+                self.take_registry(registry, cx);
+            }
+            return true;
+        }
         let Ok(event) = serde_json::from_str::<LayoutEvent>(body) else {
             return false;
         };
@@ -155,7 +235,14 @@ impl NotMux {
             LayoutEvent::LayoutRemoved { project_id } => {
                 self.layout_sync.known.remove(&project_id);
             }
-            LayoutEvent::LayoutFocus { focus } => self.take_focus(focus, cx),
+            // While a push runs they may name projects of a held list.
+            LayoutEvent::LayoutFocus { focus, explicit } if self.layout_sync.busy => {
+                self.layout_sync.pending_focus = Some((focus, explicit));
+            }
+            LayoutEvent::OrderChanged { order } if self.layout_sync.busy => {
+                self.layout_sync.pending_order = Some(order);
+            }
+            LayoutEvent::LayoutFocus { focus, explicit } => self.take_focus(focus, explicit, cx),
             LayoutEvent::OrderChanged { order } => self.take_order(order, cx),
             LayoutEvent::CollapsedChanged { groups } => self.take_collapsed(groups, cx),
             LayoutEvent::ZoomChanged { zoomed } => self.take_zoom(zoomed, cx),
@@ -368,7 +455,16 @@ impl NotMux {
     }
 
     /// Focus the pane the server names (another client moved the focus).
-    fn take_focus(&mut self, focus: SharedFocus, cx: &mut Context<Self>) {
+    /// Only an asked-for focus (`explicit`) shows another project; a focus
+    /// another client's user moved elsewhere leaves this window where it is
+    /// (herdr's per-client location).
+    fn take_focus(&mut self, focus: SharedFocus, explicit: bool, cx: &mut Context<Self>) {
+        let shown = self.workspace.read(cx).focus_manager.focused_project_id() == Some(&focus.project_id);
+        if !explicit && !shown {
+            // Not taken: the app's own focus stays what it last agreed, so
+            // it is not sent back over the other client's.
+            return;
+        }
         self.layout_sync.focus = Some(focus.clone());
         let Some(pane) = focus.pane.clone() else {
             // A project without a pane (`notmux project focus`): the app's
@@ -426,8 +522,8 @@ impl NotMux {
         }
     }
 
-    /// Push every project whose arrangement differs from the agreed one,
-    /// one pass at a time.
+    /// Push the project list when it differs from the agreed one, then
+    /// every project whose arrangement differs, one pass at a time.
     fn push_changes(&mut self, cx: &mut Context<Self>) {
         if self.layout_sync.busy {
             self.layout_sync.again = true;
@@ -435,6 +531,13 @@ impl NotMux {
         }
         let Some(server) = self.pty_manager.server().cloned() else {
             return;
+        };
+        let mine = Registry::of(self.workspace.read(cx).data());
+        // The list agreed before goes along: on Stale, the app's own changes
+        // since it are laid onto the server's newer list.
+        let registry_push = match &self.layout_sync.registry {
+            Some(agreed) if !agreed.same_content(&mine) => Some((mine, agreed.clone())),
+            _ => None,
         };
         let changed: Vec<(SharedProject, u64)> = self
             .workspace
@@ -462,24 +565,33 @@ impl NotMux {
             .filter(|id| !app_ids.contains(*id))
             .cloned()
             .collect();
-        if changed.is_empty() && removed.is_empty() {
-            return;
-        }
+        // A project the app removed: its tree goes with it on the server.
         for id in &removed {
             self.layout_sync.known.remove(id);
         }
+        if changed.is_empty() && registry_push.is_none() {
+            return;
+        }
         log::debug!(
-            "layout sync: pushing {:?}, removing {removed:?}",
-            changed.iter().map(|(p, base)| (&p.id, base)).collect::<Vec<_>>()
+            "layout sync: pushing {:?}{}",
+            changed.iter().map(|(p, base)| (&p.id, base)).collect::<Vec<_>>(),
+            if registry_push.is_some() { " after the project list" } else { "" }
         );
         self.layout_sync.busy = true;
         let work = cx.background_executor().spawn(async move {
+            // The list first: the server takes trees only of its projects.
+            let registry_answer = registry_push.and_then(|(registry, agreed)| {
+                let body = registry_body(RegistryRequest::Push {
+                    registry: registry.clone(),
+                    base: agreed.revision,
+                })?;
+                let answer = server
+                    .extension(&body, TIMEOUT)
+                    .ok()
+                    .and_then(|a| serde_json::from_str::<RegistryResponse>(&a).ok());
+                Some((registry, agreed, answer))
+            });
             let mut answers = Vec::new();
-            for id in removed {
-                if let Some(body) = request_body(LayoutRequest::Remove { project_id: id }) {
-                    let _ = server.extension(&body, TIMEOUT);
-                }
-            }
             for (project, base) in changed {
                 let Some(body) = request_body(LayoutRequest::Push {
                     project: project.clone(),
@@ -493,11 +605,38 @@ impl NotMux {
                     .and_then(|a| serde_json::from_str::<LayoutResponse>(&a).ok());
                 answers.push((project, answer));
             }
-            answers
+            (registry_answer, answers)
         });
         cx.spawn(async move |this: WeakEntity<NotMux>, cx| {
-            let answers = work.await;
+            let (registry_answer, answers) = work.await;
             let _ = this.update(cx, |this, cx| {
+                match registry_answer {
+                    Some((mut registry, _, Some(RegistryResponse::Accepted { revision }))) => {
+                        registry.revision = revision;
+                        this.layout_sync.registry = Some(registry);
+                    }
+                    // Changed on the server meanwhile: the app's own changes
+                    // since the agreed list go onto the server's; the result
+                    // is shown and pushed again (on the server's revision).
+                    Some((pushed, agreed, Some(RegistryResponse::Stale { registry }))) => {
+                        // A still newer list announced meanwhile is the base.
+                        let server_list = match this.layout_sync.pending_registry.take() {
+                            Some(pending) if pending.revision > registry.revision => pending,
+                            _ => registry,
+                        };
+                        let merged = server_list.rebased(&agreed, &pushed);
+                        this.layout_sync.registry = Some(server_list);
+                        this.workspace.update(cx, |ws, cx| ws.apply_shared_registry(&merged, cx));
+                        this.layout_sync.again = true;
+                    }
+                    Some((_, _, other)) => log::warn!("layout sync: project list not taken: {other:?}"),
+                    None => {}
+                }
+                if let Some(pending) = this.layout_sync.pending_registry.take()
+                    && this.layout_sync.registry.as_ref().is_some_and(|agreed| pending.revision > agreed.revision)
+                {
+                    this.take_registry(pending, cx);
+                }
                 for (mut project, answer) in answers {
                     match answer {
                         Some(LayoutResponse::Accepted { revision }) => {
@@ -510,6 +649,14 @@ impl NotMux {
                     }
                 }
                 this.layout_sync.busy = false;
+                // What came meanwhile, now that the list is in: the order,
+                // then the focus (it may name a project of the list).
+                if let Some(order) = this.layout_sync.pending_order.take() {
+                    this.take_order(order, cx);
+                }
+                if let Some((focus, explicit)) = this.layout_sync.pending_focus.take() {
+                    this.take_focus(focus, explicit, cx);
+                }
                 if std::mem::take(&mut this.layout_sync.again) {
                     this.push_changes(cx);
                 }

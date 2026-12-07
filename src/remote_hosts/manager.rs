@@ -15,6 +15,7 @@ use gpui::*;
 use notmux_core::api::StateResponse;
 use notmux_core::remote_project::{ActionTransport, ProjectEvent};
 use notmux_layout::shared::{LayoutEnvelope, LayoutEvent, LayoutRequest, LayoutResponse, SharedProject};
+use notmux_state::registry::{Registry, RegistryEnvelope, RegistryEvent, RegistryRequest, RegistryResponse};
 use notmux_terminal::pty_server::client::connect_over_ssh;
 use notmux_terminal::pty_server::{ClientEvent, ServerClient, SpawnSpec, TermSize, TerminalInfo};
 use notmux_views_sidebar::{RemoteHostSnapshot, RemoteHostStatus};
@@ -57,8 +58,13 @@ struct Host {
     was_connected: bool,
     failures: u32,
     projects: Vec<SharedProject>,
+    /// The host server's project list (`None`: a server older than this
+    /// app) and its sidebar order when listed.
+    registry: Option<Registry>,
+    order: Vec<String>,
     terminals: Vec<TerminalInfo>,
-    /// The host's NotMux app state (`None`: no app runs there).
+    /// The host's NotMux app state, for its services and git status
+    /// (`None`: no app runs there).
     state: Option<StateResponse>,
     state_busy: bool,
     state_again: bool,
@@ -69,6 +75,8 @@ struct Connected {
     client: Arc<ServerClient>,
     ssh: notmux_terminal::pty_server::SshLink,
     projects: Vec<SharedProject>,
+    registry: Option<Registry>,
+    order: Vec<String>,
     terminals: Vec<TerminalInfo>,
     state: Option<StateResponse>,
 }
@@ -88,10 +96,25 @@ fn layout_request(client: &ServerClient, request: LayoutRequest) -> Result<Layou
 }
 
 fn server_projects(client: &ServerClient) -> Result<Vec<SharedProject>, String> {
+    server_listing(client).map(|(projects, _)| projects)
+}
+
+/// The host server's trees and sidebar order.
+fn server_listing(client: &ServerClient) -> Result<(Vec<SharedProject>, Vec<String>), String> {
     match layout_request(client, LayoutRequest::List)? {
-        LayoutResponse::Projects { projects, .. } => Ok(projects),
+        LayoutResponse::Projects { projects, order, .. } => Ok((projects, order)),
         LayoutResponse::Error { message, .. } => Err(message),
         other => Err(format!("unexpected answer to the listing: {other:?}")),
+    }
+}
+
+/// The host server's project list (`None`: a server older than this app).
+fn server_registry(client: &ServerClient) -> Option<Registry> {
+    let body = serde_json::to_string(&RegistryEnvelope::new(RegistryRequest::Get)).ok()?;
+    let answer = client.extension(&body, LAYOUT_TIMEOUT).ok()?;
+    match serde_json::from_str::<RegistryResponse>(&answer) {
+        Ok(RegistryResponse::Registry { registry }) => Some(registry),
+        _ => None,
     }
 }
 
@@ -223,6 +246,8 @@ impl RemoteHosts {
             was_connected: false,
             failures: 0,
             projects: Vec::new(),
+            registry: None,
+            order: Vec::new(),
             terminals: Vec::new(),
             state: None,
             state_busy: false,
@@ -274,7 +299,7 @@ impl RemoteHosts {
     pub fn folder_of(&self, conn: &str, project_id: &str) -> Option<String> {
         let id = strip(conn, project_id)?;
         self.host(conn)?
-            .state
+            .registry
             .as_ref()?
             .folders
             .iter()
@@ -372,19 +397,22 @@ impl RemoteHosts {
             let version = env!("CARGO_PKG_VERSION");
             let (client, ssh) =
                 connect_over_ssh(&name, &command, CLIENT_NAME, version, on_event).map_err(|e| format!("{e:#}"))?;
-            let projects = match server_projects(&client) {
-                Ok(projects) => projects,
+            let (projects, order) = match server_listing(&client) {
+                Ok(listing) => listing,
                 Err(e) => {
                     ssh.close();
                     return Err(e);
                 }
             };
+            let registry = server_registry(&client);
             let terminals = client.list().unwrap_or_default();
             let state = super::link::app_state(&client, &link.host);
             Ok(Connected {
                 client,
                 ssh,
                 projects,
+                registry,
+                order,
                 terminals,
                 state,
             })
@@ -423,6 +451,8 @@ impl RemoteHosts {
                 host.was_connected = true;
                 host.failures = 0;
                 host.projects = connected.projects;
+                host.registry = connected.registry;
+                host.order = connected.order;
                 host.terminals = connected.terminals;
                 host.state = connected.state;
                 // Terminals shown from an earlier connection: their history
@@ -476,15 +506,24 @@ impl RemoteHosts {
                             host.projects.retain(|p| p.id != project_id);
                             self.sync_workspace(cx);
                         }
-                        // Each app keeps its own focus, order and folded
-                        // worktrees of a remote machine's projects, and its
-                        // own zoom and right-click settings.
+                        // The host's sidebar order (its server's).
+                        LayoutEvent::OrderChanged { order } => {
+                            host.order = order;
+                            self.sync_workspace(cx);
+                        }
+                        // Each app keeps its own focus and folded worktrees
+                        // of a remote machine's projects, and its own zoom
+                        // and right-click settings.
                         LayoutEvent::LayoutFocus { .. }
-                        | LayoutEvent::OrderChanged { .. }
                         | LayoutEvent::CollapsedChanged { .. }
                         | LayoutEvent::ZoomChanged { .. }
                         | LayoutEvent::RightClickChanged { .. } => {}
                     }
+                } else if let Ok(RegistryEvent::RegistryChanged { registry }) =
+                    serde_json::from_str::<RegistryEvent>(&body)
+                {
+                    host.registry = Some(registry);
+                    self.sync_workspace(cx);
                 } else if let Ok(ProjectEvent::AppStateChanged) = serde_json::from_str::<ProjectEvent>(&body) {
                     let conn = event.conn.clone();
                     self.fetch_state(&conn, cx);
@@ -636,10 +675,10 @@ impl RemoteHosts {
         let generation = host.generation;
         let fetch = cx
             .background_executor()
-            .spawn(async move { (server_projects(&client), client.list()) });
+            .spawn(async move { (server_listing(&client), server_registry(&client), client.list()) });
         let conn = conn.to_string();
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let (projects, terminals) = fetch.await;
+            let (listing, registry, terminals) = fetch.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(host) = this.host_mut(&conn) else {
                     return;
@@ -647,8 +686,12 @@ impl RemoteHosts {
                 if host.generation != generation {
                     return;
                 }
-                if let Ok(projects) = projects {
+                if let Ok((projects, order)) = listing {
                     host.projects = projects;
+                    host.order = order;
+                }
+                if registry.is_some() {
+                    host.registry = registry;
                 }
                 if let Ok(terminals) = terminals {
                     host.terminals = terminals;
@@ -669,7 +712,17 @@ impl RemoteHosts {
             .map(|h| {
                 let shown = matches!(h.status, RemoteHostStatus::Connected | RemoteHostStatus::Reconnecting)
                     && h.was_connected;
-                let view = shown.then(|| host_view(&h.conn, &h.host, &h.projects, &h.terminals, h.state.as_ref()));
+                let view = shown.then(|| {
+                    host_view(
+                        &h.conn,
+                        &h.host,
+                        &h.projects,
+                        h.registry.as_ref(),
+                        &h.order,
+                        &h.terminals,
+                        h.state.as_ref(),
+                    )
+                });
                 (h.conn.clone(), view)
             })
             .collect();

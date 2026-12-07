@@ -1,13 +1,15 @@
-//! How a remote host's projects appear in the app: the server's
-//! arrangement (`SharedProject`) plus what the host's NotMux app reports
-//! (`StateResponse`: folders, colors, worktrees, services, git status),
-//! with every terminal and slot id prefixed `remote:<connection>:` so they
-//! never meet the app's own ids. Pure functions, no GPUI.
+//! How a remote host's projects appear in the app: the host server's
+//! project list (`Registry`: names, folders, colors, worktrees) and
+//! arrangement (`SharedProject`), plus what the host's NotMux app reports
+//! where one runs (`StateResponse`: services, git status), with every
+//! terminal and slot id prefixed `remote:<connection>:` so they never meet
+//! the app's own ids. Pure functions, no GPUI.
 
 use crate::workspace::settings::HooksConfig;
 use crate::workspace::state::{FolderData, LayoutNode, ProjectData, WorktreeMetadata};
 use notmux_core::api::{ApiServiceInfo, StateResponse};
 use notmux_layout::shared::SharedProject;
+use notmux_state::registry::{ProjectRecord, Registry};
 use notmux_terminal::pty_server::TerminalInfo;
 use notmux_workspace::remote_sync::RemoteProjectSnapshot;
 use std::collections::{HashMap, HashSet};
@@ -160,31 +162,100 @@ pub fn loose_terminals_tree(conn: &str, projects: &[SharedProject], terminals: &
 }
 
 /// Build one host's projects, folders and order.
+/// The project list a host's app reports, with its sidebar order: for a
+/// host server older than this app, which keeps no list.
+fn registry_of_state(state: &StateResponse) -> (Registry, Vec<String>) {
+    let projects = state
+        .projects
+        .iter()
+        .map(|p| {
+            let mut record = ProjectRecord::new(p.id.clone(), p.name.clone(), p.path.clone());
+            record.folder_color = p.folder_color;
+            record.worktree_info = p.worktree_info.as_ref().map(|w| WorktreeMetadata {
+                parent_project_id: w.parent_project_id.clone(),
+                color_override: w.color_override,
+                main_repo_path: String::new(),
+                worktree_path: String::new(),
+                branch_name: String::new(),
+            });
+            record.worktree_ids = p.worktree_ids.clone();
+            record
+        })
+        .collect();
+    let folders = state
+        .folders
+        .iter()
+        .map(|f| FolderData {
+            id: f.id.clone(),
+            name: f.name.clone(),
+            project_ids: f.project_ids.clone(),
+            collapsed: false,
+            folder_color: f.folder_color,
+        })
+        .collect();
+    (
+        Registry {
+            projects,
+            folders,
+            revision: 0,
+            removed: Vec::new(),
+        },
+        state.project_order.clone(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn host_view(
     conn: &str,
     host: &str,
     projects: &[SharedProject],
+    registry: Option<&Registry>,
+    order: &[String],
     terminals: &[TerminalInfo],
     state: Option<&StateResponse>,
 ) -> HostView {
     let mut view = HostView::default();
+    // A host server older than this app keeps no list: its app's, where
+    // one runs.
+    let fallback = registry.is_none().then(|| state.map(registry_of_state)).flatten();
+    let (registry, order) = match &fallback {
+        Some((list, app_order)) => (Some(list), app_order.as_slice()),
+        None => (registry, order),
+    };
     let shared: HashMap<&str, &SharedProject> = projects.iter().map(|p| (p.id.as_str(), p)).collect();
+    let records: HashMap<&str, &ProjectRecord> = registry
+        .map(|r| r.projects.iter().map(|p| (p.id.as_str(), p)).collect())
+        .unwrap_or_default();
+    // Services and git status of the host's app, where one runs.
     let api: HashMap<&str, &notmux_core::api::ApiProject> = state
         .map(|s| s.projects.iter().map(|p| (p.id.as_str(), p)).collect())
         .unwrap_or_default();
 
-    // The app's order (its folders included) first, then what only the
-    // server knows (e.g. `notmux tui` workspaces), in the server's order.
+    // The host server's list in its sidebar order (its folders included),
+    // then what only has a tree (e.g. `notmux tui` workspaces).
     let mut ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    if let Some(state) = state {
-        let folder_ids: HashSet<&str> = state.folders.iter().map(|f| f.id.as_str()).collect();
-        for entry in &state.project_order {
-            if let Some(folder) = state.folders.iter().find(|f| &f.id == entry) {
+    if let Some(registry) = registry {
+        let folder_ids: HashSet<&str> = registry.folders.iter().map(|f| f.id.as_str()).collect();
+        let in_folder = |id: &str| registry.folders.iter().any(|f| f.project_ids.iter().any(|p| p == id));
+        let tops: Vec<String> = registry
+            .folders
+            .iter()
+            .map(|f| f.id.clone())
+            .chain(
+                registry
+                    .projects
+                    .iter()
+                    .filter(|p| p.worktree_info.is_none() && !in_folder(&p.id))
+                    .map(|p| p.id.clone()),
+            )
+            .collect();
+        for entry in &notmux_layout::shared::arrange(&tops, order) {
+            if let Some(folder) = registry.folders.iter().find(|f| &f.id == entry) {
                 let members: Vec<String> = folder
                     .project_ids
                     .iter()
-                    .filter(|id| shared.contains_key(id.as_str()) || api.contains_key(id.as_str()))
+                    .filter(|id| shared.contains_key(id.as_str()) || records.contains_key(id.as_str()))
                     .cloned()
                     .collect();
                 for id in &members {
@@ -201,14 +272,14 @@ pub fn host_view(
                 });
                 view.order.push(prefixed(conn, &folder.id));
             } else if !folder_ids.contains(entry.as_str())
-                && (shared.contains_key(entry.as_str()) || api.contains_key(entry.as_str()))
+                && (shared.contains_key(entry.as_str()) || records.contains_key(entry.as_str()))
                 && seen.insert(entry.clone())
             {
                 ids.push(entry.clone());
                 view.order.push(prefixed(conn, entry));
             }
         }
-        for p in &state.projects {
+        for p in &registry.projects {
             if seen.insert(p.id.clone()) {
                 ids.push(p.id.clone());
                 view.order.push(prefixed(conn, &p.id));
@@ -224,16 +295,16 @@ pub fn host_view(
 
     for id in &ids {
         let server = shared.get(id.as_str()).copied();
+        let record = records.get(id.as_str()).copied();
         let app = api.get(id.as_str()).copied();
-        let name = server
-            .map(|s| s.name.clone())
+        let name = record
+            .map(|r| r.name.clone())
+            .or_else(|| server.map(|s| s.name.clone()))
             .filter(|n| !n.is_empty())
-            .or_else(|| app.map(|a| a.name.clone()))
             .unwrap_or_else(|| id.clone());
-        let path = server
-            .map(|s| s.path.clone())
-            .filter(|p| !p.is_empty())
-            .or_else(|| app.map(|a| a.path.clone()))
+        let path = record
+            .map(|r| r.path.clone())
+            .or_else(|| server.map(|s| s.path.clone()))
             .unwrap_or_default();
         let layout = server.and_then(|s| s.layout.as_ref()).map(|l| prefix_tree(conn, l));
         let mut project = remote_project(conn, id, name, path, layout);
@@ -249,16 +320,16 @@ pub fn host_view(
                 .map(|(slot, run)| (prefixed(conn, slot), run.clone()))
                 .collect();
         }
-        if let Some(app) = app {
-            project.folder_color = app.folder_color;
-            project.worktree_info = app.worktree_info.as_ref().map(|wt| WorktreeMetadata {
+        if let Some(record) = record {
+            project.folder_color = record.folder_color;
+            project.worktree_info = record.worktree_info.as_ref().map(|wt| WorktreeMetadata {
                 parent_project_id: prefixed(conn, &wt.parent_project_id),
                 color_override: wt.color_override,
                 main_repo_path: String::new(),
                 worktree_path: String::new(),
                 branch_name: String::new(),
             });
-            project.worktree_ids = app.worktree_ids.iter().map(|w| prefixed(conn, w)).collect();
+            project.worktree_ids = record.worktree_ids.iter().map(|w| prefixed(conn, w)).collect();
         }
         let services: Vec<ApiServiceInfo> = app
             .map(|a| {
@@ -370,7 +441,7 @@ mod tests {
     #[test]
     fn without_the_app_the_servers_projects_show_in_its_order_then_terminals() {
         let projects = vec![shared("p1", &["t1"]), shared("p2", &["t2"])];
-        let view = host_view("c", "me@box", &projects, &[], None);
+        let view = host_view("c", "me@box", &projects, None, &[], &[], None);
         assert_eq!(
             view.order,
             vec!["remote:c:p1".to_string(), "remote:c:p2".to_string(), "remote:c:@terminals".to_string()]
@@ -386,15 +457,13 @@ mod tests {
     }
 
     #[test]
-    fn the_apps_folders_and_order_come_first() -> Result<(), serde_json::Error> {
-        let projects = vec![shared("p1", &["t1"]), shared("p2", &["t2"]), shared("dir:/x", &["t3"])];
+    fn an_older_host_server_shows_its_apps_folders_and_order() -> Result<(), serde_json::Error> {
+        let projects = vec![shared("p1", &["t1"]), shared("p2", &["t2"])];
         let state: StateResponse = serde_json::from_value(serde_json::json!({
             "state_version": 1,
             "projects": [
                 {"id": "p2", "name": "two", "path": "/srv/p2", "show_in_overview": true, "layout": null,
-                 "terminal_names": {}, "folder_color": "red", "services": [
-                    {"name": "web", "status": "running", "terminal_id": "svc", "ports": [], "exit_code": null, "kind": "notmux", "is_extra": false}
-                 ]},
+                 "terminal_names": {}, "folder_color": "red"},
                 {"id": "p1", "name": "one", "path": "/srv/p1", "show_in_overview": true, "layout": null, "terminal_names": {}}
             ],
             "focused_project_id": null,
@@ -402,7 +471,37 @@ mod tests {
             "project_order": ["f1", "p1"],
             "folders": [{"id": "f1", "name": "Work", "project_ids": ["p2"]}]
         }))?;
-        let view = host_view("c", "box", &projects, &[], Some(&state));
+        let view = host_view("c", "box", &projects, None, &[], &[], Some(&state));
+        assert_eq!(view.folders.first().map(|f| f.name.as_str()), Some("Work"));
+        assert_eq!(view.order.first().map(String::as_str), Some("remote:c:f1"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_servers_list_folders_and_order_come_first() -> Result<(), serde_json::Error> {
+        let projects = vec![shared("p1", &["t1"]), shared("p2", &["t2"]), shared("dir:/x", &["t3"])];
+        let registry: Registry = serde_json::from_value(serde_json::json!({
+            "projects": [
+                {"id": "p2", "name": "two", "path": "/srv/p2", "folder_color": "red"},
+                {"id": "p1", "name": "one", "path": "/srv/p1"}
+            ],
+            "folders": [{"id": "f1", "name": "Work", "project_ids": ["p2"]}],
+            "revision": 4
+        }))?;
+        // The host's app runs: its services show.
+        let state: StateResponse = serde_json::from_value(serde_json::json!({
+            "state_version": 1,
+            "projects": [
+                {"id": "p2", "name": "two", "path": "/srv/p2", "show_in_overview": true, "layout": null,
+                 "terminal_names": {}, "services": [
+                    {"name": "web", "status": "running", "terminal_id": "svc", "ports": [], "exit_code": null, "kind": "notmux", "is_extra": false}
+                 ]}
+            ],
+            "focused_project_id": null,
+            "fullscreen_terminal": null
+        }))?;
+        let order = vec!["f1".to_string(), "p1".to_string()];
+        let view = host_view("c", "box", &projects, Some(&registry), &order, &[], Some(&state));
         assert_eq!(
             view.order,
             vec![
@@ -415,6 +514,8 @@ mod tests {
         assert_eq!(view.folders[0].project_ids, vec!["remote:c:p2".to_string()]);
         let ids: Vec<&str> = view.projects.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["remote:c:p2", "remote:c:p1", "remote:c:dir:/x", "remote:c:@terminals"]);
+        assert_eq!(view.projects[0].name, "two");
+        assert_eq!(view.projects[0].folder_color, notmux_core::theme::FolderColor::Red);
         let services = &view.snapshots[0].1.services;
         assert_eq!(services[0].terminal_id.as_deref(), Some("remote:c:svc"));
         Ok(())
