@@ -410,27 +410,43 @@ impl HostPty {
                 let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok()) else {
                     return;
                 };
-                // SAFETY: plain signal delivery; the pid was ours (or handed
-                // to us).
-                unsafe {
-                    libc::kill(-pid, libc::SIGHUP);
-                    libc::kill(pid, libc::SIGHUP);
-                }
+                signal_group(pid, libc::SIGHUP);
                 let _ = std::thread::Builder::new()
                     .name("srv-kill".into())
                     .spawn(move || {
-                        std::thread::sleep(Duration::from_secs(2));
-                        // SAFETY: as above; signal 0 only checks existence.
-                        unsafe {
-                            if libc::kill(pid, 0) == 0 {
-                                libc::kill(-pid, libc::SIGKILL);
-                                libc::kill(pid, libc::SIGKILL);
-                            }
+                        if !wait_gone(pid, KILL_GRACE) {
+                            signal_group(pid, libc::SIGKILL);
                         }
                     });
             }
             Master::Portable { killer, .. } => {
                 let _ = killer.lock().kill();
+            }
+        }
+    }
+
+    /// End the terminal's program and wait until it is gone: SIGHUP to its
+    /// process group, SIGKILL when it is still there after the grace time.
+    /// False when it outlived the wait (with portable-pty: when its waiter
+    /// has no exit status in time).
+    pub fn terminate(&self) -> bool {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        match &self.master {
+            #[cfg(unix)]
+            Master::Fd(_) => {
+                let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok()) else {
+                    return true;
+                };
+                signal_group(pid, libc::SIGHUP);
+                if wait_gone(pid, KILL_GRACE) {
+                    return true;
+                }
+                signal_group(pid, libc::SIGKILL);
+                wait_gone(pid, KILLED_WAIT)
+            }
+            Master::Portable { killer, .. } => {
+                let _ = killer.lock().kill();
+                self.shared.wait_status(KILL_GRACE + KILLED_WAIT).is_some()
             }
         }
     }
@@ -458,6 +474,48 @@ impl HostPty {
                 "this terminal cannot be handed over",
             )),
         }
+    }
+}
+
+/// How long a terminated program has to end after SIGHUP.
+const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long to wait for the program to vanish after SIGKILL.
+const KILLED_WAIT: Duration = Duration::from_secs(2);
+
+/// Send `signal` to the process group led by `pid` and to `pid` itself.
+#[cfg(unix)]
+fn signal_group(pid: i32, signal: libc::c_int) {
+    // SAFETY: plain signal delivery; the pid was ours (or handed to us).
+    unsafe {
+        libc::kill(-pid, signal);
+        libc::kill(pid, signal);
+    }
+}
+
+/// Whether neither `pid` nor any member of its process group exists any
+/// more: signal 0 only checks existence and fails with ESRCH then.
+#[cfg(unix)]
+fn is_gone(pid: i32) -> bool {
+    let gone = |target: i32| {
+        // SAFETY: signal 0 delivers nothing.
+        let r = unsafe { libc::kill(target, 0) };
+        r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    gone(pid) && gone(-pid)
+}
+
+/// Poll until `pid` and its group are gone, at most `limit`.
+#[cfg(unix)]
+fn wait_gone(pid: i32, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if is_gone(pid) {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -537,17 +595,24 @@ mod tests {
         }
     }
 
-    /// PTY masters this process holds, by descriptor.
+    /// The descriptors this process holds for the master of the terminal
+    /// `tty` (other tests open terminals at the same time).
     #[cfg(unix)]
-    fn pty_masters() -> Vec<RawFd> {
+    fn pty_masters_of(tty: &str) -> Vec<RawFd> {
         let Ok(dir) = std::fs::read_dir("/dev/fd") else {
             return Vec::new();
         };
         let fds: Vec<RawFd> = dir
             .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
             .collect();
-        // SAFETY: ptsname only reads `fd`; it answers for masters alone.
-        fds.into_iter().filter(|fd| !unsafe { libc::ptsname(*fd) }.is_null()).collect()
+        fds.into_iter()
+            .filter(|fd| {
+                // SAFETY: ptsname only reads `fd` and answers for masters
+                // alone; its buffer is copied before the next call.
+                let name = unsafe { libc::ptsname(*fd) };
+                !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy() == tty
+            })
+            .collect()
     }
 
     /// No program the server starts (`ps`, the next server at an upgrade)
@@ -556,13 +621,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_terminals_descriptors_are_not_inherited() -> Result<()> {
-        let before = pty_masters();
-        let (tx, _rx) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::sync_channel(64);
         let mut command = CommandBuilder::new("/bin/sh");
-        command.args(["-c", "sleep 5"]);
+        command.args(["-c", "echo \"tty=$(tty);\"; sleep 5"]);
         let pty = HostPty::spawn("c", command, size(), false, tx, Arc::new(Freeze::default()))?;
-        let new: Vec<RawFd> = pty_masters().into_iter().filter(|fd| !before.contains(fd)).collect();
-        assert!(new.len() >= 3, "master, reader and writer: {new:?}");
+        let output = wait_for_output(&rx, ";")?;
+        let tty = output
+            .split("tty=")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .context("no tty in the output")?;
+        let new = pty_masters_of(tty);
+        assert!(new.len() >= 3, "master, reader and writer of {tty}: {new:?}");
         for fd in new {
             // SAFETY: fcntl only reads the descriptor flags.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -598,5 +668,43 @@ mod tests {
             }
         }
         anyhow::bail!("no exit; output {:?}", String::from_utf8_lossy(&seen))
+    }
+
+    /// Wait for `marker` in the terminal's output; the output so far.
+    #[cfg(unix)]
+    fn wait_for_output(rx: &mpsc::Receiver<PtyEvent>, marker: &str) -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(PtyEvent::Output { bytes, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                seen.extend(bytes);
+                let text = String::from_utf8_lossy(&seen);
+                if text.contains(marker) {
+                    return Ok(text.into_owned());
+                }
+            }
+        }
+        anyhow::bail!("no {marker:?}; output {:?}", String::from_utf8_lossy(&seen))
+    }
+
+    /// A stopped terminal's program is gone when `terminate` returns, also
+    /// one that ignores SIGHUP (it gets SIGKILL after the grace time):
+    /// whoever stopped it may reuse its worktree right away.
+    #[cfg(unix)]
+    #[test]
+    fn terminate_returns_once_the_program_is_gone() -> Result<()> {
+        for (script, stubborn) in [("echo ready; sleep 30", false), ("trap '' HUP; echo ready; sleep 30", true)] {
+            let (tx, rx) = mpsc::sync_channel(256);
+            let mut command = CommandBuilder::new("/bin/sh");
+            command.args(["-c", script]);
+            let pty = HostPty::spawn("t", command, size(), false, tx, Arc::new(Freeze::default()))?;
+            wait_for_output(&rx, "ready")?;
+            let pid = pty.pid().and_then(|p| i32::try_from(p).ok()).context("no pid")?;
+            let start = Instant::now();
+            assert!(pty.terminate(), "{script}: still running");
+            assert!(is_gone(pid), "{script}: process {pid} remains");
+            assert_eq!(start.elapsed() >= KILL_GRACE, stubborn, "{script}: {:?}", start.elapsed());
+        }
+        Ok(())
     }
 }

@@ -2007,22 +2007,26 @@ fn answer_query(screen: &Terminal, query: TerminalQuery) -> QueryAnswer {
 }
 
 /// Kill a terminal and drop it; its clients (except `by`, who asked) hear
-/// that it exited, and so does the extension.
+/// that it exited, and so does the extension. Returns once its program is
+/// gone, so a caller may reuse what it held (a worktree) right away.
 fn kill(host: &Host, terminal_id: &str, by: Option<u64>) {
     let mut state = host.state.lock();
     let was_live = state.terminals.get(terminal_id).is_some_and(Entry::is_live);
-    if let Some(pty) = state.terminals.get(terminal_id).and_then(|e| e.pty.as_ref()) {
-        pty.kill();
-    }
     let message = ServerMessage::Exited {
         terminal_id: terminal_id.to_string(),
         exit_code: None,
     };
     state.notify(terminal_id, &message, by);
-    state.terminals.remove(terminal_id);
+    let entry = state.terminals.remove(terminal_id);
     state.dirty = true;
     host.files.remove_replay(terminal_id);
     drop(state);
+    // Waited for outside the lock: the program may take its grace time.
+    if let Some(pty) = entry.as_ref().and_then(|e| e.pty.as_ref())
+        && !pty.terminate()
+    {
+        log::warn!("server: terminal {terminal_id} is still running after the kill");
+    }
     // The PTY's own exit event finds no entry any more: report it here.
     if was_live {
         host.report_exit(terminal_id, None);
