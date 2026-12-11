@@ -443,6 +443,7 @@ impl App {
                     title: text,
                     body: String::new(),
                     index: None,
+                    ticket_id: None,
                 },
             ),
             // The app's editor: the title, then the description.

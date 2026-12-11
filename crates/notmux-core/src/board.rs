@@ -236,6 +236,10 @@ pub enum BoardRequest {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<usize>,
+        /// The new ticket's id (a UUID), chosen by the caller: a retry after
+        /// a lost answer finds the ticket instead of planning it twice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_id: Option<String>,
     },
     /// Change a planned ticket.
     Edit {
@@ -287,6 +291,15 @@ impl BoardRequest {
         !matches!(self, BoardRequest::Show { .. })
     }
 
+    /// Whether sending the request again after a lost answer changes
+    /// nothing: a read, or a new ticket whose id the caller chose.
+    pub fn is_retry_safe(&self) -> bool {
+        matches!(
+            self,
+            BoardRequest::Show { .. } | BoardRequest::Add { ticket_id: Some(_), .. }
+        )
+    }
+
     /// Structural validation that needs no state.
     pub fn validate(&self) -> Result<(), AgentError> {
         match self {
@@ -297,10 +310,14 @@ impl BoardRequest {
                 project_id,
                 title,
                 body,
+                ticket_id,
                 ..
             } => {
                 if let Some(p) = project_id {
                     validate_non_empty("project_id", p)?;
+                }
+                if let Some(id) = ticket_id {
+                    validate_uuid("ticket_id", id)?;
                 }
                 validate_name(title)?;
                 validate_body(body)
@@ -390,8 +407,17 @@ mod tests {
             title: String::new(),
             body: String::new(),
             index: None,
+            ticket_id: None,
         };
         assert!(empty_title.validate().is_err());
+        let bad_id = BoardRequest::Add {
+            project_id: None,
+            title: "a ticket".into(),
+            body: String::new(),
+            index: None,
+            ticket_id: Some("not-a-uuid".into()),
+        };
+        assert!(bad_id.validate().is_err());
         let no_change = BoardRequest::Edit {
             ticket_id: id.clone(),
             title: None,
@@ -408,8 +434,10 @@ mod tests {
             title: "Parser".into(),
             body: String::new(),
             index: Some(0),
+            ticket_id: Some(id.clone()),
         };
         assert!(fine.validate().is_ok());
+        assert!(fine.is_retry_safe());
     }
 
     #[test]

@@ -422,6 +422,7 @@ impl BoardPane {
                 title,
                 body,
                 index: None,
+                ticket_id: None,
             },
             Editing::Ticket(ticket_id) => BoardRequest::Edit {
                 ticket_id,

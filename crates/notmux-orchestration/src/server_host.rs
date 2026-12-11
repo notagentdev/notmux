@@ -744,13 +744,14 @@ impl ServerOrchestration {
                 title,
                 body,
                 index,
+                ticket_id,
             } => {
                 let project_id = board_owner(match project_id {
                     Some(p) => p,
                     None => project_of_caller()?,
                 });
                 let planner = planner()?;
-                let id = super::new_id();
+                let id = ticket_id.unwrap_or_else(super::new_id);
                 let ticket = runtime.store().mutate(move |m| {
                     m.add_ticket(&planner, &id, &project_id, &title, &body, index, super::now_ms())
                 })?;

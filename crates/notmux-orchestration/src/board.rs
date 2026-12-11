@@ -109,6 +109,16 @@ impl Model {
     ) -> Result<TicketRecord, AgentError> {
         validate_name(title)?;
         self.check_planner(planner, project_id)?;
+        // A retry of a request whose answer was lost: the ticket is there.
+        if let Some(existing) = self.tickets.get(ticket_id) {
+            if existing.project_id == project_id && existing.title == title && existing.body == body {
+                return Ok(existing.clone());
+            }
+            return Err(err(
+                AgentErrorCode::RequestConflict,
+                format!("ticket {ticket_id} already exists with other content"),
+            ));
+        }
         let mut order: Vec<String> = self.planned_tickets(project_id).iter().map(|t| t.id.clone()).collect();
         if order.len() >= MAX_PLANNED_TICKETS {
             return Err(err(
@@ -568,6 +578,23 @@ mod tests {
         // Another project's board is separate.
         m.add_ticket(&user, &new_id(), "q", "Q", "", None, T0)?;
         assert_eq!(titles(&m, "p"), ["B", "C"]);
+        Ok(())
+    }
+
+    /// `ticket add` sent again after its answer was lost (same id) plans
+    /// nothing twice; the same id with other content is refused.
+    #[test]
+    fn a_retried_add_returns_the_ticket_it_planned() -> Result<(), AgentError> {
+        let mut m = Model::default();
+        let user = Planner::User;
+        let id = new_id();
+        let first = m.add_ticket(&user, &id, "p", "A", "body", None, T0)?;
+        let again = m.add_ticket(&user, &id, "p", "A", "body", None, T0 + 1)?;
+        assert_eq!(again, first);
+        assert_eq!(titles(&m, "p"), ["A"]);
+        let other = m.add_ticket(&user, &id, "p", "B", "body", None, T0);
+        assert_eq!(other.map_err(|e| e.code).err(), Some(AgentErrorCode::RequestConflict));
+        assert_eq!(titles(&m, "p"), ["A"]);
         Ok(())
     }
 

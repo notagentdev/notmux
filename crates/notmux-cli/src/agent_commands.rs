@@ -459,6 +459,7 @@ fn build_ticket(args: &Args) -> Result<BoardRequest, CliError> {
             title: args.flag("title").ok_or("--title <text> is required")?.to_string(),
             body: body_arg(args)?.unwrap_or_default(),
             index: index_arg(args)?,
+            ticket_id: Some(notmux_orchestration::new_id()),
         },
         "edit" => BoardRequest::Edit {
             ticket_id: id()?,
@@ -941,10 +942,11 @@ fn call(me: &Caller, request: &AgentRequest, timeout_secs: u64) -> Result<AgentR
     }
 }
 
-/// A board request. A write is sent once: planning a ticket carries no
-/// request id, so a retry after a lost answer could plan it twice.
+/// A board request. A write is sent once unless a retry is safe (a new
+/// ticket with its id chosen here): otherwise a retry after a lost answer
+/// could apply it twice.
 fn call_board(me: &Caller, request: BoardRequest) -> Result<ServerResponse, CliError> {
-    let retry_sent = !request.is_write();
+    let retry_sent = request.is_retry_safe();
     let body = serde_json::to_string(&ServerRequest::Board {
         caller: me.clone(),
         request,

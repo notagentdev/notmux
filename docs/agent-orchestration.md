@@ -164,6 +164,12 @@ docs](tui.md)). Planned tickets are saved in the orchestration store
 (`store.json`, field `tickets`; a held ticket has `on_hold`, a paused worker
 `queue_paused`).
 
+`ticket add` picks the new ticket's id itself and sends the request again
+with that id when the answer is lost, so a timeout never plans a ticket
+twice. Other board writes are sent once. A stop (`stop`, `ticket stop`)
+answers only once the worker's process is gone: SIGHUP, then SIGKILL after
+two seconds; its worktree can be handed out again right away.
+
 ## Roles and limits
 
 | Rule | Value | Enforced where |
