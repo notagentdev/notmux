@@ -1903,6 +1903,9 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
         return;
     };
     let (sel_column, sel_row) = app.boards.cursor.get(pane).copied().unwrap_or((0, 0));
+    // A new selection scrolls its column to it; otherwise the wheel's
+    // scrolling stays.
+    let follow = app.boards.drawn_cursor.insert(pane.clone(), (sel_column, sel_row)) != Some((sel_column, sel_row));
     let width = usize::from(area.width);
 
     // Header: the orchestrator, its workers as a bar, its starts left.
@@ -2041,15 +2044,20 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
                 );
                 continue;
             }
-            // Cards: two lines each, scrolled so the selected one is
-            // visible; the last line tells how many cards are folded away.
+            // Cards: two lines each, scrolled by the wheel and to a newly
+            // selected card; the last line tells how many cards are folded
+            // away.
             let more_line = u16::from(hidden > 0);
             let rows_room = usize::from(inner.height.saturating_sub(more_line) / 2).max(1);
-            let first = if column == sel_column && sel_row >= rows_room {
-                sel_row + 1 - rows_room
-            } else {
-                0
-            };
+            let key = (pane.clone(), column);
+            let first = crate::app::board::first_shown(
+                app.boards.scroll.get(&key).copied().unwrap_or(0),
+                cards.len(),
+                rows_room,
+                (column == sel_column).then_some(sel_row),
+                follow,
+            );
+            app.boards.scroll.insert(key, first);
             let text_width = usize::from(inner.width.saturating_sub(2));
             for (i, card) in cards.iter().enumerate().skip(first).take(rows_room) {
                 let y = inner.y + ((i - first) * 2) as u16;

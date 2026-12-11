@@ -4501,7 +4501,13 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                self.scroll(at, mouse.kind == MouseEventKind::ScrollUp)
+                let up = mouse.kind == MouseEventKind::ScrollUp;
+                match self.hit_at(at) {
+                    Some(Hit::BoardCard(pane, column, _) | Hit::BoardColumn(pane, column)) => {
+                        self.scroll_board(pane, column, up)
+                    }
+                    _ => self.scroll(at, up),
+                }
             }
             _ => {}
         }
@@ -4685,6 +4691,14 @@ impl App {
         } else if let Some((b, pressed)) = button {
             p.term.send_mouse_button(code(b), pressed, col, row, 0);
         }
+    }
+
+    /// The wheel over a board column scrolls its cards (two lines each),
+    /// the selection stays.
+    fn scroll_board(&mut self, pane: PaneRef, column: usize, up: bool) {
+        let cards = usize::from(self.config.ui.mouse_scroll_lines / 2).max(1);
+        let first = self.boards.scroll.entry((pane, column)).or_default();
+        *first = if up { first.saturating_sub(cards) } else { first.saturating_add(cards) };
     }
 
     fn scroll(&mut self, at: Position, up: bool) {

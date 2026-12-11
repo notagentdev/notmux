@@ -326,8 +326,12 @@ impl BoardPane {
         });
         let observe = match cx.try_global::<GlobalBoards>().map(|g| g.0.clone()) {
             Some(boards) => {
+                // After the frame: the pane is made while the window draws,
+                // and a notify then reaches no observer (the app's sync), so
+                // the board would not be asked for until some later event.
                 let project = project_id.clone();
-                boards.update(cx, |b, cx| b.watch(&project, cx));
+                let watched = boards.clone();
+                cx.defer(move |cx| watched.update(cx, |b, cx| b.watch(&project, cx)));
                 cx.observe(&boards, |_, _, cx| cx.notify())
             }
             None => cx.observe(&workspace, |_, _, _| {}),

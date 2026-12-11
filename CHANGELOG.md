@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A stopped worker's process is gone when the stop answers (SIGKILL after
+  two seconds), so its worktree can be handed out right away.
+- `orchestrate ticket add` retries a lost answer with the same ticket id
+  instead of risking a second ticket.
+- Board columns in `notmux tui` scroll with the mouse wheel; cards below a
+  full column were out of reach before.
+- The app's board no longer stays at "Loading the board…" when it opens
+  while the window draws (first start).
+
 ## [0.4.2] - 2026-12-08
 
 ### Added

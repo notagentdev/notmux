@@ -78,6 +78,28 @@ pub(crate) struct Boards {
     pub(crate) expanded: HashSet<(String, usize)>,
     /// Board panes whose detail fills the pane (Enter).
     pub(crate) detail_open: HashSet<PaneRef>,
+    /// Per board pane and column: the first card shown (the wheel scrolls
+    /// it; a new selection scrolls to the selected card).
+    pub(crate) scroll: HashMap<(PaneRef, usize), usize>,
+    /// Per board pane: the selection the last frame showed.
+    pub(crate) drawn_cursor: HashMap<PaneRef, (usize, usize)>,
+}
+
+/// The first card a column of `len` cards shows in room for `room` cards:
+/// `first` as scrolled, moved so the selected card (`selected`) is in view
+/// when the selection just changed (`follow`), at most so far that the last
+/// card is at the bottom.
+pub(crate) fn first_shown(first: usize, len: usize, room: usize, selected: Option<usize>, follow: bool) -> usize {
+    let room = room.max(1);
+    let mut first = first;
+    if let Some(sel) = selected.filter(|_| follow) {
+        if sel < first {
+            first = sel;
+        } else if sel >= first + room {
+            first = sel + 1 - room;
+        }
+    }
+    first.min(len.saturating_sub(room))
 }
 
 /// The cards of a column of `board`.
@@ -564,4 +586,25 @@ pub(crate) fn board_tab_pane(host: &str, project: &str) -> PaneRef {
 /// The project of a board tab's pane id; `None` for any other pane.
 pub(crate) fn board_tab_project(id: &str) -> Option<&str> {
     id.strip_prefix(BOARD_TAB_PREFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_shown;
+
+    /// The wheel scrolls a full column (not past its last card); a new
+    /// selection brings its card into view, an old one does not pull back.
+    #[test]
+    fn a_full_column_scrolls_and_follows_a_new_selection() {
+        // 10 cards, room for 4: the wheel's offset stops at the last page.
+        assert_eq!(first_shown(3, 10, 4, None, false), 3);
+        assert_eq!(first_shown(50, 10, 4, None, false), 6);
+        // Scrolled away from the selected card: it stays scrolled.
+        assert_eq!(first_shown(5, 10, 4, Some(0), false), 5);
+        // A new selection below or above the view scrolls to it.
+        assert_eq!(first_shown(0, 10, 4, Some(8), true), 5);
+        assert_eq!(first_shown(5, 10, 4, Some(2), true), 2);
+        // Fewer cards than room: nothing to scroll.
+        assert_eq!(first_shown(2, 3, 4, None, false), 0);
+    }
 }
