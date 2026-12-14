@@ -285,7 +285,7 @@ mod tests {
         let (store, dir) = Store::open_temp();
         let root = store
             .mutate(|m| {
-                m.register_root(&crate::new_id(), "t", "p", "/w", HarnessKind::Notagent, "", "", 4, false, 1)
+                m.register_root(&crate::new_id(), "t", "p", "/w", HarnessKind::Notagent, "", "", Some(4), false, 1)
             })
             .unwrap();
         let (worker, _) = store
@@ -460,7 +460,7 @@ mod tests {
     fn unchanged_mutations_do_not_touch_the_disk() {
         let (store, dir) = Store::open_temp();
         store
-            .mutate(|m| m.register_root(&crate::new_id(), "t", "p", "/w", HarnessKind::Notagent, "", "", 4, false, 1))
+            .mutate(|m| m.register_root(&crate::new_id(), "t", "p", "/w", HarnessKind::Notagent, "", "", Some(4), false, 1))
             .unwrap();
         let path = dir.path().join(STORE_FILE);
         let before = fs::read(&path).unwrap();
@@ -485,7 +485,7 @@ mod tests {
     fn operation_and_request_record_are_one_write() {
         let (store, _dir) = Store::open_temp();
         let root = store
-            .mutate(|m| m.register_root(&crate::new_id(), "t", "p", "/w", HarnessKind::Notagent, "", "", 4, false, 1))
+            .mutate(|m| m.register_root(&crate::new_id(), "t", "p", "/w", HarnessKind::Notagent, "", "", Some(4), false, 1))
             .unwrap();
         let (worker, _) = store
             .mutate({

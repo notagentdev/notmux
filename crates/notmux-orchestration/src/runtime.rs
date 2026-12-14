@@ -99,7 +99,7 @@ pub struct LaunchPlan {
 #[derive(Clone, Debug)]
 pub enum PlanKind {
     Root {
-        total_start_budget: u32,
+        total_start_budget: Option<u32>,
     },
     Worker {
         root_id: String,
@@ -279,7 +279,7 @@ impl Runtime {
         &self,
         caller: &Caller,
         harness: HarnessKind,
-        total_start_budget: u32,
+        total_start_budget: Option<u32>,
         host: &mut dyn Host,
     ) -> Result<AgentResponse, AgentError> {
         let terminal_id = caller.terminal_id.clone().ok_or_else(|| {
@@ -617,8 +617,8 @@ impl Runtime {
                         return Err(err(AgentErrorCode::CapacityExceeded, format!("{MAX_WORKERS_PER_INSTANCE} workers are already live in NotMux")));
                     }
                     let budget = m.run(&root.id)?.budget.clone().unwrap_or_default();
-                    if budget.consumed_starts >= budget.total_starts {
-                        return Err(err(AgentErrorCode::BudgetExhausted, "no worker starts left"));
+                    if budget.total_starts.is_some_and(|total| budget.consumed_starts >= total) {
+                        return Err(err(AgentErrorCode::BudgetExhausted, "no worker starts left (--budget)"));
                     }
                     Ok(())
                 })?;
@@ -737,7 +737,7 @@ impl Runtime {
     fn prepare_with(&self, plan: LaunchPlan, cancel: &std::sync::atomic::AtomicBool) -> Result<Prepared, AgentError> {
         type Parts<'p> = (AgentRole, Option<&'p str>, Option<&'p str>, Option<&'p str>, Option<u32>, &'p [String], &'p [String]);
         let (role, parent, task, task_id, budget, argv, agent_args): Parts<'_> = match &plan.kind {
-            PlanKind::Root { total_start_budget } => (AgentRole::Root, None, None, None, Some(*total_start_budget), &[], &[]),
+            PlanKind::Root { total_start_budget } => (AgentRole::Root, None, None, None, *total_start_budget, &[], &[]),
             PlanKind::Worker {
                 root_id,
                 task,
@@ -1403,7 +1403,7 @@ mod tests {
     fn register(f: &mut Fixture, budget: u32) -> RunRecord {
         match f
             .runtime
-            .handle(&root_caller(), AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: budget }, &mut f.host)
+            .handle(&root_caller(), AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: Some(budget) }, &mut f.host)
             .unwrap()
         {
             AgentResponse::Run(r) => r,
@@ -1645,7 +1645,7 @@ mod tests {
             request_id: new_id(),
             project_id: None,
             harness: HarnessKind::Codex,
-            total_start_budget: 3,
+            total_start_budget: Some(3),
             name: None,
             cwd: None,
             executable: None,
@@ -1680,7 +1680,7 @@ mod tests {
         host.projects.insert("p".into(), work.to_string_lossy().into_owned());
         host.terminals.insert("t".into(), "p".into());
         let caller = Caller { run_id: None, terminal_id: Some("t".into()) };
-        runtime.handle(&caller, AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: 2 }, &mut host).unwrap();
+        runtime.handle(&caller, AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: Some(2) }, &mut host).unwrap();
         runtime.handle(&caller, spawn_req("a", HarnessKind::Notagent), &mut host).unwrap();
         assert_eq!(runtime.placements().len(), 1);
         drop(runtime);
@@ -1707,7 +1707,7 @@ mod tests {
                     request_id: new_id(),
                     project_id: None,
                     harness: HarnessKind::Notagent,
-                    total_start_budget: 2,
+                    total_start_budget: Some(2),
                     name: None,
                     cwd: None,
                     executable: None,
@@ -1963,7 +1963,7 @@ mod tests {
             request_id: new_id(),
             project_id: None,
             harness: HarnessKind::Notagent,
-            total_start_budget: 2,
+            total_start_budget: Some(2),
             name: None,
             cwd: None,
             executable: None,

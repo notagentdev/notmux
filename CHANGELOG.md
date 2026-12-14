@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- An orchestrator has no limit of worker starts unless it is started with
+  `--budget N`. The default of 16 starts over its whole life (taken over from
+  notherdr) stopped long jobs although no worker was running any more.
+
 ### Fixed
 
 - A stopped worker's process is gone when the stop answers (SIGKILL after

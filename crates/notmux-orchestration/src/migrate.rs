@@ -101,9 +101,9 @@ fn run_from(v: &Value) -> Option<RunRecord> {
             (
                 RunRole::Root,
                 Some(RootBudget {
-                    total_starts: total,
+                    total_starts: Some(total),
                     consumed_starts: consumed,
-                    remaining_starts: total.saturating_sub(consumed),
+                    remaining_starts: Some(total.saturating_sub(consumed)),
                     live_workers: 0,
                     max_live_workers: MAX_WORKERS_PER_ROOT as u32,
                 }),

@@ -542,7 +542,7 @@ mod tests {
 
     fn root(m: &mut Model, project: &str, terminal: &str) -> Result<String, AgentError> {
         Ok(m
-            .register_root(&new_id(), terminal, project, "/work", HarnessKind::Claude, "", "", 16, false, T0)?
+            .register_root(&new_id(), terminal, project, "/work", HarnessKind::Claude, "", "", None, false, T0)?
             .id)
     }
 

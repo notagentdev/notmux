@@ -1134,7 +1134,7 @@ mod tests {
             terminal_id: Some("t".into()),
         };
         let AgentResponse::Run(root) = runtime
-            .handle(&by_term, AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: 2 }, &mut host)
+            .handle(&by_term, AgentRequest::Register { harness: HarnessKind::Notagent, total_start_budget: Some(2) }, &mut host)
             .map_err(|e| e.message)?
         else {
             return Err("register answered something else".into());

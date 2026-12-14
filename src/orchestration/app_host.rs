@@ -19,7 +19,7 @@ pub fn publish_to_terminal(terminals: &TerminalsRegistry, run: &RunRecord, task_
             Some(s) => s.as_str(),
             None => "unknown",
         };
-        (state.to_string(), run.budget.as_ref().map(|b| b.remaining_starts))
+        (state.to_string(), run.budget.as_ref().and_then(|b| b.remaining_starts))
     } else {
         (run.worker_state.as_str().to_string(), None)
     };

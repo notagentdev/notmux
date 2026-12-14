@@ -176,7 +176,7 @@ two seconds; its worktree can be handed out again right away.
 |---|---|---|
 | Live workers per root | 16 | store (`capacity_exceeded`) |
 | Live workers per session server | 32 | store |
-| Worker starts per root | `--budget` (default 16), consumed per attempt | store (`budget_exhausted`) |
+| Worker starts per root | no limit; only with `--budget N`: N starts, consumed per attempt | store (`budget_exhausted`) |
 | Assignments per worker | 1 running, up to 16 queued | store (`queue_full`) |
 | Task text | 64 KiB | refused, never truncated |
 | Result text | 256 KiB | refused, never truncated |

@@ -1920,7 +1920,7 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
             let budget = root.budget.clone().unwrap_or_default();
             let max = budget.max_live_workers.max(1);
             let filled = (budget.live_workers.min(max) * 8).div_ceil(max) as usize;
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(" ● ", Style::new().fg(p.green)),
                 Span::styled(root.name.clone(), Style::new().fg(p.text).add_modifier(Modifier::BOLD)),
                 Span::styled(
@@ -1929,8 +1929,12 @@ fn draw_board(app: &mut App, frame: &mut Frame, area: Rect, pane: &PaneRef, focu
                 ),
                 Span::styled("▰".repeat(filled), Style::new().fg(p.blue)),
                 Span::styled("▱".repeat(8 - filled.min(8)), Style::new().fg(p.surface1)),
-                Span::styled(format!("  {} starts left", budget.remaining_starts), Style::new().fg(p.subtext0)),
-            ])
+            ];
+            // Only a root started with `--budget` has a limit of starts.
+            if let Some(left) = budget.remaining_starts {
+                spans.push(Span::styled(format!("  {left} starts left"), Style::new().fg(p.subtext0)));
+            }
+            Line::from(spans)
         }
         (None, None) => Line::from(vec![
             Span::styled(" ○ ", Style::new().fg(p.overlay0)),

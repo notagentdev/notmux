@@ -22,8 +22,6 @@ use std::fmt;
 pub const MAX_WORKERS_PER_ROOT: usize = 16;
 /// Live workers across the whole session server.
 pub const MAX_WORKERS_PER_INSTANCE: usize = 32;
-/// Worker starts a root may spend when `--budget` is not given (notherdr's).
-pub const DEFAULT_START_BUDGET: u32 = 16;
 /// Assignments that may wait on one worker while another one runs.
 pub const MAX_QUEUED_ASSIGNMENTS_PER_WORKER: usize = 16;
 /// Messages a recipient may hold unacknowledged before senders are refused.
@@ -389,9 +387,12 @@ pub struct RunFiles {
 /// Budget and capacity of a root, reported on every root response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootBudget {
-    pub total_starts: u32,
+    /// None: the root starts workers without limit (no `--budget`).
+    #[serde(default)]
+    pub total_starts: Option<u32>,
     pub consumed_starts: u32,
-    pub remaining_starts: u32,
+    #[serde(default)]
+    pub remaining_starts: Option<u32>,
     pub live_workers: u32,
     pub max_live_workers: u32,
 }
@@ -679,7 +680,9 @@ pub enum AgentRequest {
     /// Bind the caller's terminal as a root. Idempotent for a live root.
     Register {
         harness: HarnessKind,
-        total_start_budget: u32,
+        /// Worker starts the root may spend; none: no limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_start_budget: Option<u32>,
     },
     /// Open a new orchestrator pane in a project and register it.
     Lead {
@@ -688,7 +691,9 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
         harness: HarnessKind,
-        total_start_budget: u32,
+        /// Worker starts the root may spend; none: no limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_start_budget: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -845,7 +850,7 @@ impl AgentRequest {
         match self {
             AgentRequest::Register {
                 total_start_budget, ..
-            } => validate_budget(*total_start_budget),
+            } => total_start_budget.map_or(Ok(()), validate_budget),
             AgentRequest::Lead {
                 request_id,
                 project_id,
@@ -858,7 +863,7 @@ impl AgentRequest {
                 if let Some(project_id) = project_id {
                     validate_non_empty("project_id", project_id)?;
                 }
-                validate_budget(*total_start_budget)?;
+                total_start_budget.map_or(Ok(()), validate_budget)?;
                 if let Some(name) = name {
                     validate_name(name)?;
                 }

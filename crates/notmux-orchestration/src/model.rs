@@ -268,7 +268,7 @@ impl Model {
             && let Some(budget) = root.budget.as_mut()
         {
             budget.live_workers = live;
-            budget.remaining_starts = budget.total_starts.saturating_sub(budget.consumed_starts);
+            budget.remaining_starts = budget.total_starts.map(|t| t.saturating_sub(budget.consumed_starts));
             budget.max_live_workers = MAX_WORKERS_PER_ROOT as u32;
         }
     }
@@ -309,11 +309,11 @@ impl Model {
         harness: HarnessKind,
         executable: &str,
         name: &str,
-        total_start_budget: u32,
+        total_start_budget: Option<u32>,
         managed: bool,
         now: i64,
     ) -> Result<RunRecord, AgentError> {
-        validate_budget(total_start_budget)?;
+        total_start_budget.map_or(Ok(()), validate_budget)?;
         if !terminal_id.is_empty()
             && let Some(existing) = self
                 .runs
@@ -404,13 +404,12 @@ impl Model {
         }
         let root = self.require_active_root(root_id)?.clone();
         let budget = root.budget.clone().unwrap_or_default();
-        if budget.consumed_starts >= budget.total_starts {
+        if let Some(total) = budget.total_starts
+            && budget.consumed_starts >= total
+        {
             return Err(err(
                 AgentErrorCode::BudgetExhausted,
-                format!(
-                    "all {} worker starts of this root are used",
-                    budget.total_starts
-                ),
+                format!("all {total} worker starts of this root (--budget) are used"),
             ));
         }
         if self.live_workers_of(root_id) >= MAX_WORKERS_PER_ROOT {
@@ -1490,7 +1489,7 @@ mod tests {
     }
 
     fn root(m: &mut Model, budget: u32) -> String {
-        m.register_root(&super::super::new_id(), "term-root", "proj", "/work", HarnessKind::Notagent, "", "", budget, false, T0)
+        m.register_root(&super::super::new_id(), "term-root", "proj", "/work", HarnessKind::Notagent, "", "", Some(budget), false, T0)
             .unwrap()
             .id
     }
@@ -1512,7 +1511,7 @@ mod tests {
         let (w, _) = started_worker(&mut m, &r1, "a");
         let term = m.run(&w).unwrap().terminal_id.clone();
         let e = m
-            .register_root(&super::super::new_id(), &term, "proj", "/", HarnessKind::Claude, "", "", 1, false, T0)
+            .register_root(&super::super::new_id(), &term, "proj", "/", HarnessKind::Claude, "", "", Some(1), false, T0)
             .unwrap_err();
         assert_eq!(e.code, AgentErrorCode::RootOnly);
         // registered, accepted, queued, started, assignment started
@@ -1585,7 +1584,7 @@ mod tests {
         let mut m = Model::default();
         let r1 = root(&mut m, budget);
         let r2 = m
-            .register_root(&super::super::new_id(), "term-2", "p", "/", HarnessKind::Codex, "", "", budget, false, T0)
+            .register_root(&super::super::new_id(), "term-2", "p", "/", HarnessKind::Codex, "", "", Some(budget), false, T0)
             .unwrap()
             .id;
         for i in 0..MAX_WORKERS_PER_ROOT {
@@ -1593,7 +1592,7 @@ mod tests {
             started_worker(&mut m, &r2, &format!("b{i}"));
         }
         let r3 = m
-            .register_root(&super::super::new_id(), "term-3", "p", "/", HarnessKind::Codex, "", "", budget, false, T0)
+            .register_root(&super::super::new_id(), "term-3", "p", "/", HarnessKind::Codex, "", "", Some(budget), false, T0)
             .unwrap()
             .id;
         let e = m
@@ -1692,7 +1691,7 @@ mod tests {
         let r = root(&mut m, 4);
         let (a, _) = started_worker(&mut m, &r, "a");
         let r2 = m
-            .register_root(&super::super::new_id(), "term-2", "p", "/", HarnessKind::Codex, "", "", 2, false, T0)
+            .register_root(&super::super::new_id(), "term-2", "p", "/", HarnessKind::Codex, "", "", Some(2), false, T0)
             .unwrap()
             .id;
         let (b, _) = {
@@ -1800,6 +1799,25 @@ mod tests {
         assert_eq!(t.run.exit.unwrap().code, Some(0));
     }
 
+    /// Without `--budget` a root has no limit of starts: worker after
+    /// worker starts as long as the live ones stay within capacity.
+    #[test]
+    fn a_root_without_budget_starts_workers_without_limit() -> Result<(), AgentError> {
+        let mut m = Model::default();
+        let r = m
+            .register_root(&super::super::new_id(), "term-free", "proj", "/", HarnessKind::Claude, "", "", None, false, T0)?
+            .id;
+        for _ in 0..3 * MAX_WORKERS_PER_ROOT {
+            let (w, _) =
+                m.accept_worker(&r, &super::super::new_id(), WorkerIds::fresh(), "w", "t", spec(HarnessKind::Claude), T0)?;
+            m.mark_exited(&w.id, ProcessExit { code: Some(0), signal: None }, T0)?;
+        }
+        let budget = m.run(&r)?.budget.clone().unwrap_or_default();
+        assert_eq!(budget.total_starts, None);
+        assert_eq!(budget.remaining_starts, None);
+        Ok(())
+    }
+
     #[test]
     fn launch_failure_keeps_budget_and_frees_capacity() {
         let mut m = Model::default();
@@ -1821,7 +1839,7 @@ mod tests {
     fn root_exit_interrupts_group_and_restart_interrupts_everything() {
         let mut m = Model::default();
         let r = m
-            .register_root(&super::super::new_id(), "t", "p", "/", HarnessKind::Notagent, "", "lead", 4, true, T0)
+            .register_root(&super::super::new_id(), "t", "p", "/", HarnessKind::Notagent, "", "lead", Some(4), true, T0)
             .unwrap()
             .id;
         m.mark_started(&r, "t", "slot", T0).unwrap();

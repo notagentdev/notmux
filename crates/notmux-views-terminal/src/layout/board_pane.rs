@@ -1208,7 +1208,9 @@ impl BoardPane {
                                     ),
                             ),
                     )
-                    .child(format!("{} starts left", budget.remaining_starts))
+                    // Only a root started with `--budget` has a limit of
+                    // starts.
+                    .when_some(budget.remaining_starts, |d, left| d.child(format!("{left} starts left")))
                     .into_any_element()
             }
             None => div()

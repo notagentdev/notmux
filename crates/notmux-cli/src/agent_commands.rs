@@ -502,12 +502,14 @@ fn build_ticket(args: &Args) -> Result<BoardRequest, CliError> {
     Ok(request)
 }
 
-/// `--budget`, else notherdr's default; a value that does not fit is an
-/// error, never silently cut.
-fn budget_arg(args: &Args) -> Result<u32, CliError> {
+/// `--budget`; without it the root starts workers without limit. A value
+/// that does not fit is an error, never silently cut.
+fn budget_arg(args: &Args) -> Result<Option<u32>, CliError> {
     match args.u64_flag("budget")? {
-        None => Ok(DEFAULT_START_BUDGET),
-        Some(n) => u32::try_from(n).map_err(|_| CliError::Usage(format!("--budget {n} is too large"))),
+        None => Ok(None),
+        Some(n) => u32::try_from(n)
+            .map(Some)
+            .map_err(|_| CliError::Usage(format!("--budget {n} is too large"))),
     }
 }
 
