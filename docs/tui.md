@@ -154,7 +154,9 @@ clears the selection or search, then leaves; `q` leaves. Output stays live.
 the project's planned tickets and its orchestrated assignments in six
 columns (Planned, Queued, Running, Done, Failed, Cancelled); a narrow pane
 shows one column at a time. The finished columns show the newest ten cards.
-In a focused board:
+The mouse wheel scrolls the column under the pointer, a card at a time; the
+selection stays. Selecting a card scrolls its column to it. In a focused
+board:
 
 | Key | Card | Effect |
 |---|---|---|

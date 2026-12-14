@@ -142,7 +142,8 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Codex status & usage** - OpenAI Codex status monitoring with OAuth token refresh
 - Both integrations are opt-in via settings toggles
 - **Agent orchestration** - `notmux orchestrate lead --harness notagent|notagent-lite|claude|codex` opens an orchestrator pane that directs up to 16 live worker panes; workers never spawn workers, agents start unattended with per-folder trust, and every task, result and message goes through `notmux orchestrate`. `spawn --target <pane> [--zone stack|left|right|up|down]` stacks a worker onto a pane as a tab or places it beside one. See [docs/agent-orchestration.md](docs/agent-orchestration.md)
-- **Kanban board** - Every project has a board of its assignments (Planned, Queued, Running, Done, Failed, Cancelled); the user and the root plan tickets, and the board opens as a pane in the app and in `notmux tui` (`notmux orchestrate board`, `notmux pane board`)
+- **Kanban board** - Every project has a board of its assignments (Planned, Queued, Running, Done, Failed, Cancelled); the user and the root plan tickets. In the app **Open Board** (title bar, command palette) shows it over the middle; `notmux tui` opens it as a pane (`prefix+shift+b`), as does `notmux pane board`; `notmux orchestrate board` prints it. Full columns scroll (mouse wheel)
+- **Safe stops and retries** - A stop answers only once the worker's process is gone (SIGKILL after two seconds), so its worktree can be handed out right away; `notmux orchestrate ticket add` retries a lost answer with the same ticket id and never plans a ticket twice
 - **Agent automation** - `notmux agent list|read|prompt|wait|report|start` drives a recognized agent in a pane from scripts or another agent; it runs in the session server. See [docs/agent-automation.md](docs/agent-automation.md)
 
 ### Command-Line Interface
@@ -228,7 +229,8 @@ workspaces of tabs of split panes; detaching leaves every terminal running.
 - **Settings dialog** - Theme, indicators, sound, toasts and the agent integrations (hooks for Claude Code, Codex, OpenCode, Pi, Cursor, Kimi and more: installed, outdated, missing; installed with Enter)
 - **herdr's keymap** - Prefix key, navigate, resize and copy modes, a go-to picker, rename dialogs, pane swap and border dragging, context menus and popups
 - **Agent attention** - The pane's frame flashes when an agent finishes or needs input (`flash_panes`, on by default); toasts, terminal or system notifications and sounds for background agents
-- **Kitty graphics**, a git panel, board panes, custom commands and plugins
+- **Board panes** - The project's kanban board; the mouse wheel scrolls a full column, selecting a card scrolls to it
+- **Kitty graphics**, a git panel, custom commands and plugins
 - **Config** - `tui.toml` with herdr's options; the focused pane's frame is optional (`show_focused_border`, off by default)
 
 ```bash
