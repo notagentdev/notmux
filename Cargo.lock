@@ -5237,7 +5237,7 @@ dependencies = [
 
 [[package]]
 name = "notmux"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -5320,7 +5320,7 @@ dependencies = [
 
 [[package]]
 name = "notmux-cli"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "axum",
