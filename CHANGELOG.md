@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-14
+
 ### Changed
 
 - An orchestrator has no limit of worker starts unless it is started with
@@ -22,6 +24,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   full column were out of reach before.
 - The app's board no longer stays at "Loading the board…" when it opens
   while the window draws (first start).
+- The Add button of the TUI's Add Project dialog adds the path again, as the
+  app's does; with a folder selected in the list it opened that folder, one
+  level deeper with every click.
 
 ## [0.4.2] - 2026-12-08
 

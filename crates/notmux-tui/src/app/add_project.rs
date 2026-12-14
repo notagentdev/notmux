@@ -407,13 +407,8 @@ impl App {
                     dialog.last_click = Some((index, now));
                 }
             }
-            Some(Hit::AddProjectAdd) => {
-                if dialog.selected.is_some() {
-                    dialog.open_selected();
-                } else {
-                    return self.add_project_confirmed(dialog);
-                }
-            }
+            // As the app's Add: always the path in the path field.
+            Some(Hit::AddProjectAdd) => return self.add_project_confirmed(dialog),
             Some(Hit::AddProjectPanel) => {}
             _ => {
                 self.mode = Mode::Terminal;

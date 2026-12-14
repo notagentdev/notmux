@@ -1763,7 +1763,8 @@ fn draw_add_project(app: &mut App, frame: &mut Frame, dialog: &crate::app::add_p
         let w = (text.chars().count() as u16).min(rect.width);
         put(buf, rect.x + (rect.width - w) / 2, rect.y, w, text, style);
     };
-    button(buf, add, if dialog.selected.is_some() { " ↵ open " } else { " ↵ add " }, accent);
+    // A click always adds the path; ↵ adds only without a selected folder.
+    button(buf, add, if dialog.selected.is_some() { " add " } else { " ↵ add " }, accent);
     button(buf, close, " esc close ", Style::new().fg(p.text).bg(p.surface0).add_modifier(Modifier::BOLD));
     app.view.hits.push((add, Hit::AddProjectAdd));
     app.view.hits.push((close, Hit::AddProjectClose));
