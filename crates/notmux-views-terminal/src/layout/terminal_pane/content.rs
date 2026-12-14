@@ -154,7 +154,7 @@ impl TerminalContent {
         if let Some(ref terminal) = self.terminal {
             let (cell_width, cell_height) = terminal.cell_dimensions();
 
-            if terminal.is_mouse_mode() {
+            if terminal.is_mouse_mode() && !self.is_selecting {
                 self.scroll_accumulator += delta;
                 let lines = (self.scroll_accumulator / cell_height) as i32;
                 if lines != 0 {
@@ -168,10 +168,10 @@ impl TerminalContent {
                 let lines = (self.scroll_accumulator / cell_height) as i32;
                 if lines != 0 {
                     self.scroll_accumulator -= lines as f32 * cell_height;
-                    if lines > 0 {
-                        terminal.scroll_up(lines);
-                    } else {
-                        terminal.scroll_down(-lines);
+                    terminal.scroll(lines);
+                    if self.is_selecting && let Some((col, row, side)) = self.pixel_to_cell(position) {
+                        self.selection_drag_position = Some(position);
+                        terminal.update_selection(col, row, side);
                     }
                 }
             }
@@ -196,7 +196,7 @@ impl TerminalContent {
     }
 
     const TERMINAL_PADDING: f32 = 4.0;
-    const SELECTION_AUTOSCROLL_INTERVAL_MS: u64 = 16;
+    const SELECTION_AUTOSCROLL_INTERVAL_MS: u64 = 60;
     const SELECTION_AUTOSCROLL_MAX_LINES: i32 = 3;
 
     fn cell_from_position(
@@ -232,12 +232,12 @@ impl TerminalContent {
         bottom: f32,
         cell_height: f32,
     ) -> Option<i32> {
-        let lines = if y < top {
-            let delta = (top - y).powf(1.1);
-            (delta / cell_height).ceil() as i32
-        } else if y > bottom {
-            let delta = -((y - bottom).powf(1.1));
-            (delta / cell_height).floor() as i32
+        // Start inside the pane so the window edge needn't be crossed.
+        let edge = (cell_height * 0.5).min((bottom - top) * 0.5);
+        let lines = if y <= top + edge {
+            ((top - y).max(0.0).powf(1.1) / cell_height).ceil().max(1.0) as i32
+        } else if y >= bottom - edge {
+            -((y - bottom).max(0.0).powf(1.1) / cell_height).ceil().max(1.0) as i32
         } else {
             return None;
         };
@@ -277,12 +277,15 @@ impl TerminalContent {
         let (_, cell_height) = terminal.cell_dimensions();
         let top = f32::from(bounds.origin.y) + Self::TERMINAL_PADDING;
         let bottom = f32::from(bounds.origin.y + bounds.size.height) - Self::TERMINAL_PADDING;
-        Self::autoscroll_delta_for_y(f32::from(position.y), top, bottom, cell_height)
+        let delta = Self::autoscroll_delta_for_y(f32::from(position.y), top, bottom, cell_height)?;
+        let (total, visible, offset) = terminal.scroll_info();
+        let delta = delta.clamp(-offset, (total - visible) as i32 - offset);
+        (delta != 0).then_some(delta)
     }
 
     fn clear_selection_drag_state(&mut self) {
         self.selection_drag_position = None;
-        self.selection_autoscroll_active = false;
+        // Only the timer clears its active flag, even across a quick re-click.
     }
 
     fn start_selection_autoscroll_loop(&mut self, cx: &mut Context<Self>) {
@@ -299,7 +302,10 @@ impl TerminalContent {
                 .await;
 
                 let keep_running = this
-                    .update(cx, |this, cx| this.selection_autoscroll_tick(cx))
+                    .update(cx, |this, cx| {
+                        this.selection_autoscroll_active = this.selection_autoscroll_tick(cx);
+                        this.selection_autoscroll_active
+                    })
                     .unwrap_or(false);
                 if !keep_running {
                     break;
@@ -316,7 +322,6 @@ impl TerminalContent {
         }
 
         let Some(position) = self.selection_drag_position else {
-            self.selection_autoscroll_active = false;
             return false;
         };
 
@@ -325,13 +330,7 @@ impl TerminalContent {
             return false;
         };
 
-        if terminal.is_alt_screen() || terminal.is_mouse_mode() {
-            self.clear_selection_drag_state();
-            return false;
-        }
-
         let Some(delta) = self.selection_autoscroll_delta(position) else {
-            self.selection_autoscroll_active = false;
             return false;
         };
 
@@ -405,7 +404,7 @@ impl TerminalContent {
                 return;
             }
 
-            if terminal.is_mouse_mode() {
+            if terminal.is_mouse_mode() && !event.modifiers.shift {
                 let mods = Self::mouse_modifier_bits(&event.modifiers);
                 let button: u8 = 0; // left
                 terminal.send_mouse_button(button, true, col, row as usize, mods);
@@ -452,7 +451,7 @@ impl TerminalContent {
                 _ => {
                     terminal.start_selection(col, row, side);
                     self.is_selecting = true;
-                    self.selection_drag_position = Some(event.position);
+                    self.selection_drag_position = None;
                 }
             }
             cx.notify();
@@ -598,7 +597,7 @@ impl TerminalContent {
         window.on_mouse_event({
             let entity = entity.clone();
             move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble {
+                if phase != DispatchPhase::Capture {
                     return;
                 }
                 if let Some(entity) = entity.upgrade() {
@@ -612,7 +611,7 @@ impl TerminalContent {
         });
 
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble {
+            if phase != DispatchPhase::Capture {
                 return;
             }
             if let Some(entity) = entity.upgrade() {
@@ -742,7 +741,7 @@ impl Render for TerminalContent {
                 }),
             )
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
-                if event.modifiers.shift {
+                if event.modifiers.shift && !this.is_selecting {
                     return;
                 }
                 let delta = event.delta.pixel_delta(px(17.0));
@@ -844,6 +843,13 @@ mod tests {
             TerminalContent::autoscroll_delta_for_y(50.0, 10.0, 100.0, 16.0),
             None
         );
+    }
+
+    #[test]
+    fn autoscroll_starts_inside_the_visible_edges() {
+        for (y, expected) in [(10.0, 1), (16.0, 1), (94.0, -1), (100.0, -1)] {
+            assert_eq!(TerminalContent::autoscroll_delta_for_y(y, 10.0, 100.0, 16.0), Some(expected));
+        }
     }
 
     #[test]

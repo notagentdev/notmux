@@ -69,6 +69,7 @@ For maintainers: see [Desktop releases](docs/releasing.md).
 - **Cursor blink** - Toggleable cursor blinking
 - **Bell notification** - Visual indicator when a terminal rings the bell
 - **Per-terminal shell selection** - Choose a different shell for each terminal
+- **Select beyond the visible screen** - In the desktop app and TUI, drag to the top or bottom edge of a terminal and hold to scroll through its history. You can also use the wheel while selecting. If a program captures the mouse, hold Shift when starting the selection.
 - **Context menu** - Right-click for copy, paste, select all, and link actions; "Send Right-Clicks to Pane" hands right clicks to programs with mouse support instead (with a modifier held the menu still opens), shared with `notmux tui`
 
 ### Session Persistence

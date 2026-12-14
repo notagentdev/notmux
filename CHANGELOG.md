@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-14
+
+### Fixed
+
+- Terminal selections in the desktop app and TUI now extend through scrollback
+  when dragging to an edge or using the mouse wheel.
+- File operations reject copying or moving a directory into itself. Moves only
+  fall back to copying across filesystems.
+- Adding a path to `.gitignore` preserves existing rules and skips duplicates.
+
+### Changed
+
+- Path autocomplete runs in the background after a 100 ms pause in typing.
+- Fuzzy search reuses buffers and reads less file data.
+
 ## [0.4.3] - 2026-12-14
 
 ### Changed

@@ -29,6 +29,7 @@ pub struct PathAutoCompleteState {
     suggestions_scroll: ScrollHandle,
     /// When true, suppress the next InputChangedEvent from triggering suggestions
     suppress_suggestions: bool,
+    suggestion_task: Option<Task<()>>,
 }
 
 impl PathAutoCompleteState {
@@ -55,6 +56,7 @@ impl PathAutoCompleteState {
             focus_handle,
             suggestions_scroll: ScrollHandle::new(),
             suppress_suggestions: false,
+            suggestion_task: None,
         }
     }
 
@@ -165,23 +167,29 @@ impl PathAutoCompleteState {
     fn update_suggestions(&mut self, cx: &mut Context<Self>) {
         let current_value = self.input.read(cx).value().to_string();
 
-        // Don't show suggestions for empty input
+        self.hide_suggestions(cx);
         if current_value.is_empty() {
-            self.suggestions.clear();
-            self.show_suggestions = false;
-            self.selected_index = 0;
-            cx.notify();
             return;
         }
 
+        self.suggestion_task = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(std::time::Duration::from_millis(100)).await;
+            let suggestions = smol::unblock(move || Self::scan_suggestions(current_value)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.suggestion_task = None;
+                this.show_suggestions = !suggestions.is_empty();
+                this.suggestions = suggestions;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn scan_suggestions(current_value: String) -> Vec<PathSuggestion> {
         let (dir_path, prefix) = Self::parse_path_for_completion(&current_value);
         // Normalize once instead of per entry.
         let prefix_lower = prefix.to_lowercase();
 
-        // Hard cap on collected matches: this scan runs synchronously in the
-        // UI context on every keystroke, so huge directories must not freeze
-        // the interface. 200 candidates are plenty for a 10-item dropdown
-        // (sorted below, so early entries still surface directories first).
+        // Bound the sort for the 10-item dropdown.
         const MAX_CANDIDATES: usize = 200;
 
         let mut new_suggestions = Vec::new();
@@ -260,10 +268,7 @@ impl PathAutoCompleteState {
             );
         }
 
-        self.suggestions = new_suggestions;
-        self.show_suggestions = !self.suggestions.is_empty();
-        self.selected_index = 0;
-        cx.notify();
+        new_suggestions
     }
 
     fn complete_selected(&mut self, cx: &mut Context<Self>) {
@@ -347,6 +352,8 @@ impl PathAutoCompleteState {
     }
 
     fn hide_suggestions(&mut self, cx: &mut Context<Self>) {
+        // Dropping the GPUI task prevents an older scan from reopening the dropdown.
+        self.suggestion_task = None;
         self.show_suggestions = false;
         self.suggestions.clear();
         self.selected_index = 0;
@@ -369,7 +376,7 @@ impl PathAutoCompleteState {
         self.select_next(cx);
         return true;
     }
-            "escape" if self.show_suggestions => {
+            "escape" if self.show_suggestions || self.suggestion_task.is_some() => {
         self.hide_suggestions(cx);
         return true;
     }
@@ -381,6 +388,26 @@ impl PathAutoCompleteState {
         }
 
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PathAutoCompleteState;
+    use gpui::AppContext;
+
+    #[gpui::test]
+    fn quiet_selection_cancels_pending_suggestions(cx: &mut gpui::TestAppContext) {
+        let state = cx.new(PathAutoCompleteState::new);
+        state.update(cx, |state, cx| state.set_value("/old", cx));
+        state.update(cx, |state, cx| {
+            assert!(state.suggestion_task.is_some());
+            state.set_value_quiet("/selected", cx);
+        });
+        state.update(cx, |state, _| {
+            assert!(state.suggestion_task.is_none());
+            assert!(!state.has_suggestions());
+        });
     }
 }
 

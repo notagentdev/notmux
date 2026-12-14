@@ -779,16 +779,7 @@ impl RootView {
         };
         let gitignore = std::path::Path::new(&project.path).join(".gitignore");
 
-        let existing = std::fs::read_to_string(&gitignore).unwrap_or_default();
-        let has_trailing_newline = existing.ends_with('\n') || existing.is_empty();
-        let mut content = existing;
-        if !has_trailing_newline {
-            content.push('\n');
-        }
-        content.push_str(file_path);
-        content.push('\n');
-
-        if let Err(e) = std::fs::write(&gitignore, content) {
+        if let Err(e) = notmux_files::fs_ops::append_to_gitignore(&gitignore, file_path) {
             crate::views::panels::toast::ToastManager::error(
                 format!("Failed to update .gitignore: {}", e),
                 cx,

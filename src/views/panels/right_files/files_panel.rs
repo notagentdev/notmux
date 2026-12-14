@@ -324,7 +324,7 @@ impl FilesPanel {
                 let gitignore = self.project_path.join(".gitignore");
                 let explorer = self.explorer.clone();
                 cx.spawn(async move |_this, cx| {
-                    let result = smol::unblock(move || append_to_gitignore(&gitignore, &rel)).await;
+                    let result = smol::unblock(move || fs_ops::append_to_gitignore(&gitignore, &rel)).await;
                     cx.update(|cx| {
                         if let Err(msg) = result {
                             log::warn!("explorer add-to-gitignore failed: {msg}");
@@ -352,22 +352,6 @@ impl FilesPanel {
             });
         }
     }
-}
-
-/// Append `rel` as a line to the project `.gitignore` (creating the file if
-/// needed), unless an identical line is already present.
-fn append_to_gitignore(gitignore: &std::path::Path, rel: &str) -> Result<(), String> {
-    let existing = std::fs::read_to_string(gitignore).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == rel) {
-        return Ok(());
-    }
-    let mut content = existing;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
-    }
-    content.push_str(rel);
-    content.push('\n');
-    std::fs::write(gitignore, content).map_err(|e| e.to_string())
 }
 
 impl Render for FilesPanel {

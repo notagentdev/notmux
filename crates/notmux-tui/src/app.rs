@@ -16,7 +16,7 @@ use crate::{config, keys, ui};
 use anyhow::Result;
 use notmux_terminal::resources::ResourceUsage;
 use notmux_terminal::pty_server::client::local_command;
-use notmux_terminal::pty_server::protocol::CellSide;
+use notmux_terminal::pty_server::protocol::{CellSide, TerminalOp};
 use notmux_terminal::pty_server::{
     ClientEvent, ServerClient, ShownTerminal, SpawnSpec, SshLink, TermSize, TerminalInfo,
 };
@@ -485,6 +485,22 @@ fn matches_query(entry: &Entry, haystack: &[String], query: &str) -> bool {
             .is_some_and(|k| k.to_lowercase().contains(&query))
 }
 
+struct SelectionDrag {
+    pane: PaneRef,
+    pointer: Option<Position>,
+    last_scroll: Instant,
+}
+
+fn selection_scroll_delta(content: Rect, y: u16) -> i32 {
+    if y <= content.y {
+        1
+    } else if y >= content.bottom().saturating_sub(1) {
+        -1
+    } else {
+        0
+    }
+}
+
 pub struct App {
     pub(crate) machines: Vec<Machine>,
     /// Machines whose connection is gone.
@@ -540,7 +556,7 @@ pub struct App {
     /// The pane a mouse press went to (for drags and releases).
     mouse_target: Option<PaneRef>,
     /// A text selection being made with the mouse.
-    selecting: Option<PaneRef>,
+    selecting: Option<SelectionDrag>,
     /// The server's last agent state per terminal (the server decides it,
     /// `done` included: a finished turn until a client says it was seen).
     raw_status: HashMap<PaneRef, AgentStatus>,
@@ -1920,6 +1936,13 @@ impl App {
                     }
                 }
             }
+            if let Some(drag) = &mut self.selecting
+                && drag.pointer.is_some()
+                && drag.last_scroll.elapsed() >= Duration::from_millis(60)
+            {
+                drag.last_scroll = Instant::now();
+                self.extend_selection(None);
+            }
             // SIGTERM / SIGHUP / SIGINT (a kill, the window closed) or a tty
             // that hung up without a signal: leave like a detach, so the
             // terminal is restored and the layout saved.
@@ -2647,6 +2670,7 @@ impl App {
             Event::Paste(text) if self.git_paste(&text) => {}
             Event::Paste(text) => self.paste(&text),
             Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::FocusLost => self.finish_selection(false),
             _ => {}
         }
         if input
@@ -4342,6 +4366,29 @@ impl App {
 
     fn mouse_event(&mut self, mouse: MouseEvent) {
         let at = Position::new(mouse.column, mouse.row);
+        // Keep the drag on its original pane even across panel boundaries.
+        if let Some(drag) = &mut self.selecting {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    drag.pointer = Some(at);
+                    self.extend_selection(Some(0));
+                    return;
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    drag.pointer = Some(at);
+                    drag.last_scroll = Instant::now();
+                    let lines = i32::from(self.config.ui.mouse_scroll_lines);
+                    self.extend_selection(Some(if mouse.kind == MouseEventKind::ScrollUp { lines } else { -lines }));
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.finish_selection(self.config.ui.copy_on_select);
+                    return;
+                }
+                MouseEventKind::Moved | MouseEventKind::Down(_) => self.finish_selection(false),
+                _ => return,
+            }
+        }
         // Overlays take the mouse first.
         if let Mode::Settings(settings) = &self.mode {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -4435,8 +4482,6 @@ impl App {
                     self.layout_changed();
                 } else if let Some(pane) = self.mouse_target.clone() {
                     self.forward_mouse(&pane, at, None, true);
-                } else if let Some(pane) = self.selecting.clone() {
-                    self.extend_selection(&pane, at);
                 }
             }
             MouseEventKind::Up(_) if self.tab_drag.is_some() => {
@@ -4486,18 +4531,6 @@ impl App {
                 }
                 if let Some(pane) = self.mouse_target.take() {
                     self.forward_mouse(&pane, at, Some((button, false)), false);
-                }
-                if let Some(pane) = self.selecting.take()
-                    && let Some(p) = self.panes.get(&pane)
-                {
-                    let text = p.term.get_selected_text().filter(|t| !t.is_empty());
-                    p.term.end_selection();
-                    // ui.copy_on_select; otherwise the selection stays for
-                    // copy mode's `y`.
-                    if let Some(text) = text.filter(|_| self.config.ui.copy_on_select) {
-                        p.term.clear_selection();
-                        self.copy_to_clipboard(&text);
-                    }
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -4649,24 +4682,47 @@ impl App {
             let (col, row) = (usize::from(at.x - content.x), at.y - content.y);
             p.term.clear_selection();
             p.term.start_selection(col, i32::from(row), CellSide::Left);
-            self.selecting = Some(pane);
+            self.selecting = Some(SelectionDrag { pane, pointer: None, last_scroll: Instant::now() });
         }
     }
 
-    fn extend_selection(&mut self, pane: &PaneRef, at: Position) {
-        let Some((_, _, content)) = self.view.panes.iter().find(|(p, _, _)| p == pane).cloned() else {
-            return;
+    fn finish_selection(&mut self, copy: bool) {
+        if let Some(drag) = self.selecting.take()
+            && let Some(p) = self.panes.get(&drag.pane)
+        {
+            p.term.end_selection();
+            if copy && let Some(text) = p.term.get_selected_text().filter(|t| !t.is_empty()) {
+                p.term.clear_selection();
+                self.copy_to_clipboard(&text);
+            }
+        }
+    }
+
+    // None is a timer tick; pointer moves and wheel events supply a delta.
+    fn extend_selection(&self, delta: Option<i32>) {
+        let Some(SelectionDrag { pane, pointer: Some(at), .. }) = &self.selecting else { return };
+        let Some((_, _, content)) = self.view.panes.iter().find(|(p, _, _)| p == pane) else { return };
+        let Some(p) = self.panes.get(pane) else { return };
+        if content.is_empty() { return; }
+        let lines = delta.unwrap_or_else(|| selection_scroll_delta(*content, at.y));
+        let (total, visible, offset) = p.term.scroll_info();
+        let target = if lines == 0 || p.term.is_alt_screen() {
+            offset
+        } else {
+            offset.saturating_add(lines).clamp(0, (total - visible) as i32)
         };
-        let Some(p) = self.panes.get(pane) else {
+        if target != offset {
+            p.term.scroll_to(target as usize);
+        } else if delta.is_none() {
             return;
-        };
-        let x = at.x.clamp(content.x, content.right().saturating_sub(1));
-        let y = at.y.clamp(content.y, content.bottom().saturating_sub(1));
-        p.term.update_selection(
-            usize::from(x - content.x),
-            i32::from(y - content.y),
-            CellSide::Right,
-        );
+        }
+        // The server hasn't sent the scrolled frame yet. Use the target
+        // offset, not the old frame, to address the selection's buffer row.
+        p.term.op(TerminalOp::SelectUpdate {
+            col: at.x.saturating_sub(content.x).min(content.width - 1),
+            row: i32::from(at.y.saturating_sub(content.y).min(content.height - 1)) - target,
+            side: CellSide::Right,
+        });
     }
 
     /// Send a press, release or drag to a program that asked for the mouse.
@@ -4908,6 +4964,14 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_scrolls_at_and_beyond_pane_edges() {
+        let content = Rect::new(5, 10, 40, 8);
+        for (y, expected) in [(0, 1), (10, 1), (11, 0), (16, 0), (17, -1), (25, -1)] {
+            assert_eq!(selection_scroll_delta(content, y), expected);
+        }
+    }
 
     #[test]
     fn agent_list_answers_give_the_named_agents() {

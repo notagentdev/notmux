@@ -167,17 +167,8 @@ fn build_walker(project_path: &Path, config: &ContentSearchConfig) -> ignore::Wa
     walk_builder.build()
 }
 
-/// Add context lines to matches by reading the file content.
-fn add_context_lines(matches: &mut [ContentMatch], file_path: &Path, context_lines: usize) {
-    if context_lines == 0 || matches.is_empty() {
-        return;
-    }
-
-    let content = match std::fs::read_to_string(file_path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
+/// Add context lines from the same content used for matching when available.
+fn add_context_lines(matches: &mut [ContentMatch], content: &str, context_lines: usize) {
     let all_lines: Vec<&str> = content.lines().collect();
 
     for m in matches.iter_mut() {
@@ -316,8 +307,8 @@ fn search_content_grep(
         if !file_matches.is_empty() {
             total_matches += file_matches.len();
 
-            if config.context_lines > 0 {
-                add_context_lines(&mut file_matches, path, config.context_lines);
+            if config.context_lines > 0 && let Ok(content) = std::fs::read_to_string(path) {
+                add_context_lines(&mut file_matches, &content, config.context_lines);
             }
 
             let relative_path = path
@@ -346,6 +337,16 @@ fn search_content_fuzzy(
     use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 
     let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+    let mut needle_buf = Vec::new();
+    let needle = Utf32Str::new(query, &mut needle_buf);
+    let mut haystack_buf = Vec::new();
+    let mut indices = Vec::new();
+    let mut char_to_byte = Vec::new();
+    let min_score: u16 = match query.chars().count() {
+        0..=2 => 80,
+        3..=4 => 50,
+        _ => 30,
+    };
     let mut total_matches: usize = 0;
 
     for entry in build_walker(project_path, config).flatten() {
@@ -369,15 +370,6 @@ fn search_content_fuzzy(
 
         let mut scored_matches: Vec<(u16, ContentMatch)> = Vec::new();
 
-        // Minimum score threshold — scale with query length.
-        // Short queries need higher threshold to avoid noise.
-        let query_len = query.chars().count();
-        let min_score: u16 = match query_len {
-            0..=2 => 80,
-            3..=4 => 50,
-            _ => 30,
-        };
-
         for (line_idx, line) in content.lines().enumerate() {
             if cancelled.load(Ordering::Relaxed) {
                 return;
@@ -386,19 +378,16 @@ fn search_content_fuzzy(
                 break;
             }
 
-            let mut haystack_buf = Vec::new();
+            haystack_buf.clear();
             let haystack = Utf32Str::new(line, &mut haystack_buf);
-
-            let mut needle_buf2 = Vec::new();
-            let needle = Utf32Str::new(query, &mut needle_buf2);
-
-            let mut indices: Vec<u32> = Vec::new();
+            indices.clear();
             if let Some(score) = matcher.fuzzy_indices(haystack, needle, &mut indices) {
                 if score < min_score {
                     continue;
                 }
 
-                let char_to_byte: Vec<(usize, char)> = line.char_indices().collect();
+                char_to_byte.clear();
+                char_to_byte.extend(line.char_indices());
                 let match_ranges: Vec<Range<usize>> = indices
                     .iter()
                     .filter_map(|&idx| {
@@ -434,7 +423,7 @@ fn search_content_fuzzy(
             total_matches += file_matches.len();
 
             if config.context_lines > 0 {
-                add_context_lines(&mut file_matches, path, config.context_lines);
+                add_context_lines(&mut file_matches, &content, config.context_lines);
             }
 
             let relative_path = path
@@ -450,6 +439,26 @@ fn search_content_fuzzy(
             });
         }
     }
+}
+
+#[test]
+fn fuzzy_reuses_buffers_without_mixing_matches_or_context() {
+    let path = std::env::temp_dir().join(format!("notmux-fuzzy-{}.txt", std::process::id()));
+    std::fs::write(&path, "überblick\nzwischen\nüberblick").unwrap();
+    let config = ContentSearchConfig {
+        mode: SearchMode::Fuzzy,
+        context_lines: 1,
+        ..Default::default()
+    };
+    let mut matches = Vec::new();
+    search_content(&path, "überblick", &config, &AtomicBool::new(false), &mut |result| {
+        matches.extend(result.matches);
+    });
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].match_ranges, matches[1].match_ranges);
+    assert_eq!(matches[0].context_after, vec![(2, "zwischen".to_string())]);
+    assert_eq!(matches[1].context_before, matches[0].context_after);
 }
 
 /// Handle for cancelling a running search.
