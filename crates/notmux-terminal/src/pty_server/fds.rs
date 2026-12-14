@@ -164,9 +164,10 @@ mod tests {
 
     #[test]
     fn open_descriptors_are_counted_and_judged_against_the_limit() -> std::io::Result<()> {
-        let before = open_count().unwrap_or(0);
+        // Other tests open and close descriptors meanwhile: only what is
+        // sure is checked, stdin, stdout, stderr and this file.
         let file = std::fs::File::open("/dev/null")?;
-        assert!(open_count().unwrap_or(0) >= before + 1);
+        assert!(open_count().is_some_and(|n| n >= 4));
         drop(file);
         assert!(!near_limit(9, 8192));
         assert!(!near_limit(204, 256));

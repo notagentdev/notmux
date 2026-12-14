@@ -430,7 +430,15 @@ impl HostPty {
     /// False when it outlived the wait (with portable-pty: when its waiter
     /// has no exit status in time).
     pub fn terminate(&self) -> bool {
+        // The reader keeps reading until the end: a program's exit waits
+        // for its unread output to drain (the server drops the events of a
+        // killed terminal).
+        let gone = self.end_and_wait();
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        gone
+    }
+
+    fn end_and_wait(&self) -> bool {
         match &self.master {
             #[cfg(unix)]
             Master::Fd(_) => {
@@ -705,6 +713,26 @@ mod tests {
             assert!(is_gone(pid), "{script}: process {pid} remains");
             assert_eq!(start.elapsed() >= KILL_GRACE, stubborn, "{script}: {:?}", start.elapsed());
         }
+        Ok(())
+    }
+
+    /// A program that writes without pause (an agent redrawing) ends on
+    /// SIGHUP at once: its output keeps being read meanwhile, otherwise its
+    /// exit waits for the terminal's full output buffer to drain.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_writer_ends_without_waiting_for_its_output() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(256);
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "echo ready; exec yes"]);
+        let pty = HostPty::spawn("y", command, size(), false, tx, Arc::new(Freeze::default()))?;
+        wait_for_output(&rx, "ready")?;
+        // The server drops a killed terminal's events; its channel stays.
+        std::thread::spawn(move || while rx.recv().is_ok() {});
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        assert!(pty.terminate(), "still running after {:?}", start.elapsed());
+        assert!(start.elapsed() < KILL_GRACE, "took {:?}", start.elapsed());
         Ok(())
     }
 }
